@@ -91,8 +91,7 @@ def _resolve_accept(
 
     if not accept:
         raise ProtocolIncompatibleError(
-            f"solana_pay_kit: gate {name!r}: fees present, "
-            f"no remaining accepted protocols (add Protocol.MPP to accept)"
+            f"solana_pay_kit: gate {name!r}: fees present, no remaining accepted protocols (add Protocol.MPP to accept)"
         )
     return accept
 
