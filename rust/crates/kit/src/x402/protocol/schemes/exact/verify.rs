@@ -90,7 +90,7 @@ fn verify_split_receipt_coverage(
     let mut authority = None;
     let mut count = 0;
     for instruction in &instructions {
-        let Some((mint, owner)) = receipt_transfer_identity(instruction, &keys) else {
+        let Some((mint, owner)) = receipt_transfer_identity(instruction, &keys)? else {
             continue;
         };
         if mint != resolve_expected_mint(requirements) {
@@ -174,48 +174,85 @@ fn receipt_trace(
 fn receipt_transfer_identity(
     instruction: &UiInstruction,
     keys: &[String],
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>, Error> {
+    let missing = || Error::Other("split_unexpected_transfer".into());
     match instruction {
         UiInstruction::Compiled(instruction) => {
-            let program = keys.get(usize::from(instruction.program_id_index))?;
-            if program != programs::TOKEN_PROGRAM && program != programs::TOKEN_2022_PROGRAM {
-                return None;
+            let program = keys
+                .get(usize::from(instruction.program_id_index))
+                .ok_or_else(missing)?;
+            if !is_receipt_token_program(program)
+                || !receipt_checked_transfer_data(&instruction.data)?
+            {
+                return Ok(None);
             }
-            // A TransferChecked has exactly ten bytes, encoded in at most fourteen base58 characters.
-            if instruction.data.len() > 14 {
-                return None;
-            }
-            let bytes = match bs58::decode(&instruction.data).into_vec() {
-                Ok(bytes) => bytes,
-                // A malformed RPC trace entry cannot identify a successful token transfer.
-                Err(_) => return None,
+            let account = |position| {
+                instruction
+                    .accounts
+                    .get(position)
+                    .and_then(|index| keys.get(usize::from(*index)))
+                    .cloned()
+                    .ok_or_else(missing)
             };
-            if bytes.len() != 10 || bytes[0] != 12 {
-                return None;
-            }
-            Some((
-                keys.get(usize::from(*instruction.accounts.get(1)?))?
-                    .clone(),
-                keys.get(usize::from(*instruction.accounts.get(3)?))?
-                    .clone(),
-            ))
+            Ok(Some((account(1)?, account(3)?)))
         }
         UiInstruction::Parsed(UiParsedInstruction::Parsed(instruction)) => {
-            if instruction.program_id != programs::TOKEN_PROGRAM
-                && instruction.program_id != programs::TOKEN_2022_PROGRAM
+            if !is_receipt_token_program(&instruction.program_id) {
+                return Ok(None);
+            }
+            match instruction
+                .parsed
+                .get("type")
+                .and_then(serde_json::Value::as_str)
             {
-                return None;
+                Some("transfer" | "transferCheckedWithFee") => invalid("split_unexpected_transfer"),
+                Some("transferChecked") => {
+                    let info = &instruction.parsed["info"];
+                    let field = |name| {
+                        info.get(name)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .ok_or_else(missing)
+                    };
+                    Ok(Some((field("mint")?, field("authority")?)))
+                }
+                _ => Ok(None),
             }
-            if instruction.parsed.get("type")?.as_str()? != "transferChecked" {
-                return None;
-            }
-            let info = instruction.parsed.get("info")?;
-            Some((
-                info.get("mint")?.as_str()?.to_string(),
-                info.get("authority")?.as_str()?.to_string(),
-            ))
         }
-        UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(_)) => None,
+        UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(instruction)) => {
+            if !is_receipt_token_program(&instruction.program_id)
+                || !receipt_checked_transfer_data(&instruction.data)?
+            {
+                return Ok(None);
+            }
+            Ok(Some((
+                instruction.accounts.get(1).cloned().ok_or_else(missing)?,
+                instruction.accounts.get(3).cloned().ok_or_else(missing)?,
+            )))
+        }
+    }
+}
+
+fn is_receipt_token_program(program: &str) -> bool {
+    program == programs::TOKEN_PROGRAM || program == programs::TOKEN_2022_PROGRAM
+}
+
+fn receipt_checked_transfer_data(encoded: &str) -> Result<bool, Error> {
+    // TransferCheckedWithFee is 19 bytes. This bounds base58 decoding while
+    // allowing ordinary token initialization entries in an ATA's CPI trace.
+    const TRANSFER_DATA_BASE58_MAX: usize = 64;
+    if encoded.len() > TRANSFER_DATA_BASE58_MAX {
+        return Ok(false);
+    }
+    let bytes = bs58::decode(encoded)
+        .into_vec()
+        .map_err(|_| Error::Other("split_unexpected_transfer".into()))?;
+    match bytes.first() {
+        Some(3) => invalid("split_unexpected_transfer"),
+        Some(26) if bytes.get(1) == Some(&1) => invalid("split_unexpected_transfer"),
+        Some(12) if bytes.len() == 10 => Ok(true),
+        Some(12) => invalid("split_unexpected_transfer"),
+        _ => Ok(false),
     }
 }
 
@@ -2302,7 +2339,47 @@ mod tests {
     }
 
     #[test]
-    fn split_receipts_require_exact_split_amounts_and_no_extra_asset_transfer() {
+    fn receipt_transfer_decoding_rejects_unchecked_and_handles_partial_entries() {
+        let mut bytes = vec![3];
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        assert!(receipt_checked_transfer_data(&bs58::encode(&bytes).into_string()).is_err());
+        let mut checked = vec![12];
+        checked.extend_from_slice(&1u64.to_le_bytes());
+        checked.push(6);
+        let instruction = UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(
+            solana_transaction_status_client_types::UiPartiallyDecodedInstruction {
+                program_id: programs::TOKEN_PROGRAM.into(),
+                accounts: vec![
+                    "source".into(),
+                    "mint".into(),
+                    "destination".into(),
+                    "authority".into(),
+                ],
+                data: bs58::encode(&checked).into_string(),
+                stack_height: None,
+            },
+        ));
+        assert_eq!(
+            receipt_transfer_identity(&instruction, &[]).expect("checked"),
+            Some(("mint".into(), "authority".into()))
+        );
+        let instruction = UiInstruction::Compiled(
+            solana_transaction_status_client_types::UiCompiledInstruction {
+                program_id_index: 0,
+                accounts: vec![1, 2, 3],
+                data: bs58::encode(&bytes).into_string(),
+                stack_height: None,
+            },
+        );
+        assert!(
+            receipt_transfer_identity(&instruction, &[programs::TOKEN_PROGRAM.into()]).is_err()
+        );
+    }
+
+    fn split_receipt_fixture() -> (
+        PaymentRequirements,
+        EncodedConfirmedTransactionWithStatusMeta,
+    ) {
         let mut route = requirements("1000");
         let split_owner = Pubkey::new_unique();
         route.extra =
@@ -2335,6 +2412,35 @@ mod tests {
             };
             instruction.parsed["info"]["authority"] = serde_json::json!(programs::SYSTEM_PROGRAM);
         }
+        (route, tx)
+    }
+
+    #[test]
+    fn split_receipts_reject_undeclared_unchecked_transfers() {
+        let (route, tx) = split_receipt_fixture();
+        let mut unchecked = tx.clone();
+        let EncodedTransaction::Json(ui) = &mut unchecked.transaction.transaction else {
+            panic!("JSON fixture");
+        };
+        let UiMessage::Parsed(message) = &mut ui.message else {
+            panic!("parsed fixture");
+        };
+        let mut extra = message.instructions[1].clone();
+        let UiInstruction::Parsed(UiParsedInstruction::Parsed(instruction)) = &mut extra else {
+            panic!("parsed transfer fixture");
+        };
+        instruction.parsed = serde_json::json!({"type":"transfer", "info":{
+            "authority":programs::SYSTEM_PROGRAM, "amount":"1",
+            "source":Pubkey::new_unique().to_string(), "destination":Pubkey::new_unique().to_string()
+        }});
+        message.instructions.push(extra);
+        let error = verify_transaction_details(&unchecked, &route).unwrap_err();
+        assert!(error.to_string().contains("split_unexpected_transfer"));
+    }
+
+    #[test]
+    fn split_receipts_require_exact_split_amounts() {
+        let (route, tx) = split_receipt_fixture();
         assert!(verify_transaction_details(&tx, &route).is_ok());
         let mut overpaid = tx.clone();
         let EncodedTransaction::Json(ui) = &mut overpaid.transaction.transaction else {
@@ -2350,6 +2456,11 @@ mod tests {
         };
         instruction.parsed["info"]["tokenAmount"]["amount"] = serde_json::json!("251");
         assert!(verify_transaction_details(&overpaid, &route).is_err());
+    }
+
+    #[test]
+    fn split_receipts_reject_undeclared_checked_transfers() {
+        let (route, mut tx) = split_receipt_fixture();
         let EncodedTransaction::Json(ui) = &mut tx.transaction.transaction else {
             panic!("JSON fixture");
         };
