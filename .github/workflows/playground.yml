@@ -50,6 +50,11 @@ jobs:
           cache-dependency-path: |
             typescript/pnpm-lock.yaml
             playground/pnpm-lock.yaml
+      - name: Verify sandbox funding errors
+        working-directory: typescript/examples/playground-api
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
       - name: Install playground dependencies
         working-directory: playground
         run: pnpm install --frozen-lockfile
@@ -114,6 +119,11 @@ jobs:
       - name: Build branch SDK
         working-directory: typescript
         run: pnpm build
+      - name: Verify sandbox funding errors
+        working-directory: typescript/examples/playground-api
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
       - name: Install playground dependencies
         working-directory: playground
         run: pnpm install --frozen-lockfile

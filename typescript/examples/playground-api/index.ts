@@ -44,7 +44,11 @@ const PLATFORM = (await generateKeyPairSigner()).address
 // Fund the generated operator before creating sandbox state. Client wallets are
 // funded through the faucet after onboarding.
 if (NETWORK === 'localnet') {
-  await fundSandbox(RPC_URL, operator.address, RECIPIENT)
+  try {
+    await fundSandbox(RPC_URL, operator.address, RECIPIENT)
+  } catch (error) {
+    console.warn('Sandbox operator funding failed:', error)
+  }
   await fundUsdc(RPC_URL, PLATFORM)
 }
 
