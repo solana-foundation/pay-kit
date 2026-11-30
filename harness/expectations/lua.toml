@@ -264,3 +264,18 @@ ids = [
 ]
 reason = "refuses a valid version-1 x402 build: the verifier cannot decode or admit version 1"
 tracking = "FINDINGS.md#txv1-lua"
+
+
+[[known_failing]]
+ids = [
+  "cross/charge-build-v1-advertised/python/lua",
+  "cross/charge-build-v1-sol/python/lua",
+  "cross/charge-build-v1-sponsored/python/lua",
+  "cross/charge-build-v1-advertised/typescript/lua",
+  "cross/charge-build-v1-sol/typescript/lua",
+  "cross/charge-build-v1-sponsored/typescript/lua",
+  "cross/x402-build-duplicate-advertisement/python/lua",
+  "cross/x402-build-v1-advertised/python/lua",
+]
+reason = "the existing Lua transaction-v1 decoder gap also affects the Python and TypeScript producers; these missing pairings were exposed by the complete matrix"
+tracking = "FINDINGS.md#txv1-lua"
