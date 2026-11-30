@@ -26,6 +26,9 @@ jobs:
             code:
               - 'go/**'
               - 'html/**'
+              - 'harness/start-surfnet-proxy.mjs'
+              - 'harness/package.json'
+              - 'harness/pnpm-lock.yaml'
               - '.github/**'
 
   test-go:
@@ -39,10 +42,50 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: harness/pnpm-lock.yaml
+      - name: Install Surfnet helper dependencies
+        working-directory: harness
+        run: pnpm install --frozen-lockfile
+      - name: Start Surfnet
+        env:
+          # Fork the canonical sandbox so the local, single-instance RPC has
+          # the payment-channel and subscription programs without inheriting
+          # the hosted load balancer's cross-request blockhash races.
+          SURFPOOL_REMOTE_RPC_URL: https://402.surfnet.dev:8899
+        run: |
+          node harness/start-surfnet-proxy.mjs > "$RUNNER_TEMP/surfnet.log" 2>&1 &
+          surfnet_pid=$!
+          # Forked startup can take longer than the offline payment-link jobs.
+          deadline=$((SECONDS + 120))
+          while (( SECONDS < deadline )); do
+            if ! kill -0 "$surfnet_pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/surfnet.log"
+              exit 1
+            fi
+            if curl --max-time 2 -sf -X POST http://localhost:8899 \
+              -H "Content-Type: application/json" \
+              -d '{"jsonrpc":"2.0","id":1,"method":"getHealth","params":[]}' \
+              | grep -q '"result":"ok"'; then
+              cat "$RUNNER_TEMP/surfnet.log"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Surfnet did not become healthy in 120s; startup log:"
+          cat "$RUNNER_TEMP/surfnet.log"
+          exit 1
       - name: Run tests with coverage
         working-directory: go
         env:
           GOCACHE: /tmp/go-build-cache
+          MPP_HARNESS_RPC_URL: http://127.0.0.1:8899
         run: |
           go test \
             github.com/solana-foundation/pay-kit/go/paycore \
@@ -68,6 +111,7 @@ jobs:
         working-directory: go
         env:
           GOCACHE: /tmp/go-build-cache
+          MPP_HARNESS_RPC_URL: http://127.0.0.1:8899
         run: go test ./...
       - name: Upload Go coverage
         if: always()
