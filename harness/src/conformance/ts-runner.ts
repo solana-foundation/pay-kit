@@ -243,11 +243,15 @@ async function buildX402Vector(
       res.end(JSON.stringify({ ok: true }));
       return;
     }
-    const challenge = challengeResponse(
-      input,
-      `http://${req.headers.host}${req.url ?? "/"}`,
-    );
-    res.writeHead(402, challenge.headers);
+    // The fixture serves one fixed resource; request headers must not choose
+    // the URL reflected in its payment requirements.
+    const { port } = server.address() as AddressInfo;
+    const challenge = challengeResponse(input, `http://127.0.0.1:${port}/resource`);
+    res.writeHead(402, {
+      ...challenge.headers,
+      "content-type": "application/json",
+      "x-content-type-options": "nosniff",
+    });
     res.end(challenge.body);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
