@@ -7,7 +7,7 @@ from typing import Any
 from solders.instruction import CompiledInstruction
 
 from solana_pay_kit._paycore.mints import derive_ata
-from solana_pay_kit._paycore.solana import TOKEN_PROGRAM
+from solana_pay_kit._paycore.solana import TOKEN_2022_PROGRAM, TOKEN_PROGRAM
 from solana_pay_kit.errors import InvalidProofError
 from solana_pay_kit.protocols.x402.exact.splits import PaymentLeg
 
@@ -30,7 +30,10 @@ def verify_ata(
     accounts = [keys[index] for index in indexes]
     owner = accounts[2]
     mint = requirement["asset"]
-    program = (requirement.get("extra") or {}).get("tokenProgram", TOKEN_PROGRAM)
+    program = accounts[5]
+    hint = (requirement.get("extra") or {}).get("tokenProgram")
+    if program not in (TOKEN_PROGRAM, TOKEN_2022_PROGRAM) or (hint is not None and hint != program):
+        raise _invalid(code)
     expected = [keys[0], derive_ata(owner, mint, program), owner, mint, SYSTEM_PROGRAM, program]
     if accounts != expected or (requirement.get("extra") or {}).get("feePayer") != keys[0]:
         raise _invalid(code)

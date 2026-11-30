@@ -308,13 +308,20 @@ fn verify_ata(
         .collect::<Result<Vec<_>, _>>()?;
     let payer = keys.first().ok_or_else(invalid)?;
     let mint = Pubkey::from_str(&requirements.currency).map_err(|_| invalid())?;
-    let program = Pubkey::from_str(
-        requirements
-            .token_program
-            .as_deref()
-            .unwrap_or(super::programs::TOKEN_PROGRAM),
-    )
-    .map_err(|_| invalid())?;
+    let program = accounts[5];
+    let program_text = program.to_string();
+    if program_text != super::programs::TOKEN_PROGRAM
+        && program_text != super::programs::TOKEN_2022_PROGRAM
+    {
+        return Err(invalid());
+    }
+    if requirements
+        .token_program
+        .as_ref()
+        .is_some_and(|hint| hint != &program_text)
+    {
+        return Err(invalid());
+    }
     let associated_program =
         Pubkey::from_str(super::programs::ASSOCIATED_TOKEN_PROGRAM).expect("constant program key");
     let owner = accounts[2];
@@ -333,4 +340,42 @@ fn verify_ata(
     }
     assert_eq!(accounts[1], destination);
     Ok(owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_2022_ata_uses_actual_program_and_enforces_explicit_hint() {
+        let payer = Pubkey::new_from_array([11; 32]);
+        let owner = Pubkey::new_from_array([12; 32]);
+        let mint = Pubkey::new_from_array([13; 32]);
+        let program =
+            Pubkey::from_str(super::super::programs::TOKEN_2022_PROGRAM).expect("constant");
+        let associated =
+            Pubkey::from_str(super::super::programs::ASSOCIATED_TOKEN_PROGRAM).expect("constant");
+        let destination = Pubkey::find_program_address(
+            &[owner.as_ref(), program.as_ref(), mint.as_ref()],
+            &associated,
+        )
+        .0;
+        let keys = [payer, destination, owner, mint, Pubkey::default(), program];
+        let instruction = CompiledInstruction {
+            program_id_index: 0,
+            accounts: vec![0, 1, 2, 3, 4, 5],
+            data: vec![1],
+        };
+        let mut route: PaymentRequirements = serde_json::from_value(serde_json::json!({
+            "scheme":"exact", "network":"solana:devnet", "amount":"1000", "asset":mint.to_string(),
+            "payTo":owner.to_string(), "extra":{"feePayer":payer.to_string(), "ataCreationRequired":true}
+        })).expect("route");
+        let legs = payment_legs(&route).expect("legs");
+        assert_eq!(
+            verify_ata(&keys, &instruction, &route, &legs).expect("optional hint"),
+            owner
+        );
+        route.token_program = Some(super::super::programs::TOKEN_PROGRAM.to_string());
+        assert!(verify_ata(&keys, &instruction, &route, &legs).is_err());
+    }
 }

@@ -704,3 +704,23 @@ def test_accepts_lighthouse_before_protocol(discriminator):
     ]
     transaction = _tx_b64(fee_payer, instructions, [fee_payer, authority])
     ExactVerifier.verify(transaction, _requirement(pay_to), [str(fee_payer.pubkey())])
+
+
+def test_token_2022_ata_accepts_absent_hint_and_rejects_conflicting_hint():
+    fee_payer, authority, pay_to, source, destination = _scenario(program=TOKEN_2022_PROGRAM)
+    instructions = [
+        _compute_limit_ix(),
+        _compute_price_ix(),
+        _ata_create_ix(payer=fee_payer.pubkey(), ata=destination, owner=pay_to, mint=MINT, program=TOKEN_2022_PROGRAM),
+        _transfer_checked_ix(
+            source=source, mint=MINT, destination=destination, authority=authority.pubkey(), program=TOKEN_2022_PROGRAM
+        ),
+    ]
+    transaction = _tx_b64(fee_payer, instructions, [fee_payer, authority])
+    requirement = _requirement(pay_to, program=TOKEN_2022_PROGRAM)
+    del requirement["extra"]["tokenProgram"]
+    requirement["extra"].update({"feePayer": str(fee_payer.pubkey()), "ataCreationRequired": True})
+    ExactVerifier.verify(transaction, requirement, [str(fee_payer.pubkey())], ata_creation_sponsored=True)
+    requirement["extra"]["tokenProgram"] = TOKEN_PROGRAM
+    with pytest.raises(InvalidProofError, match="split_ata_creation_not_authorized"):
+        ExactVerifier.verify(transaction, requirement, [str(fee_payer.pubkey())], ata_creation_sponsored=True)
