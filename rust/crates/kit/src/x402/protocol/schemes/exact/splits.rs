@@ -307,7 +307,11 @@ fn verify_ata(
         .map(|index| keys.get(usize::from(*index)).copied().ok_or_else(invalid))
         .collect::<Result<Vec<_>, _>>()?;
     let payer = keys.first().ok_or_else(invalid)?;
-    let mint = Pubkey::from_str(&requirements.currency).map_err(|_| invalid())?;
+    let mint = Pubkey::from_str(
+        super::resolve_stablecoin_mint(&requirements.currency, requirements.cluster.as_deref())
+            .ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
     let program = accounts[5];
     let program_text = program.to_string();
     if program_text != super::programs::TOKEN_PROGRAM
@@ -350,7 +354,7 @@ mod tests {
     fn token_2022_ata_uses_actual_program_and_enforces_explicit_hint() {
         let payer = Pubkey::new_from_array([11; 32]);
         let owner = Pubkey::new_from_array([12; 32]);
-        let mint = Pubkey::new_from_array([13; 32]);
+        let mint = Pubkey::from_str(super::super::mints::USDC_DEVNET).expect("constant mint");
         let program =
             Pubkey::from_str(super::super::programs::TOKEN_2022_PROGRAM).expect("constant");
         let associated =
@@ -373,6 +377,12 @@ mod tests {
         let legs = payment_legs(&route).expect("legs");
         assert_eq!(
             verify_ata(&keys, &instruction, &route, &legs).expect("optional hint"),
+            owner
+        );
+        route.currency = "USDC".into();
+        route.cluster = Some("devnet".into());
+        assert_eq!(
+            verify_ata(&keys, &instruction, &route, &legs).expect("mint alias"),
             owner
         );
         route.token_program = Some(super::super::programs::TOKEN_PROGRAM.to_string());
