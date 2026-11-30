@@ -1443,7 +1443,7 @@ mod tests {
         let err = verify_transaction_details(&tx, &requirements).unwrap_err();
         assert!(
             matches!(err, Error::Other(ref reason) if reason == "invalid_exact_svm_payload_no_transfer_instruction"),
-            "got: {err:?}"
+            "expected the missing-transfer error"
         );
     }
 
@@ -1457,7 +1457,7 @@ mod tests {
         let err = verify_transaction_details(&tx, &requirements_route).unwrap_err();
         assert!(
             matches!(err, Error::Other(ref reason) if reason == "invalid_exact_svm_payload_no_transfer_instruction"),
-            "got: {err:?}"
+            "expected the missing-transfer error"
         );
     }
 
@@ -1471,7 +1471,7 @@ mod tests {
         let err = verify_transaction_details(&tx, &requirements_route).unwrap_err();
         assert!(
             matches!(err, Error::Other(ref reason) if reason == "invalid_exact_svm_payload_no_transfer_instruction"),
-            "got: {err:?}"
+            "expected the missing-transfer error"
         );
     }
 
@@ -2137,7 +2137,7 @@ mod tests {
         let mut unpriced = route.clone();
         unpriced.decimals = None;
         let err = verify_transaction_details(&parsed, &unpriced).unwrap_err();
-        assert!(err.to_string().contains("decimals_missing"), "{err}");
+        assert!(err.to_string().contains("decimals_missing"));
     }
 
     #[test]
@@ -2496,7 +2496,7 @@ mod tests {
                     .unwrap_err();
             assert!(
                 matches!(err, Error::Other(ref reason) if reason == "invalid_exact_svm_payload_multiple_matching_transfers"),
-                "{top}/{inner}: {err:?}"
+                "expected the multiple-transfer error for {top}/{inner}"
             );
         }
         // Underpayment still finds no match.
