@@ -5,8 +5,8 @@ base :class:`~solana_pay_kit.price.Price`, an optional ``pay_to`` override (fall
 back to the configured operator recipient), an ordered list of accepted
 protocols, and zero or more named fees (``within`` / ``on_top``).
 
-All validation runs in :meth:`Gate.build`; misconfigured gates die at boot,
-not at request time. The rules mirror the Ruby/PHP reference:
+Route-local validation runs in :meth:`Gate.build`. Sponsor split capacity
+is checked by the middleware before a challenge is offered:
 
 1. Fixed :class:`Price` amounts only (Decimal under the hood; no floats).
 2. One main recipient via ``pay_to`` (defaults to the operator recipient).
@@ -14,10 +14,8 @@ not at request time. The rules mirror the Ruby/PHP reference:
 4. ``sum(fee_within) <= amount``.
 5. No fee recipient may equal ``pay_to`` (fold it into the amount instead),
    and fee recipients must be unique.
-6. x402 is auto-disabled when fees are present (stock x402 facilitators
-   settle to a single address); an explicit ``accept=(Protocol.X402,)`` on a
-   fee-bearing gate raises :class:`~solana_pay_kit.errors.ProtocolIncompatibleError`,
-   as does a fee-bearing gate whose accept list collapses to empty.
+6. x402 fees require a sponsor whose advertised split limit covers the route.
+   The middleware checks that capability before offering x402.
 
 :func:`dynamic` wraps a request-evaluated builder in a :class:`DynamicGate`,
 which resolves to a fully validated :class:`Gate` per request.
@@ -82,29 +80,18 @@ def _resolve_accept(
     accept: tuple[Protocol, ...] | None,
     has_fees: bool,
 ) -> tuple[Protocol, ...] | None:
-    """Apply the x402-vs-fees rule and return the effective accept tuple.
-
-    ``None`` means "inherit from Config". When fees are present, x402 is
-    stripped silently from an inherited list; an explicit x402 in the accept
-    list raises, and an accept list that collapses to empty raises.
-    """
+    """Keep the route preference; middleware applies sponsor split capabilities."""
     if not has_fees:
         return accept
 
     if accept is None:
-        # Inherited accept; the resolver/middleware strips x402 on a
-        # fee-bearing gate. Leave None so Config's list is honored there.
+        # Inherited preferences are checked against sponsor capabilities by
+        # the middleware. Keep None so Config's list is honored there.
         return None
 
-    if Protocol.X402 in accept:
-        raise ProtocolIncompatibleError(
-            f"solana_pay_kit: gate {name!r}: x402 cannot be combined with fees "
-            f"(stock x402 facilitators settle to a single address). "
-            f"Drop Protocol.X402 from accept or remove the fees."
-        )
     if not accept:
         raise ProtocolIncompatibleError(
-            f"solana_pay_kit: gate {name!r}: fees present and x402 auto-disabled, "
+            f"solana_pay_kit: gate {name!r}: fees present, "
             f"no remaining accepted protocols (add Protocol.MPP to accept)"
         )
     return accept

@@ -78,7 +78,11 @@ __all__ = [
 #: client (``rust/crates/x402/src/client/exact/payment.rs``) and the Go client;
 #: the server verifier checks the instruction shape + the price cap, not this
 #: value, but the SDKs emit one canonical limit.
+# Match the canonical client's per-transfer and idempotent ATA allowances.
 _COMPUTE_UNIT_LIMIT = 20_000
+_SPLIT_COMPUTE_UNITS = 15_000
+_ATA_COMPUTE_UNITS = 40_000
+_MAX_COMPUTE_UNITS = 400_000
 #: ComputeBudget SetComputeUnitPrice microlamports (disc 3, u64 LE, <= MAX).
 _COMPUTE_UNIT_PRICE = 1
 #: Loaded-account-data budget a version-1 payment sets (scheme_exact_svm.md
@@ -454,6 +458,28 @@ def x402_exact_pay_to(requirement: X402AcceptsEntry) -> str:
     return pay_to
 
 
+async def _recipient_accounts_exist(rpc: Any, addresses: list[str]) -> list[bool]:
+    from solders.pubkey import Pubkey
+
+    from solana_pay_kit._paycore.rpc import SolanaRpc
+
+    assert len(addresses) <= 9, "at most eight splits and one primary recipient"
+    if rpc is None or not addresses:
+        return [False] * len(addresses)
+    try:
+        if isinstance(rpc, SolanaRpc):
+            return await rpc.get_account_existence(addresses)
+        result = await rpc.get_multiple_accounts([Pubkey.from_string(address) for address in addresses])
+        values = result.value
+        if len(values) == len(addresses):
+            return [value is not None for value in values]
+    except Exception:
+        # Unconfirmed state requires idempotent creation under §5.4. A failed
+        # optional lookup must never be interpreted as an existing recipient ATA.
+        return [False] * len(addresses)
+    return [False] * len(addresses)
+
+
 async def build_payment(
     signer: TransactionSigner,
     rpc: Any,
@@ -509,6 +535,15 @@ async def build_payment(
     from solders.instruction import AccountMeta, Instruction
     from solders.pubkey import Pubkey
 
+    from solana_pay_kit.protocols.x402.exact.splits import payment_legs, uses_split_terms
+
+    legs = None
+    if uses_split_terms(cast("dict[str, Any]", requirement)):
+        try:
+            legs = payment_legs(cast("dict[str, Any]", requirement))
+        except ValueError as error:
+            raise InvalidChallengeError(str(error)) from error
+
     req = cast("dict[str, object]", requirement)
     extra = _extra_of(requirement)
 
@@ -554,12 +589,16 @@ async def build_payment(
     except txv1.TransactionVersionError as exc:
         raise InvalidChallengeError(f"unsupported_transaction_version: {exc}") from exc
 
+    compute_unit_limit = (
+        _COMPUTE_UNIT_LIMIT + (len(legs) - 1) * _SPLIT_COMPUTE_UNITS if legs is not None else _COMPUTE_UNIT_LIMIT
+    )
+
     # Version 0 leads with the ComputeBudget pair the verifier checks by
     # index; version 1 carries the same budget in its header config.
     instructions: list[Any] = []
     if version == 0:
         instructions += [
-            _compute_unit_limit_ix(Instruction, Pubkey, _COMPUTE_UNIT_LIMIT),
+            _compute_unit_limit_ix(Instruction, Pubkey, compute_unit_limit),
             _compute_unit_price_ix(Instruction, Pubkey, _COMPUTE_UNIT_PRICE),
         ]
 
@@ -567,6 +606,8 @@ async def build_payment(
     recipient_key = Pubkey.from_string(pay_to)
 
     if is_native_sol(asset):
+        if legs is not None:
+            raise InvalidChallengeError("invalid_exact_svm_splits_invalid: SPL asset required")
         from solders.system_program import TransferParams, transfer
 
         instructions.append(
@@ -577,21 +618,50 @@ async def build_payment(
         token_program_key = Pubkey.from_string(token_program)
         mint_key = Pubkey.from_string(asset)
         source_ata = Pubkey.from_string(derive_ata(str(signer_pubkey), asset, token_program))
-        dest_ata = Pubkey.from_string(derive_ata(pay_to, asset, token_program))
-        # SPL Token TransferChecked (disc 12): amount u64 LE + decimals u8.
-        data = bytes([12]) + amount.to_bytes(8, "little") + bytes([decimals])
-        instructions.append(
-            Instruction(
-                token_program_key,
-                data,
-                [
-                    AccountMeta(source_ata, False, True),
-                    AccountMeta(mint_key, False, False),
-                    AccountMeta(dest_ata, False, True),
-                    AccountMeta(signer_pubkey, True, False),
-                ],
+        from solana_pay_kit.protocols.x402.exact.splits import PaymentLeg
+
+        payment_legs_to_build = legs if legs is not None else [PaymentLeg(pay_to, amount, False)]
+        associated_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+        marked = [leg for leg in payment_legs_to_build if leg.ata_creation_required]
+        assert len(marked) <= 9
+        existing = await _recipient_accounts_exist(rpc, [derive_ata(leg.owner, asset, token_program) for leg in marked])
+        assert len(existing) == len(marked)
+        for leg, exists in zip(marked, existing, strict=True):
+            if not exists:
+                compute_unit_limit = min(_MAX_COMPUTE_UNITS, compute_unit_limit + _ATA_COMPUTE_UNITS)
+                destination = Pubkey.from_string(derive_ata(leg.owner, asset, token_program))
+                instructions.append(
+                    Instruction(
+                        associated_program,
+                        b"\x01",
+                        [
+                            AccountMeta(fee_payer_key, True, True),
+                            AccountMeta(destination, False, True),
+                            AccountMeta(Pubkey.from_string(leg.owner), False, False),
+                            AccountMeta(mint_key, False, False),
+                            AccountMeta(Pubkey.default(), False, False),
+                            AccountMeta(token_program_key, False, False),
+                        ],
+                    )
+                )
+        for leg in payment_legs_to_build:
+            destination = Pubkey.from_string(derive_ata(leg.owner, asset, token_program))
+            data = bytes([12]) + leg.amount.to_bytes(8, "little") + bytes([decimals])
+            instructions.append(
+                Instruction(
+                    token_program_key,
+                    data,
+                    [
+                        AccountMeta(source_ata, False, True),
+                        AccountMeta(mint_key, False, False),
+                        AccountMeta(destination, False, True),
+                        AccountMeta(signer_pubkey, True, False),
+                    ],
+                )
             )
-        )
+
+    if version == 0:
+        instructions[0] = _compute_unit_limit_ix(Instruction, Pubkey, compute_unit_limit)
 
     # Always append exactly one Memo. Use the offer's memo when present, else a
     # random >=16-byte hex nonce so two otherwise-identical payments produce
@@ -609,8 +679,8 @@ async def build_payment(
     config = None
     if version == 1:
         config = txv1.TransactionConfig(
-            priority_fee=txv1.priority_fee_lamports(_COMPUTE_UNIT_LIMIT, _COMPUTE_UNIT_PRICE),
-            compute_unit_limit=_COMPUTE_UNIT_LIMIT,
+            priority_fee=txv1.priority_fee_lamports(compute_unit_limit, _COMPUTE_UNIT_PRICE),
+            compute_unit_limit=compute_unit_limit,
             loaded_accounts_data_size_limit=X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
         )
     tx_bytes = await build_partially_signed_transaction(

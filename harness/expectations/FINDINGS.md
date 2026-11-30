@@ -700,3 +700,33 @@ steady-state voucher.
 discriminator is not `Channel` (1) with `channel_state`, so a refresh onto a
 `ClosedChannel` account refuses the voucher.
 
+
+
+## exact-lighthouse-assertion-variants
+
+The canonical `scheme_exact_svm.md` §3.1 requires Lighthouse assertion
+variants `2..=17`. `MemoryWrite`, `MemoryClose`, empty data and unknown
+variants must be rejected before simulation. Go, Ruby, PHP and Lua accept
+Lighthouse based only on its program ID. Their existing allowlist therefore
+also accepts state-mutating instructions. The four shared rejection cases
+record this gap. Rust, Python and the refreshed TypeScript dependency pass.
+
+
+## exact-split-other-mint
+
+`scheme_exact_svm.md` §5.1 says, "Every split shares the top-level asset;
+a split MUST NOT name a different mint." Canonical `@x402/svm` 2.32.0,
+`exact/splits.ts:parsePaymentLegs`, ignores an entry's `asset` field. The
+shared `x402-split-build-other-mint-reject` case accepts in TypeScript and
+rejects in Rust and Python. The actual TypeScript transaction still uses the
+top-level asset, but it signs terms it should refuse.
+
+
+## exact-split-sdk-gaps
+
+The exact split corpus implements canonical `scheme_exact_svm.md` §5.
+Rust and Python build and verify these payment legs. Go, Swift, Ruby, PHP and
+Lua predate the extension. Their new case results record the precise gaps:
+clients ignore split terms, and sponsors do not enforce the split layout or
+its explicit ATA-rent capability. These gaps stay visible in their individual
+expectation files. Server-only SDKs still cannot build payments.

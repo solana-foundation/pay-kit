@@ -1,5 +1,6 @@
 import { DEFAULT_RPC_URLS } from '@solana/mpp';
 import type { PendingSettlementStore } from '@x402/core/facilitator';
+import type { ExactSvmSchemeOptions } from '@x402/svm';
 import { Store } from 'mppx';
 
 import { ConfigurationError, DemoSignerOnMainnetError, ProtocolNotSupportedError } from './errors.js';
@@ -34,6 +35,8 @@ export type MppOptions = {
  * `simulateTransaction` returns inner instructions.
  */
 export type X402Options = {
+    /** Allow the sponsor to fund recipient ATA creation. Defaults to false. */
+    readonly ataCreationSponsored?: boolean;
     readonly enableSmartWalletVerification?: boolean;
     /**
      * Compute-unit ceiling on the static path, for a version-0
@@ -53,6 +56,8 @@ export type X402Options = {
      * exact scheme refuses any other required signer (§2.1.4). Default: 2.
      */
     readonly maxRequiredSignatures?: number;
+    /** Maximum advertised split count, from zero to eight. Defaults to zero. */
+    readonly maxSplits?: number;
     /**
      * Owner of the payment-channels treasury that `upto` settlement's
      * `distribute` pays. Default: the deployed program's owner for the
@@ -67,6 +72,14 @@ export type X402Options = {
      * network-backed implementation for multi-replica deployments.
      */
     readonly pendingSettlementStore?: PendingSettlementStore;
+    /** Trusted instruction tuples accepted after the protocol instructions. */
+    readonly postflightInstructionAllowlist?: readonly NonNullable<
+        ExactSvmSchemeOptions['postflightInstructionAllowlist']
+    >[number][];
+    /** Trusted instruction tuples accepted before the protocol instructions. */
+    readonly preflightInstructionAllowlist?: readonly NonNullable<
+        ExactSvmSchemeOptions['preflightInstructionAllowlist']
+    >[number][];
     readonly smartWalletAllowedPrograms?: readonly string[];
     readonly smartWalletMaxComputeUnits?: number;
     readonly smartWalletMaxPriorityFeeMicroLamports?: number;

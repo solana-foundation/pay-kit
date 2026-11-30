@@ -12,6 +12,20 @@ from __future__ import annotations
 from typing import TypedDict
 
 
+class ExactSplitRequired(TypedDict):
+    """One absolute carve-out from the total, scheme section 5."""
+
+    payTo: str
+    amount: str
+
+
+class ExactSplit(ExactSplitRequired, total=False):
+    """Optional label and per-recipient ATA-rent authorization."""
+
+    memo: str
+    ataCreationRequired: bool
+
+
 class X402ExtraRequired(TypedDict):
     """The always-present keys of an x402 ``accepts[].extra`` block."""
 
@@ -24,6 +38,8 @@ class X402ExtraRequired(TypedDict):
 class X402Extra(X402ExtraRequired, total=False):
     """An x402 ``accepts[].extra`` block; ``recentBlockhash`` and ``transactionVersions`` are optional."""
 
+    splits: list[ExactSplit]
+    ataCreationRequired: bool
     recentBlockhash: str
     #: Accepted message versions (scheme_exact_svm.md §1.5); absent means [0].
     transactionVersions: list[int]

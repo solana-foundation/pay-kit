@@ -210,7 +210,7 @@ def test_verify_allows_lighthouse_optional_instruction():
     from solana_pay_kit.protocols.x402.exact.verify import LIGHTHOUSE_PROGRAM
 
     fee_payer, authority, pay_to, src, dest = _scenario()
-    lighthouse = Instruction(Pubkey.from_string(LIGHTHOUSE_PROGRAM), b"\x00", [])
+    lighthouse = Instruction(Pubkey.from_string(LIGHTHOUSE_PROGRAM), b"\x02", [])
     ixs = [
         _compute_limit_ix(),
         _compute_price_ix(),
@@ -233,7 +233,7 @@ def test_verify_allows_lighthouse_in_last_optional_slot():
     from solana_pay_kit.protocols.x402.exact.verify import LIGHTHOUSE_PROGRAM
 
     fee_payer, authority, pay_to, src, dest = _scenario()
-    lighthouse = Instruction(Pubkey.from_string(LIGHTHOUSE_PROGRAM), b"\x00", [])
+    lighthouse = Instruction(Pubkey.from_string(LIGHTHOUSE_PROGRAM), b"\x02", [])
 
     # Lighthouse at i=4 (slot_index 1)
     ixs_slot1 = [
@@ -293,7 +293,7 @@ def test_reject_too_few_instructions():
     assert e.value.code == "invalid_exact_svm_payload_transaction_instructions_length"
 
 
-def test_reject_too_many_instructions():
+def test_accepts_multiple_unbound_memos():
     fee_payer, authority, pay_to, src, dest = _scenario()
     ixs = [
         _compute_limit_ix(),
@@ -301,9 +301,7 @@ def test_reject_too_many_instructions():
         _transfer_checked_ix(source=src, mint=MINT, destination=dest, authority=authority.pubkey()),
     ] + [_memo_ix(f"m{i}") for i in range(5)]
     tx = _tx_b64(fee_payer, ixs, [fee_payer, authority])
-    with pytest.raises(InvalidProofError) as e:
-        ExactVerifier.verify(tx, _requirement(pay_to), [str(fee_payer.pubkey())])
-    assert e.value.code == "invalid_exact_svm_payload_transaction_instructions_length"
+    ExactVerifier.verify(tx, _requirement(pay_to), [str(fee_payer.pubkey())])
 
 
 def test_seventh_instruction_slot_takes_memo_only():
@@ -317,14 +315,12 @@ def test_seventh_instruction_slot_takes_memo_only():
         _transfer_checked_ix(source=src, mint=MINT, destination=dest, authority=authority.pubkey()),
     ]
     memos = [_memo_ix(f"m{i}") for i in range(4)]
-    ExactVerifier.verify(_tx_b64(fee_payer, base + memos, [fee_payer, authority]), _requirement(pay_to), [
-        str(fee_payer.pubkey())
-    ])
+    ExactVerifier.verify(
+        _tx_b64(fee_payer, base + memos, [fee_payer, authority]), _requirement(pay_to), [str(fee_payer.pubkey())]
+    )
     lighthouse = Instruction(Pubkey.from_string(LIGHTHOUSE_PROGRAM), b"\x07", [])
     tx = _tx_b64(fee_payer, base + memos[:3] + [lighthouse], [fee_payer, authority])
-    with pytest.raises(InvalidProofError) as e:
-        ExactVerifier.verify(tx, _requirement(pay_to), [str(fee_payer.pubkey())])
-    assert e.value.code == "invalid_exact_svm_payload_unknown_seventh_instruction"
+    ExactVerifier.verify(tx, _requirement(pay_to), [str(fee_payer.pubkey())])
 
 
 # -- rule 2: compute limit ---------------------------------------------------
@@ -426,7 +422,7 @@ def test_reject_fee_payer_in_optional_instruction_accounts():
 
     fee_payer, authority, pay_to, src, dest = _scenario()
     lighthouse = Instruction(
-        Pubkey.from_string(LIGHTHOUSE_PROGRAM), b"\x00", [AccountMeta(fee_payer.pubkey(), False, True)]
+        Pubkey.from_string(LIGHTHOUSE_PROGRAM), b"\x02", [AccountMeta(fee_payer.pubkey(), False, True)]
     )
     ixs = [
         _compute_limit_ix(),
@@ -673,3 +669,38 @@ def test_exact_verifier_accepts_legacy_transaction():
     out = ExactVerifier.verify(tx_b64, _requirement(pay_to), [str(fee_payer.pubkey())])
     assert out["destination"] == str(dest)
     assert out["authority"] == str(authority.pubkey())
+
+
+@pytest.mark.parametrize("data", [b"", b"\x00", b"\x01", b"\x12", b"\xff"])
+def test_rejects_non_assertion_lighthouse(data):
+    from solana_pay_kit.protocols.x402.exact.verify import LIGHTHOUSE_PROGRAM
+
+    fee_payer, authority, pay_to, src, dest = _scenario()
+    guard = Instruction(Pubkey.from_string(LIGHTHOUSE_PROGRAM), data, [])
+    instructions = [
+        guard,
+        _compute_limit_ix(),
+        _compute_price_ix(),
+        _transfer_checked_ix(source=src, mint=MINT, destination=dest, authority=authority.pubkey()),
+    ]
+    transaction = _tx_b64(fee_payer, instructions, [fee_payer, authority])
+    with pytest.raises(InvalidProofError, match="invalid_lighthouse_instruction"):
+        ExactVerifier.verify(transaction, _requirement(pay_to), [str(fee_payer.pubkey())])
+
+
+@pytest.mark.parametrize("discriminator", [2, 17])
+def test_accepts_lighthouse_before_protocol(discriminator):
+    from solana_pay_kit.protocols.x402.exact.verify import LIGHTHOUSE_PROGRAM
+
+    fee_payer, authority, pay_to, src, dest = _scenario()
+    guard = Instruction(Pubkey.from_string(LIGHTHOUSE_PROGRAM), bytes([discriminator]), [])
+    instructions = [
+        guard,
+        _compute_limit_ix(),
+        guard,
+        _compute_price_ix(),
+        _transfer_checked_ix(source=src, mint=MINT, destination=dest, authority=authority.pubkey()),
+        guard,
+    ]
+    transaction = _tx_b64(fee_payer, instructions, [fee_payer, authority])
+    ExactVerifier.verify(transaction, _requirement(pay_to), [str(fee_payer.pubkey())])

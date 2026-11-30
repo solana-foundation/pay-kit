@@ -264,7 +264,7 @@ regenerated with `pnpm coverage` and CI fails when it is stale.
 | vector session | 215 | 8 · 207u | 3 · 212u | — | — | 201 · 14k | — | 215 | 3 · 212u | 215 |
 | vector subscription | 123 | — | — | — | — | 123 | — | 123 | — | 123 |
 | vector x402-batch-settlement | 175 | — | — | — | — | 175 | — | 175 | — | 175 |
-| vector x402-exact | 78 | 49 · 29k | — | 34 · 21u · 23k | 34 · 23u · 21k | 78 | 30 · 21u · 27k | 78 | 14 · 55u · 9k | 78 |
+| vector x402-exact | 126 | 52 · 74k | — | 37 · 46u · 43k | 37 · 48u · 41k | 126 | 33 · 46u · 47k | 126 | 14 · 78u · 34k | 125 · 1k |
 | vector x402-upto | 128 | — | — | — | — | 128 | — | 128 | — | 128 |
 
 Each cell counts the cases that must pass, then `u` unsupported (declared, executed, must report unsupported) and `k` known failing (declared with tracking, executed, must fail). `—` means the SDK does not claim the suite. Source: `harness/expectations/<language>.toml`.
@@ -293,11 +293,11 @@ when the table is stale.
 
 | client \ server | go | lua | php | python | ruby | rust | typescript |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| go | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 |
-| python | **13**/15 | **13**/15 | **13**/15 | 15/15 | **13**/15 | 15/15 | 15/15 |
-| rust | **13**/15 | **13**/15 | **13**/15 | 15/15 | **13**/15 | 15/15 | 15/15 |
-| swift | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 |
-| typescript | **13**/15 | **13**/15 | **13**/15 | 15/15 | **13**/15 | 15/15 | 15/15 |
+| go | **15**/23 | **15**/23 | **15**/23 | 23/23 | **15**/23 | 23/23 | 23/23 |
+| python | **13**/23 | **13**/23 | **13**/23 | 23/23 | **13**/23 | 23/23 | 23/23 |
+| rust | **13**/23 | **13**/23 | **13**/23 | 23/23 | **13**/23 | 23/23 | 23/23 |
+| swift | **15**/23 | **15**/23 | **15**/23 | 23/23 | **15**/23 | 23/23 | 23/23 |
+| typescript | **13**/23 | **13**/23 | **13**/23 | 23/23 | **13**/23 | 23/23 | 23/23 |
 
 A server agrees with a build when it accepts what the Rust judge accepted (verifier plus instruction multiset against the kit's own build) and refuses what it refused; `u` counts builds the server reports it cannot express. Disagreements are listed in `harness/results/cross.json`.
 <!-- cross:end -->

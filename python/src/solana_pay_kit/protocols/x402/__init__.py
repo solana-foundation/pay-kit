@@ -106,6 +106,17 @@ class X402Adapter:
         self._store: Store = replay_store if replay_store is not None else MemoryStore()
         self._recent_blockhash_provider = recent_blockhash_provider
 
+    def split_supported_extra(self) -> dict[str, object]:
+        """Sponsor commitments for the matching `/supported` kind's extra."""
+        return {
+            "maxSplits": self._config.x402.max_splits,
+            "ataCreationSponsored": self._config.x402.ata_creation_sponsored,
+        }
+
+    def supports_gate(self, gate: Gate) -> bool:
+        """Whether the sponsor advertises enough split capacity for this route."""
+        return len(gate.fees) <= self._config.x402.max_splits
+
     def accepts_entry(self, gate: Gate, request: Any) -> X402AcceptsEntry:
         """Build one ``accepts[]`` entry (the server x402 offer for ``gate``)."""
         coin = gate.amount.primary_coin()
@@ -137,6 +148,17 @@ class X402Adapter:
             "tokenProgram": token_program,
             "memo": _request_path(request),
         }
+        if gate.has_fees():
+            from solana_pay_kit.protocols.x402.exact.splits import validate_split_policy
+
+            extra["splits"] = [
+                {"payTo": fee.recipient, "amount": parse_units(fee.price.amount_string(), 6)} for fee in gate.fees
+            ]
+            candidate = {"payTo": pay_to, "amount": amount, "asset": asset, "extra": extra}
+            try:
+                validate_split_policy(candidate, self._config.x402.max_splits, self._config.x402.ata_creation_sponsored)
+            except ValueError as error:
+                raise ConfigurationError(str(error)) from error
         # caveat #5: stamp the server's recent blockhash into accepted.extra
         # so pay-kit Rust clients sign against the same chain state the server
         # broadcasts to. Canonical TS/Go clients ignore it; harmless on real
@@ -192,7 +214,14 @@ class X402Adapter:
         # for the route's parameters in BOTH wire shapes; the credential is never
         # trusted for them.
         offer = self.accepts_entry(gate, request)
-        verified = await verify_exact_credential(header, offer, signer, require_payment_identifier=False)
+        verified = await verify_exact_credential(
+            header,
+            offer,
+            signer,
+            require_payment_identifier=False,
+            max_splits=self._config.x402.max_splits,
+            ata_creation_sponsored=self._config.x402.ata_creation_sponsored,
+        )
         version = verified.version
         accepted = verified.accepted
         payload = verified.payload
@@ -376,6 +405,8 @@ async def verify_exact_credential(
     fee_payer: TransactionSigner,
     *,
     require_payment_identifier: bool,
+    max_splits: int = 0,
+    ata_creation_sponsored: bool = False,
 ) -> VerifiedExactCredential:
     """Run the x402 ``exact`` server checks that precede broadcast.
 
@@ -434,7 +465,13 @@ async def verify_exact_credential(
             code="invalid_exact_svm_payload_missing_transaction",
         )
 
-    ExactVerifier.verify(tx_base64, cast("dict[str, Any]", offer), [str(fee_payer.pubkey)])
+    ExactVerifier.verify(
+        tx_base64,
+        cast("dict[str, Any]", offer),
+        [str(fee_payer.pubkey)],
+        max_splits=max_splits,
+        ata_creation_sponsored=ata_creation_sponsored,
+    )
     cosigned_wire = await _co_sign(tx_base64, fee_payer)
     return VerifiedExactCredential(
         version=cast("int", version),

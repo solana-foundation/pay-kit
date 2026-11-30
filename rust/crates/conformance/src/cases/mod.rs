@@ -20,6 +20,7 @@ pub mod subscription;
 pub mod x402_batch;
 pub mod x402_exact;
 pub mod x402_policy;
+pub mod x402_splits;
 pub mod x402_tx_versions;
 pub mod x402_upto;
 
@@ -77,6 +78,7 @@ pub fn all() -> Vec<crate::case::Case> {
     out.extend(session::cases());
     out.extend(x402_exact::cases());
     out.extend(x402_policy::cases());
+    out.extend(x402_splits::cases());
     out.extend(x402_upto::cases());
     out.extend(x402_batch::cases());
     out.extend(subscription::cases());

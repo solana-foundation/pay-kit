@@ -1,0 +1,5561 @@
+[
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-v0",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-v1",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ],
+          "transactionVersions": [
+            0,
+            1
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-sponsored-ata",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "ataCreationRequired": true,
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-label",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "memo": "platform fee 💰",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-eight-v1",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "1",
+              "payTo": "Cdkrk8tujFY6mTyGwFgKpnbiGc1hqtXCog1qvUdKAe6D"
+            },
+            {
+              "amount": "1",
+              "payTo": "5WcE8o73vmsSZXeeWTLm3ty3fAJKCnBWRF6VuKUme5nu"
+            },
+            {
+              "amount": "1",
+              "payTo": "6JhaGdekBjU2RfiYWSjYdQAibx4LfSfTNFEeMUHnUVz7"
+            },
+            {
+              "amount": "1",
+              "payTo": "AB3FQHskSYuWVw4M9EpGdxNzrAjBNiYGpbH4CVzLFene"
+            },
+            {
+              "amount": "1",
+              "payTo": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew"
+            },
+            {
+              "amount": "1",
+              "payTo": "8sbwsw9cnbGTy8L4CN8guhQ4fU3T8D4Qiq71f72ECbKe"
+            },
+            {
+              "amount": "1",
+              "payTo": "6xmEmauWxYtFYTZD6BHwuV3GYNete3aT4iK5fHuN2WKm"
+            },
+            {
+              "amount": "1",
+              "payTo": "DqyLaEh7Kso3LtVpmWM8f8dpyWHXG7C1TkKwKoKiaFn5"
+            }
+          ],
+          "transactionVersions": [
+            1
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-label-boundary",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "memo": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-token-2022",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "decimals": 6,
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "ataCreationRequired": true,
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ],
+          "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-nine-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "1",
+              "payTo": "Cdkrk8tujFY6mTyGwFgKpnbiGc1hqtXCog1qvUdKAe6D"
+            },
+            {
+              "amount": "1",
+              "payTo": "5WcE8o73vmsSZXeeWTLm3ty3fAJKCnBWRF6VuKUme5nu"
+            },
+            {
+              "amount": "1",
+              "payTo": "6JhaGdekBjU2RfiYWSjYdQAibx4LfSfTNFEeMUHnUVz7"
+            },
+            {
+              "amount": "1",
+              "payTo": "AB3FQHskSYuWVw4M9EpGdxNzrAjBNiYGpbH4CVzLFene"
+            },
+            {
+              "amount": "1",
+              "payTo": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew"
+            },
+            {
+              "amount": "1",
+              "payTo": "8sbwsw9cnbGTy8L4CN8guhQ4fU3T8D4Qiq71f72ECbKe"
+            },
+            {
+              "amount": "1",
+              "payTo": "6xmEmauWxYtFYTZD6BHwuV3GYNete3aT4iK5fHuN2WKm"
+            },
+            {
+              "amount": "1",
+              "payTo": "DqyLaEh7Kso3LtVpmWM8f8dpyWHXG7C1TkKwKoKiaFn5"
+            },
+            {
+              "amount": "1",
+              "payTo": "AmAqM6xM43JxHv3npeWWNhz3X7Xuj246TedcRPa1HWj7"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-other-mint-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "asset": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-null-label-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "memo": null,
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-invalid-schema-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-payload",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-v0-packet-limit-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "ataCreationRequired": true,
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "Cdkrk8tujFY6mTyGwFgKpnbiGc1hqtXCog1qvUdKAe6D"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "5WcE8o73vmsSZXeeWTLm3ty3fAJKCnBWRF6VuKUme5nu"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "6JhaGdekBjU2RfiYWSjYdQAibx4LfSfTNFEeMUHnUVz7"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "AB3FQHskSYuWVw4M9EpGdxNzrAjBNiYGpbH4CVzLFene"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "8sbwsw9cnbGTy8L4CN8guhQ4fU3T8D4Qiq71f72ECbKe"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "6xmEmauWxYtFYTZD6BHwuV3GYNete3aT4iK5fHuN2WKm"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "DqyLaEh7Kso3LtVpmWM8f8dpyWHXG7C1TkKwKoKiaFn5"
+            }
+          ],
+          "transactionVersions": [
+            0
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-build-v1-nine-atas",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "ataCreationRequired": true,
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "Cdkrk8tujFY6mTyGwFgKpnbiGc1hqtXCog1qvUdKAe6D"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "5WcE8o73vmsSZXeeWTLm3ty3fAJKCnBWRF6VuKUme5nu"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "6JhaGdekBjU2RfiYWSjYdQAibx4LfSfTNFEeMUHnUVz7"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "AB3FQHskSYuWVw4M9EpGdxNzrAjBNiYGpbH4CVzLFene"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "Bow1CGKGDB9mNxeWdw85E2aCthQ1oZX4oFEe7fYT17ew"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "8sbwsw9cnbGTy8L4CN8guhQ4fU3T8D4Qiq71f72ECbKe"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "6xmEmauWxYtFYTZD6BHwuV3GYNete3aT4iK5fHuN2WKm"
+            },
+            {
+              "amount": "1",
+              "ataCreationRequired": true,
+              "payTo": "DqyLaEh7Kso3LtVpmWM8f8dpyWHXG7C1TkKwKoKiaFn5"
+            }
+          ],
+          "transactionVersions": [
+            1
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-zero-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "0",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-leading-zero-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "0250",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-negative-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "-1",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-fraction-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "1.5",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-numeric-amount-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": 250,
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-overflow-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "18446744073709551616",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "splits-exceed-amount",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-no-remainder-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "1000",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "splits-exceed-amount",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-excess-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "1001",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-duplicate-primary-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-duplicate-split-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "100",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            },
+            {
+              "amount": "100",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-label-bytes-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "memo": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Build the declared primary remainder and split legs; labels remain offchain. Reject malformed terms before signing.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-challenge",
+      "rejectReason": "invalid exact split terms"
+    },
+    "id": "x402-split-build-non-boolean-ata-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "signerSecretKey": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        234,
+        74,
+        108,
+        99,
+        226,
+        156,
+        82,
+        10,
+        190,
+        245,
+        80,
+        123,
+        19,
+        46,
+        197,
+        249,
+        149,
+        71,
+        118,
+        174,
+        190,
+        190,
+        123,
+        146,
+        66,
+        30,
+        234,
+        105,
+        20,
+        70,
+        210,
+        44
+      ],
+      "x402Offer": {
+        "amount": "1000",
+        "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "extra": {
+          "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+          "splits": [
+            {
+              "amount": "250",
+              "ataCreationRequired": "true",
+              "payTo": "Stake11111111111111111111111111111111111111"
+            }
+          ]
+        },
+        "maxTimeoutSeconds": 300,
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "scheme": "exact"
+      },
+      "x402SponsorCapabilities": {
+        "ataCreationSponsored": true,
+        "maxSplits": 8
+      },
+      "x402Version": 2
+    },
+    "intent": "x402-exact",
+    "mode": "build-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-35dd33c9c6"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing.",
+      "section": "5.6 Client Validation and Recipient Policy"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-verify-accept",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQWJZS2NtcXQvYTFnMFUrbWYzOU1Ud1k4Qm9zUVhaODFMbmU3aWxhZ2tOMFl2cld1K25iOXVIT25VV3JwbTB4WkZMN0xMWjQ5aDlIdnVEQk53MVVRa0FnQUlCQkFsbXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQXdaR2IrVWhGekwvN0syNmNzT2I1N3lNNWJ2Rjl4SnJMRU9iT2tBQUFBQUZTbE5hbVNraEJrMGs2SEZnMmpoOGZEVzEzYnlTdTRIa0g2aEFRUVZFalFiZDl1SFhaYUdUMmN2aFJzN3JlYXdjdElYdFgxczNrVHFNOVlWKy93Q3BPMFFzczVFaFYvRTZrejBCTkNndEF5dGYvczBCb3R2eHQza0dDTjhBTHFjQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVVGQUFVQ3VJZ0FBQVVBQ1FNQkFBQUFBQUFBQUFjRUF3Z0NBUW9NN2dJQUFBQUFBQUFHQndRRENBUUJDZ3o2QUFBQUFBQUFBQVlHQUNCNE5EQXljM0JzYVhSMlpYSnBabmxoTURBd01EQXdNREF3TURBd01EQXdNQUE9In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-1659a03107"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Each required payment leg MUST be matched to a distinct transfer instruction.",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-verify-ata-accept",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQjJEQ09oVkJOMGliSTRFaDZ6bkJ1S1ZjZit1M29tWDZ4MkxndkdFSGUzZmpTVUhZUGNBK2VVa0MwQWYwZ2tZek9McCtITVE4Z0dKZFNpdlM0SjJ2NEZnQUlCQnd4bXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQURCa1p2NVNFWE12L3NyYnB5dzV2bnZJemx1OFgzRW1zc1E1czZRQUFBQUFWS1UxcVpLU0VHVFNUb2NXRGFPSHg4TmJYZHZKSzdnZVFmcUVCQkJVU05CcUhZRjVFM1ZDcVlORGU5L2lwNnNsVi9VMXlLZUhJcmFLU2R3QUFBQUFBRzNmYmgxMldoazluTDRVYk82M21zSExTRjdWOWJONUU2alBXRmZ2OEFxVHRFTExPUklWZnhPcE05QVRRb0xRTXJYLzdOQWFMYjhiZDVCZ2pmQUM2bmpKY2xqMDRraWZHN1BSQXBGSTROZ3d0YUU1bmEveENFQkk1NzJOdnArRmtBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBWUdBQVVDK0NRQkFBWUFDUU1CQUFBQUFBQUFBQXNHQUFRSUNnVUpBUUVKQkFNS0FnRUtETzRDQUFBQUFBQUFCZ2tFQXdvRUFRb00rZ0FBQUFBQUFBQUdCd0FnZURRd01uTndiR2wwZG1WeWFXWjVZVEF3TURBd01EQXdNREF3TURBd01EQUEifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "ataCreationRequired": true,
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "ataCreationRequired": true,
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-1659a03107"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Each required payment leg MUST be matched to a distinct transfer instruction.",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "amount-mismatch",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-underpay-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQnNPTzBFb0pVMW1CQVR0bFhXWlJXK3BocGpnUEdyNWY0Z2RqZ2FBTG5NaHNNaEJYNlgxcGFkZThWUTBkajdCNUhPSXRKRkhaQ2YrNzhtRXJaM0VTc0xnQUlCQkFsbXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQXdaR2IrVWhGekwvN0syNmNzT2I1N3lNNWJ2Rjl4SnJMRU9iT2tBQUFBQUZTbE5hbVNraEJrMGs2SEZnMmpoOGZEVzEzYnlTdTRIa0g2aEFRUVZFalFiZDl1SFhaYUdUMmN2aFJzN3JlYXdjdElYdFgxczNrVHFNOVlWKy93Q3BPMFFzczVFaFYvRTZrejBCTkNndEF5dGYvczBCb3R2eHQza0dDTjhBTHFjQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVVGQUFVQ3VJZ0FBQVVBQ1FNQkFBQUFBQUFBQUFjRUF3Z0NBUW9NN2dJQUFBQUFBQUFHQndRRENBUUJDZ3o1QUFBQUFBQUFBQVlHQUNCNE5EQXljM0JzYVhSMlpYSnBabmwxTURBd01EQXdNREF3TURBd01EQXdNQUE9In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-523a1b5598"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Split legs MUST match their declared amount exactly",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "amount-mismatch",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-split-overpay-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBRGgxaGVaWUtYL3RvbVI3cU9KcVczaE5IV2FBNDY3ZWN5NS9xMUlpR01KeTlmMzBDOFNuR3VLVldMTHE2TGhpZHNPY3ZQWnQ3dk8ycnRPTlZjcHFjVURnQUlCQkFsbXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQXdaR2IrVWhGekwvN0syNmNzT2I1N3lNNWJ2Rjl4SnJMRU9iT2tBQUFBQUZTbE5hbVNraEJrMGs2SEZnMmpoOGZEVzEzYnlTdTRIa0g2aEFRUVZFalFiZDl1SFhaYUdUMmN2aFJzN3JlYXdjdElYdFgxczNrVHFNOVlWKy93Q3BPMFFzczVFaFYvRTZrejBCTkNndEF5dGYvczBCb3R2eHQza0dDTjhBTHFjQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVVGQUFVQ3VJZ0FBQVVBQ1FNQkFBQUFBQUFBQUFjRUF3Z0NBUW9NN2dJQUFBQUFBQUFHQndRRENBUUJDZ3o3QUFBQUFBQUFBQVlHQUNCNE5EQXljM0JzYVhSMlpYSnBabmx6TURBd01EQXdNREF3TURBd01EQXdNQUE9In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-523a1b5598"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Split legs MUST match their declared amount exactly",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "no-matching-transfer",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-missing-leg-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ0ZEWHl3eFVBd20ybnI2ZUt6ZU5QMnpzNmVPQ05vSHZ1SU1Pa1FkK1BrRGFQS2RUc0x1cUNidUppK2NhYVBGSXpiYjNnSnplSHp0ZE82ZVVEK3Nnc0ZnQUlCQkFobXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdBTUdSbS9sSVJjeS8reXR1bkxEbStlOGpPVzd4ZmNTYXl4RG16cEFBQUFBQlVwVFdwa3BJUVpOSk9oeFlObzRmSHcxdGQyOGtydUI1QitvUUVFRlJJMEczZmJoMTJXaGs5bkw0VWJPNjNtc0hMU0Y3VjliTjVFNmpQV0ZmdjhBcVR0RUxMT1JJVmZ4T3BNOUFUUW9MUU1yWC83TkFhTGI4YmQ1QmdqZkFDNm5BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBRUJBQUZBcmlJQUFBRUFBa0RBUUFBQUFBQUFBQUdCQU1IQWdFS0RPNENBQUFBQUFBQUJnVUFJSGcwTURKemNHeHBkSFpsY21sbWVXMHdNREF3TURBd01EQXdNREF3TURBd0FBPT0ifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-1659a03107"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Each required payment leg MUST be matched to a distinct transfer instruction.",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-extra-leg-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQlhiZE85QmhqTWp1aGtrUFZYZVBnQlZXRGtOc2dwbW03c09zSmZxdFpMOVVnWUZDaVltRUxQNnJTVThqemVTN09nekVzN0UzSGFmZ1ZkUzFhQm9Nc0tnQUlCQkFsbXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQXdaR2IrVWhGekwvN0syNmNzT2I1N3lNNWJ2Rjl4SnJMRU9iT2tBQUFBQUZTbE5hbVNraEJrMGs2SEZnMmpoOGZEVzEzYnlTdTRIa0g2aEFRUVZFalFiZDl1SFhaYUdUMmN2aFJzN3JlYXdjdElYdFgxczNrVHFNOVlWKy93Q3BPMFFzczVFaFYvRTZrejBCTkNndEF5dGYvczBCb3R2eHQza0dDTjhBTHFjQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVlGQUFVQ3VJZ0FBQVVBQ1FNQkFBQUFBQUFBQUFjRUF3Z0NBUW9NN2dJQUFBQUFBQUFHQndRRENBUUJDZ3o2QUFBQUFBQUFBQVlIQkFNSUJBRUtEUG9BQUFBQUFBQUFCZ1lBSUhnME1ESnpjR3hwZEhabGNtbG1lV1V3TURBd01EQXdNREF3TURBd01EQXdBQT09In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-1659a03107"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Each required payment leg MUST be matched to a distinct transfer instruction.",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "no-matching-transfer",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-wrong-recipient-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ2djOHp5UGFXTjB2NFd3bmZMTldVRWtLZmdiVlFYZnZFanZaZzF6ejMvTDg0N1dmT2dOVHVjZWVMUUVidGIvckxuOUd3Z21Xa0pGcnpYbHVoV2haWUpnQUlCQkFobXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdBTUdSbS9sSVJjeS8reXR1bkxEbStlOGpPVzd4ZmNTYXl4RG16cEFBQUFBQlVwVFdwa3BJUVpOSk9oeFlObzRmSHcxdGQyOGtydUI1QitvUUVFRlJJMEczZmJoMTJXaGs5bkw0VWJPNjNtc0hMU0Y3VjliTjVFNmpQV0ZmdjhBcVR0RUxMT1JJVmZ4T3BNOUFUUW9MUU1yWC83TkFhTGI4YmQ1QmdqZkFDNm5BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBRkJBQUZBcmlJQUFBRUFBa0RBUUFBQUFBQUFBQUdCQU1IQWdFS0RPNENBQUFBQUFBQUJnWUVBd2NDQVFvTStnQUFBQUFBQUFBR0JRQWdlRFF3TW5Od2JHbDBkbVZ5YVdaNWR6QXdNREF3TURBd01EQXdNREF3TURBQSJ9LCJ4NDAyVmVyc2lvbiI6Mn0=",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-1659a03107"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Each required payment leg MUST be matched to a distinct transfer instruction.",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "alsoConformant": [
+        {
+          "outcome": "reject",
+          "rejectCode": "fee-payer-not-authority"
+        }
+      ],
+      "alsoConformantReason": "Fee payer isolation (§2.1.1) and signer integrity (§2.1.4) may reject unauthorized ATA funding or an extra funding authority before the split-specific layout check.",
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-unmarked-ata-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVQwWjB2S2lpNTZTM3QrV0hlRDdvcmJTMi8vOG1pWXVncVQ5bThYZG52STZ5NXBEYWNCcjEzZm9STDAvZ0VVVHQxK2doRWwvaGxjWkR2ejgwc0N0SUZnQUlCQnd4bXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQURCa1p2NVNFWE12L3NyYnB5dzV2bnZJemx1OFgzRW1zc1E1czZRQUFBQUFWS1UxcVpLU0VHVFNUb2NXRGFPSHg4TmJYZHZKSzdnZVFmcUVCQkJVU05CcUhZRjVFM1ZDcVlORGU5L2lwNnNsVi9VMXlLZUhJcmFLU2R3QUFBQUFBRzNmYmgxMldoazluTDRVYk82M21zSExTRjdWOWJONUU2alBXRmZ2OEFxVHRFTExPUklWZnhPcE05QVRRb0xRTXJYLzdOQWFMYjhiZDVCZ2pmQUM2bmpKY2xqMDRraWZHN1BSQXBGSTROZ3d0YUU1bmEveENFQkk1NzJOdnArRmtBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBWUdBQVVDdUlnQUFBWUFDUU1CQUFBQUFBQUFBQXNHQUFRSUNnVUpBUUVKQkFNS0FnRUtETzRDQUFBQUFBQUFCZ2tFQXdvRUFRb00rZ0FBQUFBQUFBQUdCd0FnZURRd01uTndiR2wwZG1WeWFXWjVkVEF3TURBd01EQXdNREF3TURBd01EQUEifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-c7f07601a2"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "The Sponsor MUST also check that the created account is the ATA derived from the marked owner, asset, and the instruction's token program.",
+      "section": "5.4 Recipient ATA Creation (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "alsoConformant": [
+        {
+          "outcome": "reject",
+          "rejectCode": "fee-payer-not-authority"
+        }
+      ],
+      "alsoConformantReason": "Fee payer isolation (§2.1.1) and signer integrity (§2.1.4) may reject unauthorized ATA funding or an extra funding authority before the split-specific layout check.",
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-non-idempotent-ata-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQzlZT2dMbUVLa0VHTG95RkxUVFlQYlN1OWtvV1BudWNLSXdoTUNMbUZ3ajRSSnBEbk1yTExhSUI1dUtjSFdCL3BNM2VlU21wSTlZWCtsV2w0N3Mxd01nQUlCQnd4bXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQURCa1p2NVNFWE12L3NyYnB5dzV2bnZJemx1OFgzRW1zc1E1czZRQUFBQUFWS1UxcVpLU0VHVFNUb2NXRGFPSHg4TmJYZHZKSzdnZVFmcUVCQkJVU05CcUhZRjVFM1ZDcVlORGU5L2lwNnNsVi9VMXlLZUhJcmFLU2R3QUFBQUFBRzNmYmgxMldoazluTDRVYk82M21zSExTRjdWOWJONUU2alBXRmZ2OEFxVHRFTExPUklWZnhPcE05QVRRb0xRTXJYLzdOQWFMYjhiZDVCZ2pmQUM2bmpKY2xqMDRraWZHN1BSQXBGSTROZ3d0YUU1bmEveENFQkk1NzJOdnArRmtBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBWUdBQVVDK0NRQkFBWUFDUU1CQUFBQUFBQUFBQXNHQUFRSUNnVUpBQWtFQXdvQ0FRb003Z0lBQUFBQUFBQUdDUVFEQ2dRQkNnejZBQUFBQUFBQUFBWUhBQ0I0TkRBeWMzQnNhWFIyWlhKcFpubHVNREF3TURBd01EQXdNREF3TURBd01BQT0ifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "ataCreationRequired": true,
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "ataCreationRequired": true,
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-c7f07601a2"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "The Sponsor MUST also check that the created account is the ATA derived from the marked owner, asset, and the instruction's token program.",
+      "section": "5.4 Recipient ATA Creation (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "alsoConformant": [
+        {
+          "outcome": "reject",
+          "rejectCode": "fee-payer-not-authority"
+        }
+      ],
+      "alsoConformantReason": "Fee payer isolation (§2.1.1) and signer integrity (§2.1.4) may reject unauthorized ATA funding or an extra funding authority before the split-specific layout check.",
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-ata-address-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ3IrcDhSVUcvMzVwS2ZHQUYza05rc1liMXR6YUdVNDNiL29TUjE0YS9ybkxQM3NOS2VWR1Ewa1VRTWNIUURIR3BJY3AyTURxb2lOczZvSFcxRnQvOE9nQUlCQnd4bXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQURCa1p2NVNFWE12L3NyYnB5dzV2bnZJemx1OFgzRW1zc1E1czZRQUFBQUFWS1UxcVpLU0VHVFNUb2NXRGFPSHg4TmJYZHZKSzdnZVFmcUVCQkJVU05CcUhZRjVFM1ZDcVlORGU5L2lwNnNsVi9VMXlLZUhJcmFLU2R3QUFBQUFBRzNmYmgxMldoazluTDRVYk82M21zSExTRjdWOWJONUU2alBXRmZ2OEFxVHRFTExPUklWZnhPcE05QVRRb0xRTXJYLzdOQWFMYjhiZDVCZ2pmQUM2bmpKY2xqMDRraWZHN1BSQXBGSTROZ3d0YUU1bmEveENFQkk1NzJOdnArRmtBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBWUdBQVVDK0NRQkFBWUFDUU1CQUFBQUFBQUFBQXNHQUFJSUNnVUpBUUVKQkFNS0FnRUtETzRDQUFBQUFBQUFCZ2tFQXdvRUFRb00rZ0FBQUFBQUFBQUdCd0FnZURRd01uTndiR2wwZG1WeWFXWjVZVEF3TURBd01EQXdNREF3TURBd01EQUEifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "ataCreationRequired": true,
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "ataCreationRequired": true,
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-c7f07601a2"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "The Sponsor MUST also check that the created account is the ATA derived from the marked owner, asset, and the instruction's token program.",
+      "section": "5.4 Recipient ATA Creation (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "alsoConformant": [
+        {
+          "outcome": "reject",
+          "rejectCode": "unexpected-instruction"
+        }
+      ],
+      "alsoConformantReason": "Fee payer isolation (§2.1.1) and signer integrity (§2.1.4) may reject unauthorized ATA funding or an extra funding authority before the split-specific layout check.",
+      "outcome": "reject",
+      "rejectCode": "mixed-funding-authority",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-mixed-authority-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkF3QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBRFAxcXhjQm9GbFNta2I1TU1OZ0FUWmVLM3JFTHJvY0Nmc1ZvcWE5V0R1bUZnM0Zpdkh5UXVmd0pGK0ZqMjNLajQ5NEs1UFNBdUVuRGNTRTZlOXRXb09ST2FPTUNIamJSTHk2ZFZnTExyVCtiRHV3S3F5cWN4UkpYS2Z4eUkzTmJBY1crY1VrdEZkUERBb2o1Nm12OHI5ZjBabGVnY2tDTGJocGFTbnhqd0hESUFEQWdRTFpyNStNeXg2UlRNeXZaMEtmMzJ3VmZYRjd4b0dyYVp0bUxPZnRvRU1SenBEQkd2K1FKS3o2VW1VNnRvVjNNSU5pcW9IdGxqOU9WVHJqZzc3aTl5bDN1cEtiR1BpbkZJS3Z2VlFleE11eGZtVlIzYXV2cjU3a2tJZTZta1VSdElzQmRML1dWYnBXNFpEckVCL2JiVnVyaVk1ZEpCZEVDUG5IYVBlVXlqaHlsc1RkbEk3NS9VcjVZQTBVNWh2YVNmOU5Fd2huc2lSRE84YUFGZDdzMVcvSkd1RS9sUUZtWkNtNmlNSTNHV0lWYTJWaW1VZUZGY21JL2Y2MDVQYnNCUHM3WGVpbmVDRG4zN1pFMHZzcndITmxwYkJwODJHUm9wYy8vVnYraVFuMXNBREJrWnY1U0VYTXYvc3JicHl3NXZudkl6bHU4WDNFbXNzUTVzNlFBQUFBQVZLVTFxWktTRUdUU1RvY1dEYU9IeDhOYlhkdkpLN2dlUWZxRUJCQlVTTkJ0MzI0ZGRsb1pQWnkrRkd6dXQ1ckJ5MGhlMWZXemVST296MWhYNy9BS2s3UkN5emtTRlg4VHFUUFFFMEtDMERLMS8relFHaTIvRzNlUVlJM3dBdXB3QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQlFjQUJRSzRpQUFBQndBSkF3RUFBQUFBQUFBQUNRUUZDZ01DQ2d6dUFnQUFBQUFBQUFZSkJBUUtCZ0VLRFBvQUFBQUFBQUFBQmdnQUlIZzBNREp6Y0d4cGRIWmxjbWxtZVcwd01EQXdNREF3TURBd01EQXdNREF3QUE9PSJ9LCJ4NDAyVmVyc2lvbiI6Mn0=",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-b6b3f74f46"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Transfer legs that use different authorities MUST be rejected with invalid_exact_svm_payload_split_authority_mismatch.",
+      "section": "5.5 Capability Advertisement and Sponsor Acceptance with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "alsoConformant": [
+        {
+          "outcome": "reject",
+          "rejectCode": "fee-payer-not-authority"
+        }
+      ],
+      "alsoConformantReason": "Fee payer isolation (§2.1.1) and signer integrity (§2.1.4) may reject unauthorized ATA funding or an extra funding authority before the split-specific layout check.",
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-client-funded-ata-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQjh4ek9Vblpjb1RuM3F5NUk1cHZtYmMyQUM2akxERi8xaTh1QUp4dEpSWkRKTXdEMHNta29JV3dGQjBuNVM1SGVkRG42S2krTWtCUGFiaEFRc3RDWU9nQUlBQnd4bXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQURCa1p2NVNFWE12L3NyYnB5dzV2bnZJemx1OFgzRW1zc1E1czZRQUFBQUFWS1UxcVpLU0VHVFNUb2NXRGFPSHg4TmJYZHZKSzdnZVFmcUVCQkJVU05CcUhZRjVFM1ZDcVlORGU5L2lwNnNsVi9VMXlLZUhJcmFLU2R3QUFBQUFBRzNmYmgxMldoazluTDRVYk82M21zSExTRjdWOWJONUU2alBXRmZ2OEFxVHRFTExPUklWZnhPcE05QVRRb0xRTXJYLzdOQWFMYjhiZDVCZ2pmQUM2bmpKY2xqMDRraWZHN1BSQXBGSTROZ3d0YUU1bmEveENFQkk1NzJOdnArRmtBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBWUdBQVVDK0NRQkFBWUFDUU1CQUFBQUFBQUFBQXNHQVFRSUNnVUpBUUVKQkFNS0FnRUtETzRDQUFBQUFBQUFCZ2tFQXdvRUFRb00rZ0FBQUFBQUFBQUdCd0FnZURRd01uTndiR2wwZG1WeWFXWjVZekF3TURBd01EQXdNREF3TURBd01EQUEifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "ataCreationRequired": true,
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "ataCreationRequired": true,
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-c7f07601a2"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "The Sponsor MUST also check that the created account is the ATA derived from the marked owner, asset, and the instruction's token program.",
+      "section": "5.4 Recipient ATA Creation (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "alsoConformant": [
+        {
+          "outcome": "reject",
+          "rejectCode": "fee-payer-not-authority"
+        }
+      ],
+      "alsoConformantReason": "Fee payer isolation (§2.1.1) and signer integrity (§2.1.4) may reject unauthorized ATA funding or an extra funding authority before the split-specific layout check.",
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-wrong-ata-mint-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBRFNGLzAvdFhtRGRhVjAzNVRSM21YbHMxNFNSeC8weU9mT1JUVFRZYUtYYlpja1Z0UUlvSjVkbjE2Y2RIQzBqbkQyL2VtQXdzbTVwSjY3UTBOWXpiMFBnQUlCQ0E1bXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdONGtEYzQ5eGFocWNnUnNHdnpqQ0dxVjJxamVBaG4vTWZEN1RMRk16a2VqN1hlaW5lQ0RuMzdaRTB2c3J3SE5scGJCcDgyR1JvcGMvL1Z2K2lRbjFzQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFNR1JtL2xJUmN5Lyt5dHVuTERtK2U4ak9XN3hmY1NheXhEbXpwQUFBQUFCVXBUV3BrcElRWk5KT2h4WU5vNGZIdzF0ZDI4a3J1QjVCK29RRUVGUkkwR29kZ1hrVGRVS3BnME43MytLbnF5Vlg5VFhJcDRjaXRvcEozQUFBQUFBQWJkOXVIWFphR1QyY3ZoUnM3cmVhd2N0SVh0WDFzM2tUcU05WVYrL3dDcE8wUXNzNUVoVi9FNmt6MEJOQ2d0QXl0Zi9zMEJvdHZ4dDNrR0NOOEFMcWVNbHlXUFRpU0o4YnM5RUNrVWpnMkRDMW9UbWRyL0VJUUVqbnZZMituNFdjNEJEbUN2N2JJbkY3MWpHUzlVRkZvL2xsb3p1NExTeHdLZXNzNGVJSUprQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUdCd0FGQXZna0FRQUhBQWtEQVFBQUFBQUFBQUFNQmdBRUNRMEdDZ0VCQ2dRREN3SUJDZ3p1QWdBQUFBQUFBQVlLQkFNTEJRRUtEUG9BQUFBQUFBQUFCZ2dBSUhnME1ESnpjR3hwZEhabGNtbG1lWGN3TURBd01EQXdNREF3TURBd01EQXdBQT09In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "ataCreationRequired": true,
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "ataCreationRequired": true,
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-c7f07601a2"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "The Sponsor MUST also check that the created account is the ATA derived from the marked owner, asset, and the instruction's token program.",
+      "section": "5.4 Recipient ATA Creation (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-verify-sponsor-recipient-ata-accept",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsInBheVRvIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkifV19LCJtYXhUaW1lb3V0U2Vjb25kcyI6MzAwLCJuZXR3b3JrIjoic29sYW5hOkV0V1RSQUJaYVlxNmlNZmVZS291UnUxNjZWVTJ4cWExIiwicGF5VG8iOiJDWGhyRlpKTEtxanptUDNzallMY0Y0ZFRlWFdLQ3k5ZTJTWFhaMllvNk1QWSIsInNjaGVtZSI6ImV4YWN0In0sInBheWxvYWQiOnsidHJhbnNhY3Rpb24iOiJBZ0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUIrY1YyUFpQRk1BSjhiNFBxMlVnQkM0OGl5dit1ZkU1NlhEbWNjeTBhTncveVhQTWtEeVFZWjl4WHM2ajVkTlpUcTBYNGJnYkxMZklIVVNKdVJNcndNZ0FJQkJndG12bjR6TEhwRk16SzluUXAvZmJCVjljWHZHZ2F0cG0yWXM1KzJnUXhIT3VwS2JHUGluRklLdnZWUWV4TXV4Zm1WUjNhdXZyNTdra0llNm1rVVJ0SXNCZEwvV1ZicFc0WkRyRUIvYmJWdXJpWTVkSkJkRUNQbkhhUGVVeWpoeWxzVDBmcWFuc1pKRTlrTmt5ZUg1TlJtbGIyYlBWTm5kR2U3VzZFcHhMcy96R3VFL2xRRm1aQ202aU1JM0dXSVZhMlZpbVVlRkZjbUkvZjYwNVBic0JQc0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFEQmtadjVTRVhNdi9zcmJweXc1dm52SXpsdThYM0Vtc3NRNXM2UUFBQUFBVktVMXFaS1NFR1RTVG9jV0RhT0h4OE5iWGR2Sks3Z2VRZnFFQkJCVVNOQnQzMjRkZGxvWlBaeStGR3p1dDVyQnkwaGUxZld6ZVJPb3oxaFg3L0FLazdSQ3l6a1NGWDhUcVRQUUUwS0MwREsxLyt6UUdpMi9HM2VRWUkzd0F1cDR5WEpZOU9KSW54dXowUUtSU09EWU1MV2hPWjJ2OFFoQVNPZTlqYjZmaFpBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBR0JnQUZBdmdrQVFBR0FBa0RBUUFBQUFBQUFBQUtCZ0FEQUFrRkNBRUJDQVFFQ1FJQkNnenVBZ0FBQUFBQUFBWUlCQVFKQXdFS0RQb0FBQUFBQUFBQUJnY0FJSGcwTURKemNHeHBkSFpsY21sbWVYTXdNREF3TURBd01EQXdNREF3TURBd0FBPT0ifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "ataCreationRequired": true,
+            "payTo": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "ataCreationRequired": true,
+          "payTo": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-1659a03107"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Each required payment leg MUST be matched to a distinct transfer instruction.",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "accept",
+      "x402EnvelopeShape": {
+        "acceptedAmount": "1000",
+        "acceptedAsset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "acceptedNetwork": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "acceptedPayTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+        "acceptedScheme": "exact",
+        "hasAccepted": true,
+        "payloadHasTransaction": true,
+        "x402Version": 2
+      }
+    },
+    "id": "x402-split-verify-primary-ata-without-splits-accept",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOltdfSwibWF4VGltZW91dFNlY29uZHMiOjMwMCwibmV0d29yayI6InNvbGFuYTpFdFdUUkFCWmFZcTZpTWZlWUtvdVJ1MTY2VlUyeHFhMSIsInBheVRvIjoiQ1hockZaSkxLcWp6bVAzc2pZTGNGNGRUZVhXS0N5OWUyU1hYWjJZbzZNUFkiLCJzY2hlbWUiOiJleGFjdCJ9LCJwYXlsb2FkIjp7InRyYW5zYWN0aW9uIjoiQWdBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFCcjc0aE10L0ZvWXJreDNTTkhJMEdXWis4d3A0NVdtZGk1aVZURG5NeVlSMjdFL0xxd2ZxVUU2c0VRY0ZRc0NyNVl2N1FQQUpVSXNZRlBSYVc1aVl3TWdBSUJCd3Rtdm40ekxIcEZNeks5blFwL2ZiQlY5Y1h2R2dhdHBtMllzNSsyZ1F4SE91cEtiR1BpbkZJS3Z2VlFleE11eGZtVlIzYXV2cjU3a2tJZTZta1VSdElzQmRML1dWYnBXNFpEckVCL2JiVnVyaVk1ZEpCZEVDUG5IYVBlVXlqaHlsdHJoUDVVQlptUXB1b2pDTnhsaUZXdGxZcGxIaFJYSmlQMyt0T1QyN0FUN0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBd1pHYitVaEZ6TC83SzI2Y3NPYjU3eU01YnZGOXhKckxFT2JPa0FBQUFBRlNsTmFtU2toQmswazZIRmcyamg4ZkRXMTNieVN1NEhrSDZoQVFRVkVqUWJkOXVIWFphR1QyY3ZoUnM3cmVhd2N0SVh0WDFzM2tUcU05WVYrL3dDcE8wUXNzNUVoVi9FNmt6MEJOQ2d0QXl0Zi9zMEJvdHZ4dDNrR0NOOEFMcWVNbHlXUFRpU0o4YnM5RUNrVWpnMkRDMW9UbWRyL0VJUUVqbnZZMituNFdhdE9Lek1lUzA4NkZVSzY0UGxWM1YwekEwbkhUcUhIQ3BJRjdBWlZDU0l6QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUZCUUFGQW1EcUFBQUZBQWtEQVFBQUFBQUFBQUFKQmdBQ0NnZ0VCd0VCQndRRENBSUJDZ3pvQXdBQUFBQUFBQVlHQUNCNE5EQXljM0JzYVhSMlpYSnBabmx3TURBd01EQXdNREF3TURBd01EQXdNQUE9In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationRequired": true,
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "ataCreationRequired": true,
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": []
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 0,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": []
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-1659a03107"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "Each required payment leg MUST be matched to a distinct transfer instruction.",
+      "section": "5.3 Payment Outcome with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-primary-ata-unsponsored-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOltdfSwibWF4VGltZW91dFNlY29uZHMiOjMwMCwibmV0d29yayI6InNvbGFuYTpFdFdUUkFCWmFZcTZpTWZlWUtvdVJ1MTY2VlUyeHFhMSIsInBheVRvIjoiQ1hockZaSkxLcWp6bVAzc2pZTGNGNGRUZVhXS0N5OWUyU1hYWjJZbzZNUFkiLCJzY2hlbWUiOiJleGFjdCJ9LCJwYXlsb2FkIjp7InRyYW5zYWN0aW9uIjoiQWdBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFCcjc0aE10L0ZvWXJreDNTTkhJMEdXWis4d3A0NVdtZGk1aVZURG5NeVlSMjdFL0xxd2ZxVUU2c0VRY0ZRc0NyNVl2N1FQQUpVSXNZRlBSYVc1aVl3TWdBSUJCd3Rtdm40ekxIcEZNeks5blFwL2ZiQlY5Y1h2R2dhdHBtMllzNSsyZ1F4SE91cEtiR1BpbkZJS3Z2VlFleE11eGZtVlIzYXV2cjU3a2tJZTZta1VSdElzQmRML1dWYnBXNFpEckVCL2JiVnVyaVk1ZEpCZEVDUG5IYVBlVXlqaHlsdHJoUDVVQlptUXB1b2pDTnhsaUZXdGxZcGxIaFJYSmlQMyt0T1QyN0FUN0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBd1pHYitVaEZ6TC83SzI2Y3NPYjU3eU01YnZGOXhKckxFT2JPa0FBQUFBRlNsTmFtU2toQmswazZIRmcyamg4ZkRXMTNieVN1NEhrSDZoQVFRVkVqUWJkOXVIWFphR1QyY3ZoUnM3cmVhd2N0SVh0WDFzM2tUcU05WVYrL3dDcE8wUXNzNUVoVi9FNmt6MEJOQ2d0QXl0Zi9zMEJvdHZ4dDNrR0NOOEFMcWVNbHlXUFRpU0o4YnM5RUNrVWpnMkRDMW9UbWRyL0VJUUVqbnZZMituNFdhdE9Lek1lUzA4NkZVSzY0UGxWM1YwekEwbkhUcUhIQ3BJRjdBWlZDU0l6QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUZCUUFGQW1EcUFBQUZBQWtEQVFBQUFBQUFBQUFKQmdBQ0NnZ0VCd0VCQndRRENBSUJDZ3pvQXdBQUFBQUFBQVlHQUNCNE5EQXljM0JzYVhSMlpYSnBabmx3TURBd01EQXdNREF3TURBd01EQXdNQUE9In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationRequired": true,
+      "x402ServerAtaCreationSponsored": false,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "ataCreationRequired": true,
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": []
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 0,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": []
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-28c1715806"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "The funding payer of every CreateIdempotent in the transaction MUST be the feePayer",
+      "section": "5.4 Recipient ATA Creation (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "too-many-splits",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-unadvertised-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ3NSa2NXWHdnYXdxMEdKTmI2VUdqYzFDRDhjOGhBNWZiemc4U2Nqanp0UW5BL09MMWQ0VnRxOUJGMHBmUjBwUUg5VmpiZGd4aUd3OXU5V2lqZHF3VUJnQUlCQkFsbXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQXdaR2IrVWhGekwvN0syNmNzT2I1N3lNNWJ2Rjl4SnJMRU9iT2tBQUFBQUZTbE5hbVNraEJrMGs2SEZnMmpoOGZEVzEzYnlTdTRIa0g2aEFRUVZFalFiZDl1SFhaYUdUMmN2aFJzN3JlYXdjdElYdFgxczNrVHFNOVlWKy93Q3BPMFFzczVFaFYvRTZrejBCTkNndEF5dGYvczBCb3R2eHQza0dDTjhBTHFjQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQVVGQUFVQ3VJZ0FBQVVBQ1FNQkFBQUFBQUFBQUFjRUF3Z0NBUW9NN2dJQUFBQUFBQUFHQndRRENBUUJDZ3o2QUFBQUFBQUFBQVlHQUNCNE5EQXljM0JzYVhSMlpYSnBabmwxTURBd01EQXdNREF3TURBd01EQXdNQUE9In0sIng0MDJWZXJzaW9uIjoyfQ==",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": true,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 0,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-3f3b38ec0d"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "the Sponsor does not accept splits and MUST reject requirements carrying a non-empty splits array.",
+      "section": "5.5 Capability Advertisement and Sponsor Acceptance with Splits (MUST)"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "Verify a real kit-built split payment against independently configured route terms and sponsor capabilities.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "unexpected-instruction",
+      "rejectReason": "invalid exact split transaction or sponsor capability"
+    },
+    "id": "x402-split-verify-unsponsored-ata-reject",
+    "input": {
+      "rpcFixtures": {
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "11111111111111111111111111111111"
+      },
+      "x402PaymentHeader": "eyJhY2NlcHRlZCI6eyJhbW91bnQiOiIxMDAwIiwiYXNzZXQiOiI0ek1NQzlzcnQ1Umk1WDE0R0FnWGhhSGlpM0duUEFFRVJZUEpnWkpEbmNEVSIsImV4dHJhIjp7ImZlZVBheWVyIjoiN3Y1NE5XZEJ0a2p1QUZKckxHc1MyU1hudWs4bkthbTgxbVpKZWVZeFZGaTkiLCJzcGxpdHMiOlt7ImFtb3VudCI6IjI1MCIsImF0YUNyZWF0aW9uUmVxdWlyZWQiOnRydWUsInBheVRvIjoiU3Rha2UxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9XX0sIm1heFRpbWVvdXRTZWNvbmRzIjozMDAsIm5ldHdvcmsiOiJzb2xhbmE6RXRXVFJBQlphWXE2aU1mZVlLb3VSdTE2NlZVMnhxYTEiLCJwYXlUbyI6IkNYaHJGWkpMS3Fqem1QM3NqWUxjRjRkVGVYV0tDeTllMlNYWFoyWW82TVBZIiwic2NoZW1lIjoiZXhhY3QifSwicGF5bG9hZCI6eyJ0cmFuc2FjdGlvbiI6IkFnQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU1CSGVaRERkNTFQM2pLY3JvRTJuenhmZ1B3czdNam9TWWRIRDQyUllsTk0wZmcyaWk3Ym50UmVmYUliSHFqbllnSzRkWGlabVdwMjRtTUgyblNGSUlnQUlCQnd4bXZuNHpMSHBGTXpLOW5RcC9mYkJWOWNYdkdnYXRwbTJZczUrMmdReEhPdXBLYkdQaW5GSUt2dlZRZXhNdXhmbVZSM2F1dnI1N2trSWU2bWtVUnRJc0JkTC9XVmJwVzRaRHJFQi9iYlZ1cmlZNWRKQmRFQ1BuSGFQZVV5amh5bHRyaFA1VUJabVFwdW9qQ054bGlGV3RsWXBsSGhSWEppUDMrdE9UMjdBVDdPMTNvcDNnZzU5KzJSTkw3SzhCelphV3dhZk5oa2FLWFAvMWIvb2tKOWJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQURCa1p2NVNFWE12L3NyYnB5dzV2bnZJemx1OFgzRW1zc1E1czZRQUFBQUFWS1UxcVpLU0VHVFNUb2NXRGFPSHg4TmJYZHZKSzdnZVFmcUVCQkJVU05CcUhZRjVFM1ZDcVlORGU5L2lwNnNsVi9VMXlLZUhJcmFLU2R3QUFBQUFBRzNmYmgxMldoazluTDRVYk82M21zSExTRjdWOWJONUU2alBXRmZ2OEFxVHRFTExPUklWZnhPcE05QVRRb0xRTXJYLzdOQWFMYjhiZDVCZ2pmQUM2bmpKY2xqMDRraWZHN1BSQXBGSTROZ3d0YUU1bmEveENFQkk1NzJOdnArRmtBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBWUdBQVVDK0NRQkFBWUFDUU1CQUFBQUFBQUFBQXNHQUFRSUNnVUpBUUVKQkFNS0FnRUtETzRDQUFBQUFBQUFCZ2tFQXdvRUFRb00rZ0FBQUFBQUFBQUdCd0FnZURRd01uTndiR2wwZG1WeWFXWjVkVEF3TURBd01EQXdNREF3TURBd01EQUEifSwieDQwMlZlcnNpb24iOjJ9",
+      "x402ServerAmount": "1000",
+      "x402ServerAtaCreationSponsored": false,
+      "x402ServerCurrency": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      "x402ServerExtra": {
+        "feePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+        "splits": [
+          {
+            "amount": "250",
+            "ataCreationRequired": true,
+            "payTo": "Stake11111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "x402ServerFeePayer": "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+      "x402ServerFeePayerSecretKey": [
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        11,
+        102,
+        190,
+        126,
+        51,
+        44,
+        122,
+        69,
+        51,
+        50,
+        189,
+        157,
+        10,
+        127,
+        125,
+        176,
+        85,
+        245,
+        197,
+        239,
+        26,
+        6,
+        173,
+        166,
+        109,
+        152,
+        179,
+        159,
+        182,
+        129,
+        12,
+        71,
+        58
+      ],
+      "x402ServerMaxSplits": 8,
+      "x402ServerNetwork": "devnet",
+      "x402ServerRecipient": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+      "x402ServerSplits": [
+        {
+          "amount": "250",
+          "ataCreationRequired": true,
+          "payTo": "Stake11111111111111111111111111111111111111"
+        }
+      ]
+    },
+    "intent": "x402-exact",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-28c1715806"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
+      "quote": "The funding payer of every CreateIdempotent in the transaction MUST be the feePayer",
+      "section": "5.4 Recipient ATA Creation (MUST)"
+    },
+    "tier": "offline"
+  }
+]

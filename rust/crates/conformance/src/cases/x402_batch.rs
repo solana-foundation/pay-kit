@@ -55,7 +55,7 @@ const WITHDRAW_ENFORCED: &str = "X402-180abaa115";
 const PAYER_NOT_FEE_PAYER: &str = "X402-d171becfd9";
 const AUTHORIZER_NOT_FEE_PAYER: &str = "X402-2f8ea170e2";
 const CONFIG_NOT_FEE_PAYER: &str = "X402-13c8fefbbf";
-const ACCEPTED_EQUAL: &str = "X402-d29d49ebde";
+const ACCEPTED_EQUAL: &str = "X402-7b74ad9aac";
 const VERSION_TWO: &str = "X402-c3d9b43d25";
 const PAYLOAD_VARIANTS: &str = "X402-3485cafa46";
 const DEPOSIT_VOUCHER: &str = "X402-24cd5fed02";
@@ -204,7 +204,7 @@ fn ra_spec() -> SpecRef {
 fn accepted_spec() -> SpecRef {
     s(
         "4.5 Facilitator Interface",
-        "For every request, `paymentPayload.accepted` MUST equal `paymentRequirements`.",
+        "`paymentPayload.accepted` MUST equal `paymentRequirements`, ignoring the",
     )
 }
 fn policy_spec(quote: &str) -> SpecRef {

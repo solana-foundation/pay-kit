@@ -22,6 +22,13 @@ use crate::x402::{
 /// payment, matching the TypeScript, Go and Python reference clients.
 pub const X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT: u32 = 4 * 1024 * 1024;
 
+// A basic transfer needs 20k CU; each additional transfer and idempotent ATA
+// receives the canonical client's 15k and 40k allowance. Nine legs cap at 400k.
+const BASE_COMPUTE_UNITS: u32 = 20_000;
+const SPLIT_COMPUTE_UNITS: u32 = 15_000;
+const ATA_COMPUTE_UNITS: u32 = 40_000;
+const MAX_COMPUTE_UNITS: u32 = 400_000;
+
 /// Build a payment transaction from x402 payment requirements.
 ///
 /// Returns a `PaymentPayload` ready to be wrapped in `PAYMENT-SIGNATURE`.
@@ -39,6 +46,11 @@ pub async fn build_payment(
             "refusing to sign a non-exact offer as an exact payment".into(),
         ));
     }
+    let split_legs = if crate::x402::exact::uses_split_terms(requirements) {
+        Some(crate::x402::exact::payment_legs(requirements)?)
+    } else {
+        None
+    };
     let amount: u64 = requirements
         .amount
         .parse()
@@ -66,26 +78,75 @@ pub async fn build_payment(
     // Version 1 also carries a loaded-account-data budget (§1.5: it MUST be
     // set); the reference x402 clients request 4 MiB, which covers the mainnet
     // Token-2022 program data (about 1.4 MiB) and the rest of a payment.
-    let budget = crate::core::tx::ComputeBudget {
+    let mut budget = crate::core::tx::ComputeBudget {
         loaded_accounts_data_size_limit: X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT,
-        ..crate::core::tx::ComputeBudget::new(20_000, 1)
+        ..crate::core::tx::ComputeBudget::new(BASE_COMPUTE_UNITS, 1)
     };
 
     let cluster = signing_cluster(requirements)?;
     let mint = try_resolve_mint(&requirements.currency, Some(cluster))?;
 
     if let Some(mint_str) = mint {
-        let decimals = payment_decimals_async(rpc, requirements).await?;
-        build_spl_instructions(
-            &mut instructions,
-            &signer_pubkey,
-            &recipient,
-            mint_str,
-            requirements,
-            amount,
-            decimals,
-        )?;
+        let (decimals, token_program) = payment_mint_metadata_async(rpc, requirements).await?;
+        let mut resolved = requirements.clone();
+        resolved.decimals = Some(decimals);
+        resolved.token_program = Some(token_program);
+        let requirements = &resolved;
+        if let Some(legs) = split_legs.as_ref() {
+            let fee_payer = fee_payer_pubkey.ok_or_else(|| {
+                Error::Other("split_ata_creation_not_authorized: missing fee payer".into())
+            })?;
+            let mint_key =
+                Pubkey::from_str(mint_str).map_err(|error| Error::Other(error.to_string()))?;
+            let program = Pubkey::from_str(
+                requirements
+                    .token_program
+                    .as_deref()
+                    .unwrap_or(programs::TOKEN_PROGRAM),
+            )
+            .map_err(|error| Error::Other(error.to_string()))?;
+            let creations = append_split_creations(
+                rpc,
+                &mut instructions,
+                legs,
+                &fee_payer,
+                &mint_key,
+                &program,
+            )
+            .await;
+            let extra_transfers = u32::try_from(legs.len() - 1).expect("at most eight splits");
+            budget.unit_limit = (BASE_COMPUTE_UNITS
+                + extra_transfers * SPLIT_COMPUTE_UNITS
+                + creations * ATA_COMPUTE_UNITS)
+                .min(MAX_COMPUTE_UNITS);
+            for leg in legs {
+                build_spl_instructions(
+                    &mut instructions,
+                    &signer_pubkey,
+                    &leg.owner,
+                    mint_str,
+                    requirements,
+                    leg.amount,
+                    decimals,
+                )?;
+            }
+        } else {
+            build_spl_instructions(
+                &mut instructions,
+                &signer_pubkey,
+                &recipient,
+                mint_str,
+                requirements,
+                amount,
+                decimals,
+            )?;
+        }
     } else {
+        if split_legs.is_some() {
+            return Err(Error::Other(
+                "invalid_exact_svm_splits_invalid: SPL assets required".into(),
+            ));
+        }
         build_sol_instructions(&mut instructions, &signer_pubkey, &recipient, amount)?;
     }
 
@@ -439,19 +500,37 @@ pub fn payment_decimals(rpc: &RpcClient, requirements: &PaymentRequirements) -> 
 }
 
 /// [`payment_decimals`] without blocking the async runtime on the mint read.
-async fn payment_decimals_async(
+async fn payment_mint_metadata_async(
     rpc: &solana_rpc_client::nonblocking::rpc_client::RpcClient,
     requirements: &PaymentRequirements,
-) -> Result<u8, Error> {
-    if let Some(decimals) = requirements.decimals {
-        return Ok(decimals);
+) -> Result<(u8, String), Error> {
+    if let (Some(decimals), Some(program)) =
+        (requirements.decimals, requirements.token_program.as_ref())
+    {
+        if program != programs::TOKEN_PROGRAM && program != programs::TOKEN_2022_PROGRAM {
+            return Err(Error::Other(
+                "invalid challenge: unsupported token program".into(),
+            ));
+        }
+        return Ok((decimals, program.clone()));
     }
     let mint = decimals_mint(requirements)?;
     let account = rpc
         .get_account(&mint)
         .await
-        .map_err(|e| Error::Rpc(format!("failed to read mint {mint}: {e}")))?;
-    mint_decimals(&mint, &account.owner, &account.data)
+        .map_err(|error| Error::Rpc(format!("failed to read mint {mint}: {error}")))?;
+    let decimals = mint_decimals(&mint, &account.owner, &account.data)?;
+    if requirements.decimals.is_some_and(|hint| hint != decimals)
+        || requirements
+            .token_program
+            .as_ref()
+            .is_some_and(|hint| hint != &account.owner.to_string())
+    {
+        return Err(Error::Other(
+            "invalid challenge: mint metadata hints disagree with the mint".into(),
+        ));
+    }
+    Ok((decimals, account.owner.to_string()))
 }
 
 fn decimals_mint(requirements: &PaymentRequirements) -> Result<Pubkey, Error> {
@@ -555,6 +634,66 @@ fn build_spl_instructions(
     ));
 
     Ok(())
+}
+
+async fn append_split_creations(
+    rpc: &solana_rpc_client::nonblocking::rpc_client::RpcClient,
+    instructions: &mut Vec<Instruction>,
+    legs: &[crate::x402::exact::PaymentLeg],
+    payer: &Pubkey,
+    mint: &Pubkey,
+    program: &Pubkey,
+) -> u32 {
+    let marked: Vec<_> = legs
+        .iter()
+        .filter(|leg| leg.ata_creation_required)
+        .collect();
+    if marked.is_empty() {
+        return 0;
+    }
+    assert!(marked.len() <= crate::x402::exact::MAX_SPLITS + 1);
+    let addresses: Vec<_> = marked
+        .iter()
+        .map(|leg| get_associated_token_address(&leg.owner, mint, program))
+        .collect();
+    // One bounded batch avoids an RPC round trip per recipient. If state cannot
+    // be confirmed, §5.4 requires idempotent creation rather than assuming it exists.
+    let exists: Vec<bool> = match rpc.get_multiple_accounts(&addresses).await {
+        Ok(accounts) if accounts.len() == marked.len() => {
+            accounts.iter().map(Option::is_some).collect()
+        }
+        Ok(_) | Err(_) => vec![false; marked.len()],
+    };
+    assert_eq!(exists.len(), marked.len());
+    let mut count = 0;
+    for (leg, exists) in marked.into_iter().zip(exists) {
+        if !exists {
+            instructions.push(create_split_ata(payer, &leg.owner, mint, program));
+            count += 1;
+        }
+    }
+    count
+}
+
+fn create_split_ata(
+    payer: &Pubkey,
+    owner: &Pubkey,
+    mint: &Pubkey,
+    program: &Pubkey,
+) -> Instruction {
+    Instruction {
+        program_id: Pubkey::from_str(programs::ASSOCIATED_TOKEN_PROGRAM)
+            .expect("constant program key"),
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(get_associated_token_address(owner, mint, program), false),
+            AccountMeta::new_readonly(*owner, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(Pubkey::default(), false),
+            AccountMeta::new_readonly(*program, false),
+        ],
+        data: vec![1],
+    }
 }
 
 /// Derive the Associated Token Account address (PDA).
@@ -685,7 +824,7 @@ mod tests {
             } else {
                 Some(6)
             },
-            token_program: None,
+            token_program: Some(programs::TOKEN_PROGRAM.to_string()),
             resource: "/resource".to_string(),
             description: Some("test".to_string()),
             max_age: Some(60),

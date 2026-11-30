@@ -1,5 +1,5 @@
 repo = "x402"
-commit = "f7043a123097e674fca864c39c58adcb0c9c649d"
+commit = "32272f2cd581fbc973213be1840ea34088c6fcc0"
 files = [
   "specs/x402-specification-v2.md",
   "specs/schemes/exact/scheme_exact.md",
@@ -53,9 +53,9 @@ text = "MUST reject if zero matching transfers are found."
 required = true
 
 [[requirement]]
-id = "X402-c9a227ad88"
+id = "X402-cc51c6de7a"
 doc = "specs/schemes/exact/scheme_exact_svm.md"
-text = "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists and that its data matches extra.memo encoded as UTF-8."
+text = "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists (invalid_exact_svm_payload_memo_count otherwise) and that its data matches extra.memo encoded as UTF-8."
 required = true
 
 [[requirement]]
@@ -107,15 +107,15 @@ text = "The transaction MUST NOT require any signatures beyond the client and th
 required = true
 
 [[requirement]]
-id = "X402-a1cf65b0f0"
+id = "X402-93ee27d634"
 doc = "specs/schemes/exact/scheme_exact_svm.md"
-text = "These are wallet-injected user protection mechanisms and MUST be allowed."
+text = "Every guard MUST pass fee payer isolation (§2.1.1) before it is skipped."
 required = true
 
 [[requirement]]
-id = "X402-05c2aacafc"
+id = "X402-dfbe676edc"
 doc = "specs/schemes/exact/scheme_exact_svm.md"
-text = "For a single-payee charge (no extra.splits and no ATA creation), a legacy or version-0 transaction MUST contain 3 to 7 instructions in this order:"
+text = "Any other program, anywhere in the sequence, MUST be rejected (invalid_exact_svm_payload_unknown_instruction)."
 required = true
 
 [[requirement]]
@@ -815,9 +815,9 @@ text = "MUST NOT equal feePayer, because the program requires distinct payer and
 required = true
 
 [[requirement]]
-id = "X402-d29d49ebde"
+id = "X402-7b74ad9aac"
 doc = "specs/schemes/batch-settlement/scheme_batch_settlement_svm.md"
-text = "For every request, paymentPayload.accepted MUST equal paymentRequirements."
+text = "For every request, paymentPayload.accepted MUST equal paymentRequirements, ignoring the transaction-construction hints extra.recentBlockhash, extra.lastValidBlockHeight and extra.recentSlot (section 4.1) and the redemption capacity extra.maxClaimChannels and extra.maxSettleChannels."
 required = true
 
 [[requirement]]
@@ -932,4 +932,52 @@ required = true
 id = "X402-d844c67736"
 doc = "specs/schemes/exact/scheme_exact_svm.md"
 text = "Settlement success MUST reflect actual on-chain effects, not simulation alone."
+required = true
+
+[[requirement]]
+id = "X402-db5acde833"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "Those variants, empty data, and unknown variants MUST be rejected as non-recoverable failures (invalid_exact_svm_payload_invalid_lighthouse_instruction), including inside configured instruction tuples; they MUST NOT fall through to Path 2."
+required = true
+
+[[requirement]]
+id = "X402-35dd33c9c6"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "Clients MUST validate the split schema and amount semantics (§5.1–§5.2) before signing."
+required = true
+
+[[requirement]]
+id = "X402-1659a03107"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "Each required payment leg MUST be matched to a distinct transfer instruction."
+required = true
+
+[[requirement]]
+id = "X402-c7f07601a2"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "The Sponsor MUST also check that the created account is the ATA derived from the marked owner, asset, and the instruction's token program."
+required = true
+
+[[requirement]]
+id = "X402-b6b3f74f46"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "Transfer legs that use different authorities MUST be rejected with invalid_exact_svm_payload_split_authority_mismatch."
+required = true
+
+[[requirement]]
+id = "X402-523a1b5598"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "Split legs MUST match their declared amount exactly (==)."
+required = true
+
+[[requirement]]
+id = "X402-3f3b38ec0d"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "Absent ⇒ 0: the Sponsor does not accept splits and MUST reject requirements carrying a non-empty splits array. |"
+required = true
+
+[[requirement]]
+id = "X402-28c1715806"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "The funding payer of every CreateIdempotent in the transaction MUST be the feePayer, and the fee payer MAY fund it only for a recipient marked ataCreationRequired: true, and only by a Sponsor that advertises ataCreationSponsored."
 required = true

@@ -37,12 +37,15 @@ pub fn verify_transaction_details(
         }
     }
 
+    if super::uses_split_terms(requirements) {
+        return verify_split_receipt(tx, requirements);
+    }
     let expected_amount: u64 = requirements
         .amount
         .parse()
         .map_err(|_| Error::Other(format!("Invalid amount: {}", requirements.amount)))?;
 
-    verify_on_chain_transfer(tx, requirements, expected_amount)?;
+    verify_on_chain_transfer(tx, requirements, expected_amount, false)?;
 
     if let Some(expected_memo) = expected_memo(requirements) {
         let memo_instructions = transaction_memos(tx)?;
@@ -55,6 +58,165 @@ pub fn verify_transaction_details(
     }
 
     Ok(())
+}
+
+fn verify_split_receipt(
+    tx: &EncodedConfirmedTransactionWithStatusMeta,
+    requirements: &PaymentRequirements,
+) -> Result<(), Error> {
+    let legs = super::payment_legs(requirements)?;
+    for (index, leg) in legs.iter().enumerate() {
+        let mut expected = requirements.clone();
+        expected.recipient = leg.owner.to_string();
+        expected.amount = leg.amount.to_string();
+        verify_on_chain_transfer(tx, &expected, leg.amount, index > 0)?;
+    }
+    verify_split_receipt_coverage(tx, requirements, legs.len())?;
+    if let Some(memo) = expected_memo(requirements) {
+        let actual = transaction_memos(tx)?;
+        if actual != [memo] {
+            return invalid("invalid_exact_svm_payload_memo_mismatch");
+        }
+    }
+    Ok(())
+}
+
+fn verify_split_receipt_coverage(
+    tx: &EncodedConfirmedTransactionWithStatusMeta,
+    requirements: &PaymentRequirements,
+    expected_count: usize,
+) -> Result<(), Error> {
+    let (keys, instructions) = receipt_trace(tx)?;
+    let mut authority = None;
+    let mut count = 0;
+    for instruction in &instructions {
+        let Some((mint, owner)) = receipt_transfer_identity(instruction, &keys) else {
+            continue;
+        };
+        if mint != resolve_expected_mint(requirements) {
+            continue;
+        }
+        if requirements.fee_payer_key.as_ref() == Some(&owner) {
+            return invalid("invalid_exact_svm_payload_transaction_fee_payer_transferring_funds");
+        }
+        if authority
+            .as_ref()
+            .is_some_and(|previous| previous != &owner)
+        {
+            return invalid("invalid_exact_svm_payload_split_authority_mismatch");
+        }
+        authority = Some(owner);
+        count += 1;
+    }
+    if count != expected_count {
+        return invalid("split_unexpected_transfer");
+    }
+    assert!(count <= super::MAX_SPLITS + 1);
+    Ok(())
+}
+
+fn receipt_trace(
+    tx: &EncodedConfirmedTransactionWithStatusMeta,
+) -> Result<(Vec<String>, Vec<UiInstruction>), Error> {
+    // Sponsor policy: this is well above the runtime's ordinary instruction trace.
+    const TRACE_INSTRUCTIONS_MAX: usize = 1024;
+    let EncodedTransaction::Json(transaction) = &tx.transaction.transaction else {
+        return invalid("split_leg_unmatched");
+    };
+    let count = match &transaction.message {
+        UiMessage::Parsed(message) => message.instructions.len(),
+        UiMessage::Raw(message) => message.instructions.len(),
+    };
+    if count > TRACE_INSTRUCTIONS_MAX {
+        return invalid("split_unexpected_transfer");
+    }
+    let (keys, mut instructions) = match &transaction.message {
+        UiMessage::Parsed(message) => (
+            message
+                .account_keys
+                .iter()
+                .map(|key| key.pubkey.clone())
+                .collect::<Vec<_>>(),
+            message.instructions.clone(),
+        ),
+        UiMessage::Raw(message) => (
+            message.account_keys.clone(),
+            message
+                .instructions
+                .iter()
+                .cloned()
+                .map(UiInstruction::Compiled)
+                .collect(),
+        ),
+    };
+    if instructions.len() > TRACE_INSTRUCTIONS_MAX {
+        return invalid("split_unexpected_transfer");
+    }
+    if let Some(sets) = tx
+        .transaction
+        .meta
+        .as_ref()
+        .and_then(|meta| Option::<&Vec<_>>::from(meta.inner_instructions.as_ref()))
+    {
+        if sets.len() > TRACE_INSTRUCTIONS_MAX {
+            return invalid("split_unexpected_transfer");
+        }
+        for set in sets {
+            if set.instructions.len() > TRACE_INSTRUCTIONS_MAX - instructions.len() {
+                return invalid("split_unexpected_transfer");
+            }
+            instructions.extend(set.instructions.iter().cloned());
+        }
+    }
+    Ok((keys, instructions))
+}
+
+fn receipt_transfer_identity(
+    instruction: &UiInstruction,
+    keys: &[String],
+) -> Option<(String, String)> {
+    match instruction {
+        UiInstruction::Compiled(instruction) => {
+            let program = keys.get(usize::from(instruction.program_id_index))?;
+            if program != programs::TOKEN_PROGRAM && program != programs::TOKEN_2022_PROGRAM {
+                return None;
+            }
+            // A TransferChecked has exactly ten bytes, encoded in at most fourteen base58 characters.
+            if instruction.data.len() > 14 {
+                return None;
+            }
+            let bytes = match bs58::decode(&instruction.data).into_vec() {
+                Ok(bytes) => bytes,
+                // A malformed RPC trace entry cannot identify a successful token transfer.
+                Err(_) => return None,
+            };
+            if bytes.len() != 10 || bytes[0] != 12 {
+                return None;
+            }
+            Some((
+                keys.get(usize::from(*instruction.accounts.get(1)?))?
+                    .clone(),
+                keys.get(usize::from(*instruction.accounts.get(3)?))?
+                    .clone(),
+            ))
+        }
+        UiInstruction::Parsed(UiParsedInstruction::Parsed(instruction)) => {
+            if instruction.program_id != programs::TOKEN_PROGRAM
+                && instruction.program_id != programs::TOKEN_2022_PROGRAM
+            {
+                return None;
+            }
+            if instruction.parsed.get("type")?.as_str()? != "transferChecked" {
+                return None;
+            }
+            let info = instruction.parsed.get("info")?;
+            Some((
+                info.get("mint")?.as_str()?.to_string(),
+                info.get("authority")?.as_str()?.to_string(),
+            ))
+        }
+        UiInstruction::Parsed(UiParsedInstruction::PartiallyDecoded(_)) => None,
+    }
 }
 
 /// Reject a confirmed payment older than the requirement's advertised
@@ -90,6 +252,7 @@ fn verify_on_chain_transfer(
     tx: &EncodedConfirmedTransactionWithStatusMeta,
     requirements: &PaymentRequirements,
     expected_amount: u64,
+    exact_amount: bool,
 ) -> Result<(), Error> {
     let expected_mint = resolve_expected_mint(requirements);
     let expected_recipient = Pubkey::from_str(&requirements.recipient)
@@ -127,6 +290,7 @@ fn verify_on_chain_transfer(
                 &expected_mint,
                 expected_amount,
                 expected_decimals,
+                exact_amount,
             )
         }),
         parsed => matches_parsed_transfer(
@@ -135,6 +299,7 @@ fn verify_on_chain_transfer(
             &expected_mint,
             expected_amount,
             expected_decimals,
+            exact_amount,
         ),
     };
     let top_level: Vec<UiInstruction> = match &ui_tx.message {
@@ -176,6 +341,7 @@ fn matches_parsed_transfer(
     expected_mint: &str,
     expected_amount: u64,
     expected_decimals: u8,
+    exact_amount: bool,
 ) -> bool {
     let parsed = match instruction {
         UiInstruction::Parsed(UiParsedInstruction::Parsed(parsed)) => parsed,
@@ -212,9 +378,13 @@ fn matches_parsed_transfer(
         .and_then(|v| v.as_u64());
     destination == expected_destination
         && mint == expected_mint
-        && amount
-            .parse::<u64>()
-            .is_ok_and(|amount| amount >= expected_amount)
+        && amount.parse::<u64>().is_ok_and(|amount| {
+            if exact_amount {
+                amount == expected_amount
+            } else {
+                amount >= expected_amount
+            }
+        })
         && decimals == Some(u64::from(expected_decimals))
 }
 
@@ -225,6 +395,7 @@ fn matches_raw_transfer(
     expected_mint: &str,
     expected_amount: u64,
     expected_decimals: u8,
+    exact_amount: bool,
 ) -> bool {
     let program = match account_keys.get(instruction.program_id_index as usize) {
         Some(s) => s.as_str(),
@@ -245,7 +416,12 @@ fn matches_raw_transfer(
         Ok(b) => b,
         Err(_) => return false,
     };
-    if u64::from_le_bytes(amount_bytes) < expected_amount || bytes[9] != expected_decimals {
+    if (if exact_amount {
+        u64::from_le_bytes(amount_bytes) != expected_amount
+    } else {
+        u64::from_le_bytes(amount_bytes) < expected_amount
+    }) || bytes[9] != expected_decimals
+    {
         return false;
     }
     if instruction.accounts.len() < 4 {
@@ -278,6 +454,21 @@ pub fn verify_exact_versioned_transaction(
     tx: &VersionedTransaction,
     requirements: &PaymentRequirements,
     managed_signers: &[Pubkey],
+) -> Result<(), Error> {
+    verify_exact_versioned_transaction_with_policy(
+        tx,
+        requirements,
+        managed_signers,
+        super::SplitPolicy::default(),
+    )
+}
+
+/// Verify with explicit sponsor split and ATA-rent commitments.
+pub fn verify_exact_versioned_transaction_with_policy(
+    tx: &VersionedTransaction,
+    requirements: &PaymentRequirements,
+    managed_signers: &[Pubkey],
+    policy: super::SplitPolicy,
 ) -> Result<(), Error> {
     let version = crate::core::tx::TxVersion::of(&tx.message)
         .map_err(|e| Error::Other(format!("invalid_exact_svm_payload_transaction: {e}")))?;
@@ -323,6 +514,7 @@ pub fn verify_exact_versioned_transaction(
         requirements,
         managed_signers,
         budgeted,
+        policy,
     )?;
     // The facilitator is the fee payer, so it pays whatever priority fee the
     // client's limit and price add up to: bound the product, not each factor.
@@ -376,13 +568,22 @@ fn verify_v1_config_presence(message: &solana_message::VersionedMessage) -> Resu
 /// required signature is a base fee the sponsor pays.
 fn verify_required_signers(
     message: &solana_message::VersionedMessage,
-    header_budget: bool,
+    _header_budget: bool,
 ) -> Result<(), Error> {
     let keys = message.static_account_keys();
-    let prefix = if header_budget { 0 } else { 2 };
     let authority = message
         .instructions()
-        .get(prefix)
+        .iter()
+        .find(|instruction| {
+            keys.get(instruction.program_id_index as usize)
+                .is_some_and(|key| {
+                    matches!(
+                        key.to_string().as_str(),
+                        programs::TOKEN_PROGRAM | programs::TOKEN_2022_PROGRAM
+                    )
+                })
+                && instruction.data.first() == Some(&12)
+        })
         .and_then(|transfer| transfer.accounts.get(3))
         .and_then(|index| keys.get(*index as usize))
         .ok_or_else(|| Error::Other("invalid_exact_svm_payload_no_transfer_instruction".into()))?;
@@ -408,58 +609,69 @@ fn verify_exact_instructions(
     requirements: &PaymentRequirements,
     managed_signers: &[Pubkey],
     header_budget: bool,
+    policy: super::SplitPolicy,
 ) -> Result<(), Error> {
-    // Version 0: [limit, price, transfer, ≤4 optional] (scheme §3.1: 3 to 7
-    // instructions). Version 1: the budget is in the header, so [transfer,
-    // ≤4 optional].
+    let all_instructions = instructions;
+    // Classify guards before checking relative protocol order. Wire-size limits bound this scan.
+    let mut protocol = Vec::with_capacity(instructions.len());
+    for instruction in instructions {
+        let program = program_id_for_instruction(instruction, account_keys)?;
+        if program.to_string() == programs::LIGHTHOUSE_PROGRAM {
+            verify_fee_payer_isolation(
+                std::slice::from_ref(instruction),
+                account_keys,
+                managed_signers,
+            )?;
+            if !matches!(instruction.data.first(), Some(2..=17)) {
+                return invalid("invalid_exact_svm_payload_invalid_lighthouse_instruction");
+            }
+        } else {
+            protocol.push(instruction.clone());
+        }
+    }
+    let instructions = protocol.as_slice();
     let prefix = if header_budget { 0 } else { 2 };
-    if !(prefix + 1..=prefix + 5).contains(&instructions.len()) {
+    if instructions.len() < prefix + 1 {
         return invalid("invalid_exact_svm_payload_transaction_instructions_length");
     }
-
     if !header_budget {
-        verify_compute_limit_instruction(
-            instructions.first().ok_or_else(|| {
-                Error::Other("invalid_exact_svm_payload_transaction_instructions_length".into())
-            })?,
-            account_keys,
-        )?;
-        verify_compute_price_instruction(
-            instructions.get(1).ok_or_else(|| {
-                Error::Other("invalid_exact_svm_payload_transaction_instructions_length".into())
-            })?,
-            account_keys,
-        )?;
+        verify_compute_limit_instruction(&instructions[0], account_keys)?;
+        verify_compute_price_instruction(&instructions[1], account_keys)?;
     }
-
-    let transfer_ix = instructions.get(prefix).ok_or_else(|| {
-        Error::Other("invalid_exact_svm_payload_transaction_instructions_length".into())
-    })?;
-    verify_transfer_instruction(transfer_ix, account_keys, requirements, managed_signers)?;
-    verify_fee_payer_isolation(instructions, account_keys, managed_signers)?;
-
-    let invalid_reason_by_index = [
-        "invalid_exact_svm_payload_unknown_fourth_instruction",
-        "invalid_exact_svm_payload_unknown_fifth_instruction",
-        "invalid_exact_svm_payload_unknown_sixth_instruction",
-        "invalid_exact_svm_payload_unknown_seventh_instruction",
-    ];
-
-    for (index, instruction) in instructions.iter().skip(prefix + 1).enumerate() {
-        let program = program_id_for_instruction(instruction, account_keys)?;
-        let program = program.to_string();
-        // Optional slots 4-6 take Lighthouse or Memo; slot 7 takes Memo only.
-        if program == programs::MEMO_PROGRAM
-            || (index < 3 && program == programs::LIGHTHOUSE_PROGRAM)
-        {
-            continue;
+    if super::uses_split_terms(requirements) {
+        verify_fee_payer_isolation(&instructions[..prefix], account_keys, managed_signers)?;
+        super::splits::verify_split_layout(
+            account_keys,
+            &instructions[prefix..],
+            requirements,
+            managed_signers,
+            policy,
+        )?;
+    } else {
+        verify_transfer_instruction(
+            &instructions[prefix],
+            account_keys,
+            requirements,
+            managed_signers,
+        )?;
+        verify_fee_payer_isolation(all_instructions, account_keys, managed_signers)?;
+        for (index, instruction) in instructions[prefix + 1..].iter().enumerate() {
+            if program_id_for_instruction(instruction, account_keys)?.to_string()
+                != programs::MEMO_PROGRAM
+            {
+                return invalid(
+                    [
+                        "invalid_exact_svm_payload_unknown_fourth_instruction",
+                        "invalid_exact_svm_payload_unknown_fifth_instruction",
+                        "invalid_exact_svm_payload_unknown_sixth_instruction",
+                        "invalid_exact_svm_payload_unknown_seventh_instruction",
+                    ]
+                    .get(index)
+                    .copied()
+                    .unwrap_or("invalid_exact_svm_payload_unknown_instruction"),
+                );
+            }
         }
-        return invalid(
-            invalid_reason_by_index
-                .get(index)
-                .copied()
-                .unwrap_or("invalid_exact_svm_payload_unknown_optional_instruction"),
-        );
     }
 
     if let Some(expected_memo) = expected_memo(requirements) {
@@ -490,7 +702,7 @@ fn verify_exact_instructions(
 /// Scheme §2.1.1: the sponsor's key MUST NOT appear in any instruction's
 /// accounts and MUST NOT be invoked as a program. Receiving as `payTo` is
 /// unaffected: the transfer names the payee's ATA, never the payee.
-fn verify_fee_payer_isolation(
+pub(super) fn verify_fee_payer_isolation(
     instructions: &[CompiledInstruction],
     account_keys: &[Pubkey],
     managed_signers: &[Pubkey],
@@ -588,7 +800,7 @@ fn verify_compute_price_instruction(
     Ok(())
 }
 
-fn verify_transfer_instruction(
+pub(super) fn verify_transfer_instruction(
     instruction: &CompiledInstruction,
     account_keys: &[Pubkey],
     requirements: &PaymentRequirements,
@@ -1990,7 +2202,7 @@ mod tests {
         Instruction {
             program_id: Pubkey::from_str(programs::LIGHTHOUSE_PROGRAM).unwrap(),
             accounts: vec![],
-            data: vec![0],
+            data: vec![2],
         }
     }
 
@@ -2026,19 +2238,19 @@ mod tests {
             lighthouse_ix(),
             lighthouse_ix(),
         ]);
-        let err = verify_exact_transaction(&lighthouse_in_seventh, &requirements, &[fee_payer])
-            .unwrap_err();
         assert!(
-            matches!(err, Error::Other(ref reason) if reason == "invalid_exact_svm_payload_unknown_seventh_instruction"),
-            "{err:?}"
+            verify_exact_transaction(&lighthouse_in_seventh, &requirements, &[fee_payer]).is_ok()
         );
-
         let eight = build(vec![memo_ix(), memo_ix(), memo_ix(), memo_ix(), memo_ix()]);
-        let err = verify_exact_transaction(&eight, &requirements, &[fee_payer]).unwrap_err();
-        assert!(
-            matches!(err, Error::Other(ref reason) if reason == "invalid_exact_svm_payload_transaction_instructions_length"),
-            "{err:?}"
-        );
+        assert!(verify_exact_transaction(&eight, &requirements, &[fee_payer]).is_ok());
+        for discriminator in [0, 1, 18, 255] {
+            let mut guard = lighthouse_ix();
+            guard.data = vec![discriminator];
+            let invalid = build(vec![guard]);
+            let error =
+                verify_exact_transaction(&invalid, &requirements, &[fee_payer]).unwrap_err();
+            assert!(error.to_string().contains("invalid_lighthouse_instruction"));
+        }
     }
 
     // A second transferChecked (even an exact duplicate) is never accepted.
@@ -2087,6 +2299,72 @@ mod tests {
             },
         ]);
         tx
+    }
+
+    #[test]
+    fn split_receipts_require_exact_split_amounts_and_no_extra_asset_transfer() {
+        let mut route = requirements("1000");
+        let split_owner = Pubkey::new_unique();
+        route.extra =
+            Some(serde_json::json!({"splits":[{"payTo":split_owner.to_string(),"amount":"250"}]}));
+        let mut primary = route.clone();
+        primary.amount = "750".into();
+        let mut split = route.clone();
+        split.recipient = split_owner.to_string();
+        split.amount = "250".into();
+        let mut tx = tx_with_parsed_transfer_and_memos(&primary, &[]);
+        let split_tx = tx_with_parsed_transfer_and_memos(&split, &[]);
+        let EncodedTransaction::Json(split_ui) = split_tx.transaction.transaction else {
+            panic!("JSON fixture");
+        };
+        let UiMessage::Parsed(split_message) = split_ui.message else {
+            panic!("parsed fixture");
+        };
+        let split_instruction = split_message.instructions[0].clone();
+        let EncodedTransaction::Json(ui) = &mut tx.transaction.transaction else {
+            panic!("JSON fixture");
+        };
+        let UiMessage::Parsed(message) = &mut ui.message else {
+            panic!("parsed fixture");
+        };
+        message.instructions.push(split_instruction);
+        for instruction in &mut message.instructions {
+            let UiInstruction::Parsed(UiParsedInstruction::Parsed(instruction)) = instruction
+            else {
+                panic!("parsed transfer fixture");
+            };
+            instruction.parsed["info"]["authority"] = serde_json::json!(programs::SYSTEM_PROGRAM);
+        }
+        assert!(verify_transaction_details(&tx, &route).is_ok());
+        let mut overpaid = tx.clone();
+        let EncodedTransaction::Json(ui) = &mut overpaid.transaction.transaction else {
+            panic!("JSON fixture");
+        };
+        let UiMessage::Parsed(message) = &mut ui.message else {
+            panic!("parsed fixture");
+        };
+        let UiInstruction::Parsed(UiParsedInstruction::Parsed(instruction)) =
+            &mut message.instructions[1]
+        else {
+            panic!("parsed transfer fixture");
+        };
+        instruction.parsed["info"]["tokenAmount"]["amount"] = serde_json::json!("251");
+        assert!(verify_transaction_details(&overpaid, &route).is_err());
+        let EncodedTransaction::Json(ui) = &mut tx.transaction.transaction else {
+            panic!("JSON fixture");
+        };
+        let UiMessage::Parsed(message) = &mut ui.message else {
+            panic!("parsed fixture");
+        };
+        let mut extra = message.instructions[1].clone();
+        let UiInstruction::Parsed(UiParsedInstruction::Parsed(instruction)) = &mut extra else {
+            panic!("parsed transfer fixture");
+        };
+        instruction.parsed["info"]["destination"] =
+            serde_json::json!(Pubkey::new_unique().to_string());
+        message.instructions.push(extra);
+        let error = verify_transaction_details(&tx, &route).unwrap_err();
+        assert!(error.to_string().contains("split_unexpected_transfer"));
     }
 
     #[test]
