@@ -224,11 +224,12 @@ def test_detect_mpp_when_payment_authorization_present():
     assert adapter is core._mpp
 
 
-def test_detect_x402_wins_when_both_proofs_present():
+@pytest.mark.parametrize("payment_header", ["payment-signature", "X-PAYMENT"])
+def test_detect_x402_wins_when_both_proofs_present(payment_header):
     cfg = _cfg()
     core = PayCore(cfg)
     g = _gate(cfg, accept=(Protocol.X402, Protocol.MPP))
-    headers = {"authorization": "Payment abc", "payment-signature": "deadbeef"}
+    headers = {"authorization": "Payment abc", payment_header: "deadbeef"}
     assert core.detect_adapter(g, headers) is core._x402
 
 
