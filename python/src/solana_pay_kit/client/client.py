@@ -133,7 +133,7 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
                         raw_amount = terms.get("maxAmountRequired")
                     amount = _amount(raw_amount)
                     asset = requirement.get("asset")
-                    if uses_split_terms(requirement):
+                    if uses_split_terms(terms):
                         try:
                             legs = payment_legs({**requirement, "amount": str(amount)})
                         except ValueError as error:
