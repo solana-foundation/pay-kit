@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -209,6 +209,50 @@ async def test_mpp_split_to_an_unapproved_recipient_is_not_signed(monkeypatch: p
             assert SPLIT in raised.value.rejections[0].message
             build.assert_not_called()
             assert len(inner.requests) == 1
+
+
+async def test_x402_split_recipients_are_authorized_before_signing() -> None:
+    from solders.keypair import Keypair
+
+    mint = resolve_stablecoin_mint("USDC", "mainnet")
+    offer = {
+        "scheme": "exact",
+        "network": SOLANA_MAINNET_CAIP2,
+        "amount": "1000",
+        "asset": mint,
+        "payTo": PAYEE,
+        "maxTimeoutSeconds": 60,
+        "extra": {
+            "decimals": 6,
+            "tokenProgram": token_program_for("USDC", "mainnet"),
+            "recentBlockhash": "11111111111111111111111111111111",
+            "feePayer": SPLIT,
+            "splits": [{"payTo": SPLIT, "amount": "400"}],
+        },
+    }
+    header = base64.b64encode(json.dumps({"x402Version": 2, "accepts": [offer]}).encode()).decode()
+    for permissions, signed in (
+        (ClientPermissions.builder().allow_recipient(PAYEE).build(), False),
+        (ClientPermissions.builder().allow_recipient(PAYEE).allow_recipient(SPLIT).build(), True),
+    ):
+        signer = MagicMock()
+        signer.pubkey = Keypair.from_seed(bytes([7]) * 32).pubkey()
+        signer.sign_transaction = AsyncMock(side_effect=RuntimeError("tracking signer"))
+        inner = MockTransport([httpx.Response(402, headers={"payment-required": header})])
+        transport = PermissionedPaymentTransport(
+            signer, None, network="mainnet", permissions=permissions, protocols=("x402",), base_transport=inner
+        )
+        if signed:
+            assert (
+                await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+            ).status_code == 402
+            signer.sign_transaction.assert_awaited_once()
+        else:
+            with pytest.raises(PermissionDeniedError) as raised:
+                await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+            assert raised.value.rejections[0].code == "recipient_not_allowed"
+            signer.sign_transaction.assert_not_called()
+        assert len(inner.requests) == 1
 
 
 def test_usd_parser_is_exact() -> None:

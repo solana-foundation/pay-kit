@@ -386,7 +386,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                     const amount = challengeAmount(requirementAmount(requirement));
                     permissions.authorize({
                         amount,
-                        destinations: [{ amount, recipient: requirement.payTo }],
+                        destinations: x402Destinations(requirement, amount),
                         mint: requirement.asset,
                         network: normalizeNetwork(requirement.network, network),
                         origin,
@@ -502,6 +502,25 @@ function challengeAmount(value: string): bigint {
     return BigInt(value);
 }
 
+function x402Destinations(
+    requirement: PaymentRequirements | PaymentRequirementsV1,
+    amount: bigint,
+): PaymentDestination[] {
+    const raw: unknown = requirement.extra?.splits;
+    if (raw === undefined || raw === null) return [{ amount, recipient: requirement.payTo }];
+    const invalid = () =>
+        new PermissionDeniedError([{ code: 'invalid_challenge_terms', message: 'Invalid x402 split terms' }]);
+    // Exact SVM permits at most eight additional payment legs.
+    if (!Array.isArray(raw) || raw.length > 8) throw invalid();
+    const splits = raw.map((value: unknown) => {
+        if (typeof value !== 'object' || value === null) throw invalid();
+        if (!('payTo' in value) || typeof value.payTo !== 'string') throw invalid();
+        if (!('amount' in value) || typeof value.amount !== 'string') throw invalid();
+        return { amount: value.amount, recipient: value.payTo };
+    });
+    return chargeDestinations(requirement.payTo, amount, splits);
+}
+
 /**
  * Every transfer leg of an MPP charge, as the charge builder pays it: the
  * primary `recipient` receives `amount` minus the splits, then each
@@ -516,7 +535,7 @@ function chargeDestinations(
     const primary = legs.reduce((rest, leg) => rest - leg.amount, amount);
     if (primary <= 0n) {
         throw new PermissionDeniedError([
-            { code: 'invalid_challenge_terms', message: 'MPP splits leave nothing for the recipient' },
+            { code: 'invalid_challenge_terms', message: 'Payment splits leave nothing for the recipient' },
         ]);
     }
     return [{ amount: primary, recipient }, ...legs];
