@@ -161,14 +161,14 @@ class PayCore:
     ) -> X402Adapter | MppAdapter | None:
         """Pick the scheme adapter whose proof header is present, in accept order.
 
-        x402 requires a non-empty ``Payment-Signature`` header, the gate to
+        x402 requires a non-empty ``Payment-Signature`` or ``X-Payment`` header, the gate to
         accept x402, no fees on the gate, and a wired x402 adapter. MPP requires
         an ``Authorization`` header whose scheme is ``payment`` (case-insensitive).
         When both proofs are present x402 wins, matching the PHP/Ruby reference.
         """
         accept = gate.accept if gate.accept is not None else self._config.accept
         authorization = _read_header(headers, "authorization")
-        signature = _read_header(headers, "payment-signature")
+        signature = _read_header(headers, "payment-signature") or _read_header(headers, "x-payment")
 
         for scheme in accept:
             if scheme == Protocol.X402 and signature and self._x402 is not None and not gate.has_fees():
