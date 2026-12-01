@@ -134,9 +134,10 @@ final class RequirePayment implements MiddlewareInterface
     {
         $accept = $gate->accept ?? $this->client->config->accept;
         $auth = $request->getHeaderLine('Authorization');
-        $sig  = $request->getHeaderLine('Payment-Signature');
+        $hasX402Credential = $request->getHeaderLine('Payment-Signature') !== ''
+            || $request->getHeaderLine('X-Payment') !== '';
         foreach ($accept as $protocol) {
-            if ($protocol === Protocol::X402 && $sig !== '' && $this->x402 !== null) {
+            if ($protocol === Protocol::X402 && $hasX402Credential && $this->x402 !== null) {
                 return $this->x402;
             }
             if ($protocol === Protocol::Mpp && $auth !== '' && stripos($auth, 'payment ') === 0) {

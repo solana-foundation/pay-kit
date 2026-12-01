@@ -97,6 +97,15 @@ final class RequirePaymentTest extends TestCase
         self::assertStringContainsString('settlement-in-progress', (string) $response->getBody());
     }
 
+    public function testLegacyPaymentHeaderSelectsX402Adapter(): void
+    {
+        $gate = new Gate(amount: Price::usd('0.01'), accept: [Protocol::X402]);
+        $mw = new RequirePayment($this->client, $gate);
+        $request = $this->factory->createServerRequest('GET', '/paid')->withHeader('X-PAYMENT', 'credential');
+        $pick = new \ReflectionMethod($mw, 'pickAdapter');
+        self::assertInstanceOf(\PayKit\Protocols\X402\Adapter::class, $pick->invoke($mw, $gate, $request));
+    }
+
     public function testEmits402WhenNoCredentialPresent(): void
     {
         $gate = new Gate(amount: Price::usd('0.10'));
