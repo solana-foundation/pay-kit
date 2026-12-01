@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -300,6 +301,38 @@ def test_parse_falls_back_to_any_solana_when_no_network_is_pinned():
 
 
 # -- build_payment -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary", [True, False])
+@pytest.mark.parametrize("self_funded", [True, False])
+async def test_ata_rent_is_not_charged_to_the_payment_wallet(primary, self_funded):
+    from solana_pay_kit._paycore.errors import InvalidChallengeError
+
+    signer = MagicMock()
+    signer.pubkey = Keypair.from_seed(bytes([7]) * 32).pubkey()
+    signer.sign_transaction = AsyncMock(side_effect=RuntimeError("tracking signer"))
+    offer = _offer(fee_payer=str(signer.pubkey) if self_funded else str(Keypair.from_seed(bytes([11]) * 32).pubkey()))
+    offer["extra"].update(
+        {
+            "ataCreationRequired": primary,
+            "splits": [
+                {
+                    "payTo": str(Keypair.from_seed(bytes([13]) * 32).pubkey()),
+                    "amount": "250",
+                    "ataCreationRequired": not primary,
+                }
+            ],
+        }
+    )
+    if self_funded:
+        with pytest.raises(InvalidChallengeError, match="payer-funded ATA creation"):
+            await build_payment(signer, None, _entry(offer))
+        signer.sign_transaction.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match="tracking signer"):
+            await build_payment(signer, None, _entry(offer))
+        signer.sign_transaction.assert_awaited_once()
 
 
 @pytest.mark.asyncio

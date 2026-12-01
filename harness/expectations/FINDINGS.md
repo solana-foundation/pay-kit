@@ -730,3 +730,12 @@ Lua predate the extension. Their new case results record the precise gaps:
 clients ignore split terms, and sponsors do not enforce the split layout or
 its explicit ATA-rent capability. These gaps stay visible in their individual
 expectation files. Server-only SDKs still cannot build payments.
+
+## exact-client-funded-ata
+
+The exact client must not accept recipient ATA rent outside the wallet's
+quoted token spend. Section 5.4 states, "Client-funded ATA creation is not
+part of this extension." Naming the payment wallet as `extra.feePayer`
+does not authorize extra SOL rent. Rust, Python and TypeScript decline such
+requests before signing. Go and Swift still sign them. Both primary and
+split recipient flags are covered by shared rejection cases.

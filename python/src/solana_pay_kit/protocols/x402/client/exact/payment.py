@@ -580,6 +580,8 @@ async def build_payment(
     if fee_payer is None:
         raise InvalidChallengeError("solana_pay_kit: x402 offer is missing the required `extra.feePayer`")
     fee_payer_key = Pubkey.from_string(fee_payer)
+    if fee_payer_key == signer.pubkey and legs is not None and any(leg.ata_creation_required for leg in legs):
+        raise InvalidChallengeError("invalid_exact_svm_splits_invalid: payer-funded ATA creation is not authorized")
 
     try:
         version = txv1.negotiate(

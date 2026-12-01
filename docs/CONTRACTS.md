@@ -29,3 +29,8 @@ only offers exact when `X402Config.max_splits` covers the route. Its
 `fee_within` and `fee_on_top` amounts become absolute `extra.splits` entries.
 The route's top-level total includes on-top fees. Raw canonical route terms
 also support the per-recipient `ataCreationRequired` flags.
+
+Clients reject requests that name the signing payment wallet as `feePayer`
+while marking any recipient for ATA creation. Token spend approval does not
+authorize extra SOL rent. This check covers primary and split recipients and
+runs before recipient-account lookups or signing.

@@ -348,3 +348,10 @@ ids = [
 ]
 reason = "the exact verifier treats the authorized primary ATA prefix as a missing transfer and cannot apply the sponsor ATA capability policy"
 tracking = "FINDINGS.md#exact-split-sdk-gaps"
+
+[[unsupported]]
+ids = [
+  "vector/x402-split-build-client-funded-primary-ata-reject",
+  "vector/x402-split-build-client-funded-split-ata-reject",
+]
+reason = "ruby is a server-only SDK and has no exact client builder"

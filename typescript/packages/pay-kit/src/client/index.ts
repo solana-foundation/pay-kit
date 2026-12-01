@@ -386,7 +386,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                     const amount = challengeAmount(requirementAmount(requirement));
                     permissions.authorize({
                         amount,
-                        destinations: x402Destinations(requirement, amount),
+                        destinations: x402Destinations(requirement, amount, options.signer.address),
                         mint: requirement.asset,
                         network: normalizeNetwork(requirement.network, network),
                         origin,
@@ -505,13 +505,31 @@ function challengeAmount(value: string): bigint {
 function x402Destinations(
     requirement: PaymentRequirements | PaymentRequirementsV1,
     amount: bigint,
+    wallet: string,
 ): PaymentDestination[] {
-    const raw: unknown = requirement.extra?.splits;
-    if (raw === undefined || raw === null) return [{ amount, recipient: requirement.payTo }];
+    const raw: unknown = requirement.extra?.splits ?? [];
     const invalid = () =>
         new PermissionDeniedError([{ code: 'invalid_challenge_terms', message: 'Invalid x402 split terms' }]);
     // Exact SVM permits at most eight additional payment legs.
     if (!Array.isArray(raw) || raw.length > 8) throw invalid();
+    if (
+        requirement.extra?.feePayer === wallet &&
+        (requirement.extra.ataCreationRequired === true ||
+            raw.some(
+                (entry: unknown) =>
+                    typeof entry === 'object' &&
+                    entry !== null &&
+                    'ataCreationRequired' in entry &&
+                    entry.ataCreationRequired === true,
+            ))
+    ) {
+        throw new PermissionDeniedError([
+            {
+                code: 'invalid_challenge_terms',
+                message: 'invalid_exact_svm_splits_invalid: payer-funded ATA creation is not authorized',
+            },
+        ]);
+    }
     const splits = raw.map((value: unknown) => {
         if (typeof value !== 'object' || value === null) throw invalid();
         if (!('payTo' in value) || typeof value.payTo !== 'string') throw invalid();

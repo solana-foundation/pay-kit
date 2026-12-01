@@ -411,3 +411,11 @@ ids = [
   "vector/x402-exact-verify-lighthouse-unknown-reject",
 ]
 reason = "Swift is a client-only SDK and has no exact server verifier"
+
+[[known_failing]]
+ids = [
+  "vector/x402-split-build-client-funded-primary-ata-reject",
+  "vector/x402-split-build-client-funded-split-ata-reject",
+]
+reason = "the exact client signs recipient ATA creation funded by the payment wallet when an offer names that wallet as feePayer"
+tracking = "FINDINGS.md#exact-client-funded-ata"

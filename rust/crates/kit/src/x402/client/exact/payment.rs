@@ -71,6 +71,16 @@ pub async fn build_payment(
         None
     };
 
+    if fee_payer_pubkey == Some(signer_pubkey)
+        && split_legs
+            .as_ref()
+            .is_some_and(|legs| legs.iter().any(|leg| leg.ata_creation_required))
+    {
+        return Err(Error::Other(
+            "invalid_exact_svm_splits_invalid: payer-funded ATA creation is not authorized".into(),
+        ));
+    }
+
     let mut instructions = Vec::new();
 
     // Compute budget. Canonical SVM exact validates these by index; on version
@@ -1429,6 +1439,45 @@ mod tests {
         assert_eq!(envelope.x402_version, X402_VERSION_V2);
         assert!(envelope.accepted.is_some());
         assert!(envelope.extensions.is_none());
+    }
+
+    #[tokio::test]
+    async fn sponsored_ata_creation_never_uses_the_payment_wallet_as_sponsor() {
+        let wallet = Pubkey::new_unique();
+        for primary in [true, false] {
+            for self_funded in [true, false] {
+                let signer = MockSigner {
+                    pubkey: wallet,
+                    fail_sign: true,
+                };
+                let mut route = test_requirements("USDC");
+                route.fee_payer = Some(true);
+                route.fee_payer_key = Some(
+                    if self_funded {
+                        wallet
+                    } else {
+                        Pubkey::new_unique()
+                    }
+                    .to_string(),
+                );
+                route.extra = Some(serde_json::json!({"ataCreationRequired":primary,
+                    "splits":[{"payTo":Pubkey::new_unique().to_string(),"amount":"250","ataCreationRequired":!primary}]}));
+                let error = build_payment(
+                    &signer,
+                    &crate::core::blockhash::mock_blockhash_rpc(true),
+                    &route,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                let reason = if self_funded {
+                    "payer-funded ATA creation"
+                } else {
+                    "transaction signing failed"
+                };
+                assert!(error.to_string().contains(reason));
+            }
+        }
     }
 
     #[tokio::test]

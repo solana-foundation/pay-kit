@@ -264,7 +264,7 @@ regenerated with `pnpm coverage` and CI fails when it is stale.
 | vector session | 215 | 8 · 207u | 3 · 212u | — | — | 201 · 14k | — | 215 | 3 · 212u | 215 |
 | vector subscription | 123 | — | — | — | — | 123 | — | 123 | — | 123 |
 | vector x402-batch-settlement | 175 | — | — | — | — | 175 | — | 175 | — | 175 |
-| vector x402-exact | 126 | 52 · 74k | — | 37 · 46u · 43k | 37 · 48u · 41k | 126 | 33 · 46u · 47k | 126 | 14 · 78u · 34k | 125 · 1k |
+| vector x402-exact | 128 | 52 · 76k | — | 37 · 48u · 43k | 37 · 50u · 41k | 128 | 33 · 48u · 47k | 128 | 14 · 78u · 36k | 127 · 1k |
 | vector x402-upto | 128 | — | — | — | — | 128 | — | 128 | — | 128 |
 
 Each cell counts the cases that must pass, then `u` unsupported (declared, executed, must report unsupported) and `k` known failing (declared with tracking, executed, must fail). `—` means the SDK does not claim the suite. Source: `harness/expectations/<language>.toml`.
@@ -664,7 +664,7 @@ come from the same extraction as `pkc req-lint`.
 | `X402-d844c67736`* | scheme_exact_svm.md § 3.4 Post-Settlement Verification (TOCTOU defense) | 2 | 2 | — | 2 | 2 | 2 | 2 | 2 | 0 · 2u | 2 |
 | `X402-1659a03107`* | scheme_exact_svm.md § 5.3 Payment Outcome with Splits (MUST) | 7 | 0 · 7k | — | 0 · 7k | 0 · 7k | 7 | 0 · 7k | 7 | 0 · 7u | 7 |
 | `X402-523a1b5598`* | scheme_exact_svm.md § 5.3 Payment Outcome with Splits (MUST) | 2 | 2 | — | 2 | 2 | 2 | 2 | 2 | 0 · 2u | 2 |
-| `X402-28c1715806`* | scheme_exact_svm.md § 5.4 Recipient ATA Creation (MUST) | 2 | 0 · 2k | — | 0 · 2k | 0 · 2k | 2 | 0 · 2k | 2 | 0 · 2u | 2 |
+| `X402-28c1715806`* | scheme_exact_svm.md § 5.4 Recipient ATA Creation (MUST) | 4 | 0 · 4k | — | 0 · 2u · 2k | 0 · 2u · 2k | 4 | 0 · 2u · 2k | 4 | 0 · 2u · 2k | 4 |
 | `X402-c7f07601a2`* | scheme_exact_svm.md § 5.4 Recipient ATA Creation (MUST) | 5 | 0 · 5k | — | 0 · 5k | 0 · 5k | 5 | 0 · 5k | 5 | 0 · 5u | 5 |
 | `X402-3f3b38ec0d`* | scheme_exact_svm.md § 5.5 Capability Advertisement and Sponsor Acceptance with Splits (MUST) | 1 | 0 · 1k | — | 0 · 1k | 0 · 1k | 1 | 0 · 1k | 1 | 0 · 1u | 1 |
 | `X402-b6b3f74f46`* | scheme_exact_svm.md § 5.5 Capability Advertisement and Sponsor Acceptance with Splits (MUST) | 1 | 0 · 1k | — | 0 · 1k | 0 · 1k | 1 | 0 · 1k | 1 | 0 · 1u | 1 |

@@ -95,7 +95,22 @@ fn maximal_ata_input(version: u8) -> Value {
     base
 }
 
+fn self_funded_creation(id: &str, primary: bool) -> Case {
+    let mut base = with_creation();
+    base["x402Offer"]["extra"]["feePayer"] = json!(keys::CLIENT);
+    base["x402Offer"]["extra"]["ataCreationRequired"] = json!(primary);
+    base["x402Offer"]["extra"]["splits"][0]["ataCreationRequired"] = json!(!primary);
+    CaseBuilder::new(id, FILE, Suite::X402Exact, Intent::X402Exact, Mode::BuildTransaction,
+        Role::Client, BugType::Settlement,
+        spec(SVM, "5.4 Recipient ATA Creation (MUST)", "Client-funded ATA creation is not part of this extension."),
+        "A token-payment signer must not fund recipient ATA rent merely because requirements name its wallet as feePayer.",
+        Input::Static(base), Expect::Reject {code:RejectCode::InvalidChallenge, reason:Some("payer-funded ATA creation is not authorized".into())})
+        .requirements(&["X402-28c1715806"]).build()
+}
+
 crate::registry! {
+    x402_split_build_client_funded_primary_ata_reject => self_funded_creation("x402-split-build-client-funded-primary-ata-reject", true);
+    x402_split_build_client_funded_split_ata_reject => self_funded_creation("x402-split-build-client-funded-split-ata-reject", false);
     x402_split_build_v0 => build("x402-split-build-v0", input(), None);
     x402_split_build_v1 => build("x402-split-build-v1", set_extra("transactionVersions", json!([0,1])), None);
     x402_split_build_sponsored_ata => build("x402-split-build-sponsored-ata", with_creation(), None);

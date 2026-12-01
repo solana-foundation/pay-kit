@@ -488,3 +488,11 @@ ids = [
 ]
 reason = "the exact verifier treats the authorized primary ATA prefix as a missing transfer and cannot apply the sponsor ATA capability policy"
 tracking = "FINDINGS.md#exact-split-sdk-gaps"
+
+[[known_failing]]
+ids = [
+  "vector/x402-split-build-client-funded-primary-ata-reject",
+  "vector/x402-split-build-client-funded-split-ata-reject",
+]
+reason = "the exact client signs recipient ATA creation funded by the payment wallet when an offer names that wallet as feePayer"
+tracking = "FINDINGS.md#exact-client-funded-ata"
