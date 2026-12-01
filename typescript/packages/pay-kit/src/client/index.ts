@@ -553,7 +553,10 @@ function chargeDestinations(
     const primary = legs.reduce((rest, leg) => rest - leg.amount, amount);
     if (primary <= 0n) {
         throw new PermissionDeniedError([
-            { code: 'invalid_challenge_terms', message: 'Payment splits leave nothing for the recipient' },
+            {
+                code: 'invalid_challenge_terms',
+                message: 'split_remainder_not_positive: payment splits consume the entire amount or exceed it',
+            },
         ]);
     }
     return [{ amount: primary, recipient }, ...legs];
