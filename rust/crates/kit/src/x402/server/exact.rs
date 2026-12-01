@@ -536,6 +536,18 @@ impl X402 {
             serde_json::to_value(splits).map_err(|error| Error::Other(error.to_string()))?;
         extra["ataCreationRequired"] = serde_json::json!(ata_creation_required);
         crate::x402::exact::validate_split_policy(&requirements, self.split_policy)?;
+        if crate::x402::exact::uses_split_terms(&requirements) {
+            if crate::x402::exact::is_native_sol(&requirements.currency) {
+                return Err(Error::Other(
+                    "invalid_exact_svm_splits_invalid: SPL asset required".into(),
+                ));
+            }
+            if requirements.fee_payer_key.is_none() {
+                return Err(Error::Other(
+                    "split_ata_creation_not_authorized: missing fee payer".into(),
+                ));
+            }
+        }
         Ok(requirements)
     }
 
@@ -2313,7 +2325,11 @@ mod tests {
     #[test]
     fn split_requirements_use_the_sponsors_explicit_capabilities() {
         use crate::x402::exact::{payment_legs, ExactSplit, SplitPolicy};
-        let server = X402::new(config()).unwrap();
+        let server = X402::new(Config {
+            fee_payer_key: Some(Pubkey::new_from_array([24; 32]).to_string()),
+            ..config()
+        })
+        .unwrap();
         let splits = [ExactSplit {
             pay_to: Pubkey::new_from_array([23; 32]).to_string(),
             amount: "250".into(),
@@ -2356,6 +2372,56 @@ mod tests {
             server.split_supported_extra().unwrap(),
             serde_json::json!({"maxSplits":1,"ataCreationSponsored":true})
         );
+    }
+
+    #[test]
+    fn split_requirements_reject_unpayable_asset_and_sponsor_combinations() {
+        use crate::x402::exact::{ExactSplit, SplitPolicy};
+        let splits = [ExactSplit {
+            pay_to: Pubkey::new_from_array([23; 32]).to_string(),
+            amount: "1".into(),
+            memo: None,
+            ata_creation_required: false,
+        }];
+        for (currency, sponsor, expected) in [
+            ("USDC", None, Some("missing fee payer")),
+            (
+                "SOL",
+                Some(Pubkey::new_from_array([24; 32]).to_string()),
+                Some("SPL asset required"),
+            ),
+            (
+                "USDC",
+                Some(Pubkey::new_from_array([24; 32]).to_string()),
+                None,
+            ),
+        ] {
+            let server = X402::new(Config {
+                currencies: vec![CurrencyConfig {
+                    currency: currency.into(),
+                    decimals: 6,
+                    token_program: None,
+                }],
+                fee_payer_key: sponsor,
+                ..config()
+            })
+            .unwrap()
+            .with_split_policy(SplitPolicy {
+                max_splits: 1,
+                ata_creation_sponsored: false,
+            })
+            .unwrap();
+            let result = server.exact_requirements_with_splits(
+                "0.001",
+                ExactOptions::default(),
+                &splits,
+                false,
+            );
+            match expected {
+                Some(reason) => assert!(result.unwrap_err().to_string().contains(reason)),
+                None => assert!(result.is_ok()),
+            }
+        }
     }
 
     fn resource_options(resource: &str) -> ExactOptions<'_> {
