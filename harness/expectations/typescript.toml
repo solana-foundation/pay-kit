@@ -36,3 +36,17 @@ ids = [
 id = "vector/x402-split-build-other-mint-reject"
 reason = "canonical @x402/svm 2.32.0 parses split recipients and amounts but ignores a split entry naming another asset, contrary to section 5.1"
 tracking = "FINDINGS.md#exact-split-other-mint"
+
+[[known_failing]]
+id = "vector/x402-split-build-prefunded-primary-ata"
+reason = "canonical @x402/svm checks only account existence and skips ATA creation for a prefunded System Program account"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+
+[[known_failing]]
+reason = "the offline verifier accepts a transfer without required ATA creation; token-account initialization failure is deferred to simulation, outside this static adapter"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/go/typescript",
+  "cross/x402-split-build-prefunded-primary-ata/swift/typescript",
+  "cross/x402-split-build-prefunded-primary-ata/typescript/typescript",
+]

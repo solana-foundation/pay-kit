@@ -670,7 +670,33 @@ async fn append_split_creations(
     // be confirmed, §5.4 requires idempotent creation rather than assuming it exists.
     let exists: Vec<bool> = match rpc.get_multiple_accounts(&addresses).await {
         Ok(accounts) if accounts.len() == marked.len() => {
-            accounts.iter().map(Option::is_some).collect()
+            use crate::core::payment_channel::token_account::{
+                decode_token_account, TOKEN_ACCOUNT_FROZEN, TOKEN_ACCOUNT_INITIALIZED,
+                TOKEN_ACCOUNT_LEN,
+            };
+            accounts
+                .iter()
+                .zip(&marked)
+                .map(|(account, leg)| {
+                    account.as_ref().is_some_and(|account| {
+                        if account.owner != *program {
+                            return false;
+                        }
+                        account
+                            .data
+                            .get(..TOKEN_ACCOUNT_LEN)
+                            .and_then(decode_token_account)
+                            .is_some_and(|state| {
+                                state.mint == *mint
+                                    && state.owner == leg.owner
+                                    && matches!(
+                                        state.state,
+                                        TOKEN_ACCOUNT_INITIALIZED | TOKEN_ACCOUNT_FROZEN
+                                    )
+                            })
+                    })
+                })
+                .collect()
         }
         Ok(_) | Err(_) => vec![false; marked.len()],
     };
@@ -1439,6 +1465,59 @@ mod tests {
         assert_eq!(envelope.x402_version, X402_VERSION_V2);
         assert!(envelope.accepted.is_some());
         assert!(envelope.extensions.is_none());
+    }
+
+    #[tokio::test]
+    async fn marked_ata_creation_requires_confirmed_initialized_token_state() {
+        use solana_rpc_client_api::request::RpcRequest;
+        for program in [programs::TOKEN_PROGRAM, programs::TOKEN_2022_PROGRAM] {
+            for state in [None, Some(0u8), Some(1u8)] {
+                let signer = MockSigner {
+                    pubkey: Pubkey::new_unique(),
+                    fail_sign: false,
+                };
+                let mut route = test_requirements("USDC");
+                let mint = Pubkey::from_str(mints::USDC_DEVNET).unwrap();
+                let recipient = Pubkey::from_str(&route.recipient).unwrap();
+                route.fee_payer = Some(true);
+                route.fee_payer_key = Some(Pubkey::new_unique().to_string());
+                route.token_program = Some(program.into());
+                route.extra = Some(serde_json::json!({"ataCreationRequired":true}));
+                let mut data = vec![0u8; 165];
+                data[..32].copy_from_slice(mint.as_ref());
+                data[32..64].copy_from_slice(recipient.as_ref());
+                data[108] = state.unwrap_or(0);
+                let owner = if state.is_none() {
+                    data.clear();
+                    programs::SYSTEM_PROGRAM
+                } else {
+                    program
+                };
+                let rpc = RpcClient::new_mock_with_mocks("succeeds".to_string(),[
+                    (RpcRequest::GetMultipleAccounts, serde_json::json!({"context":{"slot":1},"value":[{
+                        "owner":owner,"lamports":1000,"executable":false,"rentEpoch":0,
+                        "data":[base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&data),"base64"]}]})),
+                    (RpcRequest::IsBlockhashValid, serde_json::json!({"context":{"slot":1},"value":true}))
+                ].into_iter().collect());
+                let payload = build_payment(&signer, &rpc, &route, None).await.unwrap();
+                let PaymentProof::Transaction { transaction } = payload.proof else {
+                    panic!("transaction proof");
+                };
+                let transaction = decode_tx(&transaction);
+                let count = transaction
+                    .message
+                    .instructions()
+                    .iter()
+                    .filter(|instruction| {
+                        transaction.message.static_account_keys()
+                            [usize::from(instruction.program_id_index)]
+                        .to_string()
+                            == programs::ASSOCIATED_TOKEN_PROGRAM
+                    })
+                    .count();
+                assert_eq!(count, usize::from(state != Some(1)));
+            }
+        }
     }
 
     #[tokio::test]

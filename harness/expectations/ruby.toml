@@ -355,3 +355,27 @@ ids = [
   "vector/x402-split-build-client-funded-split-ata-reject",
 ]
 reason = "ruby is a server-only SDK and has no exact client builder"
+
+[[unsupported]]
+reason = "the SDK is server-only and has no client-side x402 transaction builder"
+ids = [
+  "vector/x402-split-build-prefunded-primary-ata",
+  "vector/x402-split-build-initialized-primary-ata",
+]
+
+[[known_failing]]
+reason = "the legacy verifier rejects the valid sponsored ATA creation instruction"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/python/ruby",
+  "cross/x402-split-build-prefunded-primary-ata/rust/ruby",
+]
+
+[[known_failing]]
+reason = "the offline verifier accepts a transfer without required ATA creation; token-account initialization failure is deferred to simulation, outside this static adapter"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/go/ruby",
+  "cross/x402-split-build-prefunded-primary-ata/swift/ruby",
+  "cross/x402-split-build-prefunded-primary-ata/typescript/ruby",
+]

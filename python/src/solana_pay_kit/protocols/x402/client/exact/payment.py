@@ -36,6 +36,8 @@ from solana_pay_kit._paycore.network import SOLANA_DEVNET_CAIP2, SOLANA_MAINNET_
 from solana_pay_kit._paycore.solana import (
     MEMO_PROGRAM,
     TOKEN_2022_PROGRAM,
+    TOKEN_ACCOUNT_BASE_SIZE,
+    TOKEN_ACCOUNT_STATE_OFFSET,
     TOKEN_PROGRAM,
     is_native_sol,
 )
@@ -93,6 +95,9 @@ X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT = 4 * 1024 * 1024
 #: x402 SVM exact contract requires a Memo of at least 16 bytes; it is
 #: hex-encoded to a UTF-8 string for the Memo instruction data.
 _MEMO_NONCE_BYTES = 16
+
+if TYPE_CHECKING:
+    from solana_pay_kit.protocols.x402.exact.splits import PaymentLeg
 
 
 def _default_memo_nonce() -> str:
@@ -458,26 +463,44 @@ def x402_exact_pay_to(requirement: X402AcceptsEntry) -> str:
     return pay_to
 
 
-async def _recipient_accounts_exist(rpc: Any, addresses: list[str]) -> list[bool]:
+async def _recipient_accounts_exist(rpc: Any, legs: list[PaymentLeg], mint: str, program: str) -> list[bool]:
     from solders.pubkey import Pubkey
 
     from solana_pay_kit._paycore.rpc import SolanaRpc
 
-    assert len(addresses) <= 9, "at most eight splits and one primary recipient"
-    if rpc is None or not addresses:
-        return [False] * len(addresses)
+    assert len(legs) <= 9, "at most eight splits and one primary recipient"
+    if rpc is None or not legs:
+        return [False] * len(legs)
+    addresses = [derive_ata(leg.owner, mint, program) for leg in legs]
     try:
         if isinstance(rpc, SolanaRpc):
-            return await rpc.get_account_existence(addresses)
-        result = await rpc.get_multiple_accounts([Pubkey.from_string(address) for address in addresses])
-        values = result.value
-        if len(values) == len(addresses):
-            return [value is not None for value in values]
+            accounts = await rpc.get_token_accounts(addresses)
+        else:
+            result = await rpc.get_multiple_accounts([Pubkey.from_string(address) for address in addresses])
+            accounts = [(bytes(value.data), str(value.owner)) if value is not None else None for value in result.value]
+        if len(accounts) != len(legs):
+            return [False] * len(legs)
+        mint_bytes = bytes(Pubkey.from_string(mint))
+        confirmed: list[bool] = []
+        for leg, account in zip(legs, accounts, strict=True):
+            if account is None:
+                confirmed.append(False)
+                continue
+            data, owner = account
+            # Token and Token-2022 share the base account layout and state byte.
+            confirmed.append(
+                owner == program
+                and len(data) >= TOKEN_ACCOUNT_BASE_SIZE
+                and data[TOKEN_ACCOUNT_STATE_OFFSET] in (1, 2)
+                and data[:32] == mint_bytes
+                and data[32:64] == bytes(Pubkey.from_string(leg.owner))
+            )
+        assert len(confirmed) == len(legs)
+        return confirmed
     except Exception:
         # Unconfirmed state requires idempotent creation under §5.4. A failed
         # optional lookup must never be interpreted as an existing recipient ATA.
-        return [False] * len(addresses)
-    return [False] * len(addresses)
+        return [False] * len(legs)
 
 
 async def build_payment(
@@ -626,7 +649,7 @@ async def build_payment(
         associated_program = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
         marked = [leg for leg in payment_legs_to_build if leg.ata_creation_required]
         assert len(marked) <= 9
-        existing = await _recipient_accounts_exist(rpc, [derive_ata(leg.owner, asset, token_program) for leg in marked])
+        existing = await _recipient_accounts_exist(rpc, marked, asset, token_program)
         assert len(existing) == len(marked)
         for leg, exists in zip(marked, existing, strict=True):
             if not exists:

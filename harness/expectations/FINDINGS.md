@@ -739,3 +739,22 @@ part of this extension." Naming the payment wallet as `extra.feePayer`
 does not authorize extra SOL rent. Rust, Python and TypeScript decline such
 requests before signing. Go and Swift still sign them. Both primary and
 split recipient flags are covered by shared rejection cases.
+
+## exact-prefunded-ata
+
+Section 5.4 requires creation for a marked recipient unless the client has
+confirmed its ATA exists. A prefunded System Program account at the derived
+address is not an initialized token account. Rust and Python inspect the
+account program, base state, mint and recipient before omitting creation.
+The shared initialized-account control passes in TypeScript, Go and Swift,
+but their prefunded-account case omits the required creation. Canonical
+`@x402/svm` 2.32.0 checks only non-null account existence; Go and Swift ignore
+the primary creation flag. Their exact failing case remains explicit.
+
+Cross-verification also records the static-adapter boundary. A failed build
+judgment expects rejection, but the prefunded account's missing creation
+is caught by token-program execution, not static transfer matching. All
+offline verifiers accept those otherwise matching transfers. These cells
+record missing simulation coverage, not an extra static-check requirement
+on sponsors. Go, Ruby, PHP and Lua additionally reject valid Rust/Python
+builds because they do not support the authorized creation instruction.

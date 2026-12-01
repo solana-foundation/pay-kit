@@ -981,3 +981,9 @@ id = "X402-28c1715806"
 doc = "specs/schemes/exact/scheme_exact_svm.md"
 text = "The funding payer of every CreateIdempotent in the transaction MUST be the feePayer, and the fee payer MAY fund it only for a recipient marked ataCreationRequired: true, and only by a Sponsor that advertises ataCreationSponsored."
 required = true
+
+[[requirement]]
+id = "X402-8ba0e9fda1"
+doc = "specs/schemes/exact/scheme_exact_svm.md"
+text = "The client MUST include a CreateIdempotent instruction for each marked recipient whose ATA it has not confirmed to exist, and SHOULD omit it for recipients whose ATA already exists."
+required = true

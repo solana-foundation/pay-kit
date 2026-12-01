@@ -108,7 +108,33 @@ fn self_funded_creation(id: &str, primary: bool) -> Case {
         .requirements(&["X402-28c1715806"]).build()
 }
 
+fn primary_ata_state(id: &str, initialized: bool) -> Case {
+    use base64::Engine;
+    let mut base = set_extra("splits", json!([]));
+    base["x402Offer"]["extra"]["ataCreationRequired"] = json!(true);
+    let mut data = Vec::new();
+    if initialized {
+        data.resize(165, 0);
+        data[..32].copy_from_slice(keys::pubkey(MINT).as_ref());
+        data[32..64].copy_from_slice(keys::pubkey(X402_PAY_TO).as_ref());
+        data[108] = 1;
+    }
+    let address = keys::ata(X402_PAY_TO, MINT, keys::TOKEN_PROGRAM).to_string();
+    base["rpcFixtures"]["accounts"] = json!({(address): {
+        "owner": if initialized { keys::TOKEN_PROGRAM } else { keys::SYSTEM_PROGRAM },
+        "data": base64::engine::general_purpose::STANDARD.encode(data), "lamports":1_000_000
+    }});
+    CaseBuilder::new(id, FILE, Suite::X402Exact, Intent::X402Exact, Mode::BuildTransaction,
+        Role::Client, BugType::Settlement,
+        spec(SVM, "5.4 Recipient ATA Creation (MUST)", "The client MUST include a CreateIdempotent instruction for each marked recipient whose ATA it has not confirmed to exist, and SHOULD omit it for recipients whose ATA already exists."),
+        "Only initialized token state confirms an ATA exists; a prefunded System Program account still needs idempotent creation.",
+        Input::Static(base), Expect::Accept(Pin::Envelope(V2_SHAPE.to_vec())))
+        .requirements(&["X402-8ba0e9fda1"]).build()
+}
+
 crate::registry! {
+    x402_split_build_prefunded_primary_ata => primary_ata_state("x402-split-build-prefunded-primary-ata", false);
+    x402_split_build_initialized_primary_ata => primary_ata_state("x402-split-build-initialized-primary-ata", true);
     x402_split_build_client_funded_primary_ata_reject => self_funded_creation("x402-split-build-client-funded-primary-ata-reject", true);
     x402_split_build_client_funded_split_ata_reject => self_funded_creation("x402-split-build-client-funded-split-ata-reject", false);
     x402_split_build_v0 => build("x402-split-build-v0", input(), None);

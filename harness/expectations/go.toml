@@ -496,3 +496,25 @@ ids = [
 ]
 reason = "the exact client signs recipient ATA creation funded by the payment wallet when an offer names that wallet as feePayer"
 tracking = "FINDINGS.md#exact-client-funded-ata"
+
+[[known_failing]]
+id = "vector/x402-split-build-prefunded-primary-ata"
+reason = "the exact client ignores the primary ataCreationRequired flag and omits creation for a prefunded System Program account"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+
+[[known_failing]]
+reason = "the legacy verifier rejects the valid sponsored ATA creation instruction"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/python/go",
+  "cross/x402-split-build-prefunded-primary-ata/rust/go",
+]
+
+[[known_failing]]
+reason = "the offline verifier accepts a transfer without required ATA creation; token-account initialization failure is deferred to simulation, outside this static adapter"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/go/go",
+  "cross/x402-split-build-prefunded-primary-ata/swift/go",
+  "cross/x402-split-build-prefunded-primary-ata/typescript/go",
+]

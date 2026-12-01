@@ -28,6 +28,7 @@ from typing import Any
 import httpx
 
 from solana_pay_kit._paycore.errors import PaymentError
+from solana_pay_kit._paycore.solana import TOKEN_ACCOUNT_BASE_SIZE
 
 # Solana getMultipleAccounts accepts at most 100 addresses per request.
 _MAX_MULTIPLE_ACCOUNTS = 100
@@ -191,6 +192,33 @@ class SolanaRpc:
         parses the returned bytes."""
         result = await self._call("getAccountInfo", [address, {"encoding": "base64", "commitment": commitment}])
         value = (result or {}).get("value") if isinstance(result, dict) else None
+        return self._decode_account(value)
+
+    async def get_token_accounts(
+        self, addresses: list[str], commitment: str = "confirmed"
+    ) -> list[tuple[bytes, str] | None]:
+        """Read token-account base data and owners in one bounded RPC batch."""
+        if not 1 <= len(addresses) <= _MAX_MULTIPLE_ACCOUNTS:
+            raise ValueError("account existence batch must contain 1 to 100 addresses")
+        result = await self._call(
+            "getMultipleAccounts",
+            [
+                addresses,
+                {
+                    "encoding": "base64",
+                    "commitment": commitment,
+                    # SPL Token and Token-2022 share the 165-byte account base.
+                    "dataSlice": {"offset": 0, "length": TOKEN_ACCOUNT_BASE_SIZE},
+                },
+            ],
+        )
+        values = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(values, list) or len(values) != len(addresses):
+            raise _RpcError("getMultipleAccounts returned an invalid account batch", code="payment_invalid")
+        return [self._decode_account(value) for value in values]
+
+    @staticmethod
+    def _decode_account(value: object) -> tuple[bytes, str] | None:
         if not isinstance(value, dict):
             return None
         owner = value.get("owner")
@@ -204,26 +232,6 @@ class SolanaRpc:
         else:
             return None
         return raw, owner
-
-    async def get_account_existence(self, addresses: list[str], commitment: str = "confirmed") -> list[bool]:
-        """Confirm account existence with one bounded getMultipleAccounts call."""
-        if not 1 <= len(addresses) <= _MAX_MULTIPLE_ACCOUNTS:
-            raise ValueError("account existence batch must contain 1 to 100 addresses")
-        result = await self._call(
-            "getMultipleAccounts",
-            [
-                addresses,
-                {
-                    "encoding": "base64",
-                    "commitment": commitment,
-                    "dataSlice": {"offset": 0, "length": 0},
-                },
-            ],
-        )
-        values = result.get("value") if isinstance(result, dict) else None
-        if not isinstance(values, list) or len(values) != len(addresses):
-            raise _RpcError("getMultipleAccounts returned an invalid account batch", code="payment_invalid")
-        return [value is not None for value in values]
 
     async def get_account_info_with_context(
         self,

@@ -13,6 +13,11 @@ MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111"
 
 
+# SPL Token and Token-2022 share this base account layout and state byte.
+TOKEN_ACCOUNT_BASE_SIZE = 165
+TOKEN_ACCOUNT_STATE_OFFSET = 108
+
+
 # Mint addresses keyed by currency symbol, then by network.
 #
 # Canonical network slug is ``mainnet`` (mirrors Ruby and the L1 lock from PR

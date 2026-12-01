@@ -34,3 +34,7 @@ Clients reject requests that name the signing payment wallet as `feePayer`
 while marking any recipient for ATA creation. Token spend approval does not
 authorize extra SOL rent. This check covers primary and split recipients and
 runs before recipient-account lookups or signing.
+
+A funded System Program account does not confirm that an ATA exists. Clients
+omit creation only after confirming initialized token state for that mint,
+recipient and token program at the derived address.
