@@ -46,6 +46,7 @@ import {
     TOKEN_PROGRAM,
 } from '../constants.js';
 import * as Methods from '../Methods.js';
+import { parseRfc3339 } from '../shared/rfc3339.js';
 import {
     MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES,
     negotiateTransactionVersion,
@@ -541,7 +542,7 @@ function parseU64Amount(value: string, label: string): bigint {
  */
 function assertChallengeNotExpired(expires: string | undefined): void {
     if (expires === undefined) return;
-    const expiresAt = new Date(expires).getTime();
+    const expiresAt = parseRfc3339(expires);
     if (Number.isNaN(expiresAt)) {
         throw new Error(`Refusing to sign: malformed challenge expires timestamp "${expires}"`);
     }
