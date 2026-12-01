@@ -144,8 +144,11 @@ def test_fastapi_install_bundles_cors_and_bare_dict_errors():
     # Bare-dict HTTPException shape, not Starlette's {"detail": {...}} wrapper.
     assert resp.json() == {"error": "bad"}
     # CORS exposes the payment headers so a browser client can read them.
-    exposed = resp.headers.get("access-control-expose-headers", "").lower()
+    exposed = [h.strip() for h in resp.headers.get("access-control-expose-headers", "").lower().split(",")]
     assert "www-authenticate" in exposed and "payment-receipt" in exposed
+    # The x402 v2 challenge and settlement headers the adapter actually sends.
+    for header in ("payment-required", "payment-response", "x-payment-settlement-signature"):
+        assert header in exposed
 
 
 def test_fastapi_install_renders_pay_kit_error():
