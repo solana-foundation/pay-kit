@@ -1,12 +1,18 @@
 import { DEFAULT_RPC_URLS } from '@solana/mpp';
-import type { PendingSettlementStore } from '@x402/core/facilitator';
-import type { ExactSvmSchemeOptions } from '@x402/svm';
 import { Store } from 'mppx';
 
 import { ConfigurationError, DemoSignerOnMainnetError, ProtocolNotSupportedError } from './errors.js';
 import { type Stablecoin, STABLECOINS } from './price.js';
 import { type Network, type NetworkSlug, type Protocol, toNetwork, toSolanaNetwork } from './protocol.js';
 import { type KeychainSigner, type PayKitSigner, Signer } from './signer.js';
+
+// Public declarations must not depend on the vendored, development-only packages.
+type X402InstructionTuple = { discriminator: Uint8Array; programAddress: string }[];
+type PendingSettlementStore = {
+    delete(key: string): Promise<void>;
+    get(key: string): Promise<string | undefined>;
+    set(key: string, transactionHash: string): Promise<void>;
+};
 
 /** MPP protocol options. */
 export type MppOptions = {
@@ -73,13 +79,9 @@ export type X402Options = {
      */
     readonly pendingSettlementStore?: PendingSettlementStore;
     /** Trusted instruction tuples accepted after the protocol instructions. */
-    readonly postflightInstructionAllowlist?: readonly NonNullable<
-        ExactSvmSchemeOptions['postflightInstructionAllowlist']
-    >[number][];
+    readonly postflightInstructionAllowlist?: readonly X402InstructionTuple[];
     /** Trusted instruction tuples accepted before the protocol instructions. */
-    readonly preflightInstructionAllowlist?: readonly NonNullable<
-        ExactSvmSchemeOptions['preflightInstructionAllowlist']
-    >[number][];
+    readonly preflightInstructionAllowlist?: readonly X402InstructionTuple[];
     readonly smartWalletAllowedPrograms?: readonly string[];
     readonly smartWalletMaxComputeUnits?: number;
     readonly smartWalletMaxPriorityFeeMicroLamports?: number;
