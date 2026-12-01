@@ -510,6 +510,9 @@ function x402Destinations(
     const raw: unknown = requirement.extra?.splits ?? [];
     const invalid = () =>
         new PermissionDeniedError([{ code: 'invalid_challenge_terms', message: 'Invalid x402 split terms' }]);
+    // Solana token instructions encode amounts as unsigned 64-bit integers.
+    const amountMax = (1n << 64n) - 1n;
+    if (amount > amountMax) throw invalid();
     // Exact SVM permits at most eight additional payment legs.
     if (!Array.isArray(raw) || raw.length > 8) throw invalid();
     if (
@@ -534,6 +537,7 @@ function x402Destinations(
         if (typeof value !== 'object' || value === null) throw invalid();
         if (!('payTo' in value) || typeof value.payTo !== 'string') throw invalid();
         if (!('amount' in value) || typeof value.amount !== 'string') throw invalid();
+        if (!/^[1-9][0-9]*$/.test(value.amount) || BigInt(value.amount) > amountMax) throw invalid();
         return { amount: value.amount, recipient: value.payTo };
     });
     return chargeDestinations(requirement.payTo, amount, splits);
