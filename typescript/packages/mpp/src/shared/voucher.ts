@@ -133,9 +133,14 @@ function verifyVoucherSignatureSync(args: {
     }
 
     const message = toArrayBufferBacked(encodeVoucherMessage(args.voucher));
-    // Dalek verify_strict rejects small-order R as well as small-order keys.
+    // Noble clears the cofactor even with zip215 disabled. Restrict both
+    // points to the prime-order subgroup so its equation implies the exact
+    // settlement equation; reject identity points separately.
     try {
-        if (ed25519.ExtendedPoint.fromHex(signatureBytes.slice(0, 32), false).isSmallOrder()) return false;
+        const commitment = ed25519.ExtendedPoint.fromHex(signatureBytes.slice(0, 32), false);
+        const signer = ed25519.ExtendedPoint.fromHex(pubkeyBytes, false);
+        if (commitment.isSmallOrder() || !commitment.isTorsionFree()) return false;
+        if (signer.isSmallOrder() || !signer.isTorsionFree()) return false;
     } catch {
         // Invalid point encodings are expected for untrusted signatures.
         return false;
