@@ -91,9 +91,9 @@ const pay = await createPayKit({
     fortune: { amount: usd('0.01'), description: 'A fortune cookie' },
     quote: { amount: usd('0.01'), description: 'Stock quote' },
     // Leave enough room for a cold sandbox channel-open before the first
-    // streamed voucher arrives. Two seconds was racy in browser E2E: the idle
-    // close could start while the client was reserving its first delivery.
-    stream: session(usd('1.00'), { closeDelayMs: 5000, description: 'Metered token stream', unitPrice: usd('0.0001') }),
+    // streamed voucher arrives. CI channel-open can take eight seconds; allow
+    // thirty seconds so the idle close does not race the first delivery.
+    stream: session(usd('1.00'), { closeDelayMs: 30000, description: 'Metered token stream', unitPrice: usd('0.0001') }),
     summarize: usage(usd('0.1'), { description: 'Summarize text, billed per token' }),
   },
   rpcUrl: RPC_URL,

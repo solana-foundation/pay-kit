@@ -26,12 +26,12 @@ package server
 import (
 	"bytes"
 	"crypto/ed25519"
-	"filippo.io/edwards25519"
 	"fmt"
 	"math"
 	"strconv"
 	"time"
 
+	"filippo.io/edwards25519"
 	solana "github.com/gagliardetto/solana-go"
 
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"

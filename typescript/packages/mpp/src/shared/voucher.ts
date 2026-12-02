@@ -13,7 +13,6 @@ import { ed25519 } from '@noble/curves/ed25519';
 // so client and server agree on the bytes they sign / verify. The Rust
 // mirror lives in
 // `mpp/src/protocol/intents/session.rs::VoucherData::message_bytes`.
-
 import { getBase58Encoder, getI64Encoder, getU64Encoder, type ReadonlyUint8Array } from '@solana/kit';
 
 import type { AmountLike, SignedVoucher, VoucherData, VoucherDataInput } from './session-types.js';
@@ -115,6 +114,14 @@ export async function verifyVoucherSignature(args: {
     readonly signerBase58: string;
     readonly voucher: VoucherData;
 }): Promise<boolean> {
+    return await Promise.resolve().then(() => verifyVoucherSignatureSync(args));
+}
+
+function verifyVoucherSignatureSync(args: {
+    readonly signatureBase58: string;
+    readonly signerBase58: string;
+    readonly voucher: VoucherData;
+}): boolean {
     const base58 = getBase58Encoder();
     const signatureBytes = toArrayBufferBacked(base58.encode(args.signatureBase58));
     if (signatureBytes.byteLength !== 64) {
