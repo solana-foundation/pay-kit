@@ -5,8 +5,8 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  ws: ^8.21.0
-  '@x402/core': file:.x402-vendor/x402-core-2.32.0.tgz
+  ws: ^8.23.0
+  '@x402/core': file:.x402-vendor/x402-core-2.33.0.tgz
   '@hono/node-server': '>=2.0.10'
   '@humanfs/node': 0.16.8
   baseline-browser-mapping: 2.11.0
@@ -149,11 +149,11 @@ importers:
         specifier: ^25.5.0
         version: 25.5.0
       '@x402/core':
-        specifier: file:../../.x402-vendor/x402-core-2.32.0.tgz
-        version: file:.x402-vendor/x402-core-2.32.0.tgz
+        specifier: file:../../.x402-vendor/x402-core-2.33.0.tgz
+        version: file:.x402-vendor/x402-core-2.33.0.tgz
       '@x402/svm':
-        specifier: file:../../.x402-vendor/x402-svm-2.32.0.tgz
-        version: file:.x402-vendor/x402-svm-2.32.0.tgz(@solana/kit@8.5.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6))(@solana/sysvars@8.5.0(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3))(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)
+        specifier: file:../../.x402-vendor/x402-svm-2.33.0.tgz
+        version: file:.x402-vendor/x402-svm-2.33.0.tgz(@solana/kit@8.5.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6))(@solana/sysvars@8.5.0(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3))(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)
       tsup:
         specifier: ^8.5.0
         version: 8.5.1(postcss@8.5.23)(tsx@4.21.0)(typescript@5.9.3)(yaml@2.9.0)
@@ -2575,13 +2575,13 @@ packages:
   '@vitest/utils@4.1.12':
     resolution: {integrity: sha512-Q3awXrwOfEV+qc3WmO5ONyE0yO7Q1gQ9/oyHxGLZ/pl7N3NO/ZztqQwKLuwMkV+CA1JYSIeO3gkHnRDIo4AVaA==}
 
-  '@x402/core@file:.x402-vendor/x402-core-2.32.0.tgz':
-    resolution: {integrity: sha512-7oQ4aQqdMLfPMuPI8/WR71dwmcj3gY3d1qo6FQ1FNj6f7vnyyxlFVmBGl+xW6QXVCCRAiW9bctNaA0x9TYr0kg==, tarball: file:.x402-vendor/x402-core-2.32.0.tgz}
-    version: 2.32.0
+  '@x402/core@file:.x402-vendor/x402-core-2.33.0.tgz':
+    resolution: {integrity: sha512-vVHbJ14qV4sS8Eeyo2tXwPM8vykSVsUsm1i3rlqi6NfyfueOwmbsemiD5jlUbbVr6opA2ZZsB9zON2Rb1fWWMg==, tarball: file:.x402-vendor/x402-core-2.33.0.tgz}
+    version: 2.33.0
 
-  '@x402/svm@file:.x402-vendor/x402-svm-2.32.0.tgz':
-    resolution: {integrity: sha512-ZFq/mvf1QdQF3FyDMoZBsmE7GChxl2E0c6BNEtH1/Tg13NVA7ZC4OMui9oK00q+Qmsw2xCTI3LUuXSJ+2pP76w==, tarball: file:.x402-vendor/x402-svm-2.32.0.tgz}
-    version: 2.32.0
+  '@x402/svm@file:.x402-vendor/x402-svm-2.33.0.tgz':
+    resolution: {integrity: sha512-miOLulUGBupPYoQg+TLAZ73VIlzTIf97c+rpHwJNfmSzY/wmohY0GvTfItlR0kLYgpKHsHU/yq9ZP3nuraoPiA==, tarball: file:.x402-vendor/x402-svm-2.33.0.tgz}
+    version: 2.33.0
     peerDependencies:
       '@solana/kit': '>=8.0.0'
 
@@ -3358,7 +3358,7 @@ packages:
   isows@1.0.7:
     resolution: {integrity: sha512-I1fSfDCZL5P0v33sVqeTDSpcstAg/N+wF5HS033mogOVIp4B+oHC7oOCsA3axAbBSGTJ8QubbNmnIRN/h8U7hg==}
     peerDependencies:
-      ws: ^8.21.0
+      ws: ^8.23.0
 
   istanbul-lib-coverage@3.2.2:
     resolution: {integrity: sha512-O8dpsF+r0WV/8MNRKfnmrtCWhuKjxrq2w+jpzBL5UZKTi2LeVWnWOmWRxFlesJONmc+wLAGvKQZEOanko0LFTg==}
@@ -4510,8 +4510,8 @@ packages:
     resolution: {integrity: sha512-+QU2zd6OTD8XWIJCbffaiQeH9U73qIqafo1x6V1snCWYGJf6cVE0cDR4D8xRzcEnfI21IFrUPzPGtcPf8AC+Rw==}
     engines: {node: ^14.17.0 || ^16.13.0 || >=18.0.0}
 
-  ws@8.21.0:
-    resolution: {integrity: sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==}
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -6321,7 +6321,7 @@ snapshots:
       '@solana/functional': 6.10.0(typescript@5.9.3)
       '@solana/rpc-subscriptions-spec': 6.10.0(typescript@5.9.3)
       '@solana/subscribable': 6.10.0(typescript@5.9.3)
-      ws: 8.21.0(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+      ws: 8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
@@ -6334,7 +6334,7 @@ snapshots:
       '@solana/functional': 8.5.0(typescript@5.9.3)
       '@solana/rpc-subscriptions-spec': 8.5.0(typescript@5.9.3)
       '@solana/subscribable': 8.5.0(typescript@5.9.3)
-      ws: 8.21.0(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+      ws: 8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
@@ -7156,11 +7156,11 @@ snapshots:
       convert-source-map: 2.0.0
       tinyrainbow: 3.1.1
 
-  '@x402/core@file:.x402-vendor/x402-core-2.32.0.tgz':
+  '@x402/core@file:.x402-vendor/x402-core-2.33.0.tgz':
     dependencies:
       zod: 4.6.7
 
-  '@x402/svm@file:.x402-vendor/x402-svm-2.32.0.tgz(@solana/kit@8.5.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6))(@solana/sysvars@8.5.0(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3))(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)':
+  '@x402/svm@file:.x402-vendor/x402-svm-2.33.0.tgz(@solana/kit@8.5.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6))(@solana/sysvars@8.5.0(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3))(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)':
     dependencies:
       '@noble/hashes': 1.8.0
       '@solana-program/compute-budget': 0.18.1(@solana/kit@8.5.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6))
@@ -7168,7 +7168,7 @@ snapshots:
       '@solana-program/token-2022': 0.16.1(@solana/kit@8.5.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6))(@solana/sysvars@8.5.0(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3))
       '@solana/kit': 8.5.0(bufferutil@4.1.0)(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)(utf-8-validate@6.0.6)
       '@solana/program-client-core': 8.5.0(fastestsmallesttextencoderdecoder@1.0.22)(typescript@5.9.3)
-      '@x402/core': file:.x402-vendor/x402-core-2.32.0.tgz
+      '@x402/core': file:.x402-vendor/x402-core-2.33.0.tgz
     transitivePeerDependencies:
       - '@solana/sysvars'
       - '@solana/zk-sdk'
@@ -8003,9 +8003,9 @@ snapshots:
 
   isexe@2.0.0: {}
 
-  isows@1.0.7(ws@8.21.0(bufferutil@4.1.0)(utf-8-validate@6.0.6)):
+  isows@1.0.7(ws@8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)):
     dependencies:
-      ws: 8.21.0(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+      ws: 8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)
 
   istanbul-lib-coverage@3.2.2: {}
 
@@ -9227,9 +9227,9 @@ snapshots:
       '@scure/bip32': 1.7.0
       '@scure/bip39': 1.6.0
       abitype: 1.2.3(typescript@5.9.3)(zod@4.6.7)
-      isows: 1.0.7(ws@8.21.0(bufferutil@4.1.0)(utf-8-validate@6.0.6))
+      isows: 1.0.7(ws@8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6))
       ox: 0.14.33(typescript@5.9.3)(zod@4.6.7)
-      ws: 8.21.0(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+      ws: 8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6)
     optionalDependencies:
       typescript: 5.9.3
     transitivePeerDependencies:
@@ -9313,7 +9313,7 @@ snapshots:
       imurmurhash: 0.1.4
       signal-exit: 4.1.0
 
-  ws@8.21.0(bufferutil@4.1.0)(utf-8-validate@6.0.6):
+  ws@8.23.1(bufferutil@4.1.0)(utf-8-validate@6.0.6):
     optionalDependencies:
       bufferutil: 4.1.0
       utf-8-validate: 6.0.6
