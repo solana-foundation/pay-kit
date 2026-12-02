@@ -1,3 +1,4 @@
+import { ed25519 } from '@noble/curves/ed25519';
 // Canonical voucher message encoder and Ed25519 verifier.
 //
 // The 50-byte voucher payload is the exact byte layout the on-chain
@@ -125,8 +126,15 @@ export async function verifyVoucherSignature(args: {
     }
 
     const message = toArrayBufferBacked(encodeVoucherMessage(args.voucher));
-    const key = await crypto.subtle.importKey('raw', pubkeyBytes, 'Ed25519', false, ['verify']);
-    return await crypto.subtle.verify('Ed25519', key, signatureBytes, message);
+    // Dalek verify_strict rejects small-order R as well as small-order keys.
+    try {
+        if (ed25519.ExtendedPoint.fromHex(signatureBytes.slice(0, 32), false).isSmallOrder()) return false;
+    } catch {
+        // Invalid point encodings are expected for untrusted signatures.
+        return false;
+    }
+    // RFC 8032 verification rejects weak keys, unlike Node 22 WebCrypto.
+    return ed25519.verify(signatureBytes, message, pubkeyBytes, { zip215: false });
 }
 
 /**
