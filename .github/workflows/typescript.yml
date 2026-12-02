@@ -113,6 +113,20 @@ jobs:
       # @solana/pay-kit resolves @solana/mpp through its dist exports.
       - run: pnpm --filter @solana/mpp build
       - run: pnpm typecheck
+      - run: pnpm --filter @solana/pay-kit build
+      - name: Guard bundled declaration dependencies
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, readdirSync } from 'node:fs';
+          const directory = 'packages/pay-kit/dist';
+          for (const file of readdirSync(directory, { recursive: true })) {
+            if (!file.endsWith('.d.ts')) continue;
+            const source = readFileSync(`${directory}/${file}`, 'utf8');
+            const bundledImport = /(?:from|import\()\s*["'](?:@x402\/|@solana\/mpp)/;
+            assert(!bundledImport.test(source), `${file} imports a bundled development dependency`);
+          }
+          JS
 
   test:
     name: test

@@ -542,6 +542,96 @@ describe('createPayKitClient', () => {
         expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
+    it.each([true, false])('declines wallet-funded ATA rent, primary=%s', async primary => {
+        const merchant = await generateKeyPairSigner();
+        const split = await generateKeyPairSigner();
+        const header = btoa(
+            JSON.stringify({
+                x402Version: 2,
+                accepts: [
+                    {
+                        scheme: 'exact',
+                        network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                        amount: '1000',
+                        asset: resolveStablecoinMint('USDC', 'mainnet'),
+                        payTo: merchant.address,
+                        maxTimeoutSeconds: 60,
+                        extra: {
+                            feePayer: signer.address,
+                            ataCreationRequired: primary,
+                            splits: [{ payTo: split.address, amount: '250', ataCreationRequired: !primary }],
+                        },
+                    },
+                ],
+            }),
+        );
+        mockFetch.mockResolvedValue(response(402, { 'payment-required': header }));
+        const signTransactions = vi.fn(signer.signTransactions.bind(signer));
+        const trackingSigner = new Proxy(signer, {
+            get: (target, property, receiver) =>
+                property === 'signTransactions' ? signTransactions : Reflect.get(target, property, receiver),
+        });
+        const client = await createPayKitClient({
+            accept: ['x402'],
+            permissions: false,
+            signer: trackingSigner,
+            rpcUrl: RPC_URL,
+        });
+        const error: unknown = await client.fetch('https://api.test/paid').catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(PermissionDeniedError);
+        expect((error as PermissionDeniedError).rejections).toEqual([
+            expect.objectContaining({ message: expect.stringContaining('payer-funded ATA creation') }),
+        ]);
+        expect(signTransactions).not.toHaveBeenCalled();
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('denies an x402 split outside the recipient allowlist before signing', async () => {
+        const merchant = await generateKeyPairSigner();
+        const denied = await generateKeyPairSigner();
+        const paymentRequired = btoa(
+            JSON.stringify({
+                x402Version: 2,
+                accepts: [
+                    {
+                        scheme: 'exact',
+                        network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                        amount: '1000',
+                        asset: resolveStablecoinMint('USDC', 'mainnet'),
+                        payTo: merchant.address,
+                        maxTimeoutSeconds: 60,
+                        extra: { feePayer: merchant.address, splits: [{ payTo: denied.address, amount: '400' }] },
+                    },
+                ],
+            }),
+        );
+        mockFetch.mockImplementation(input => {
+            if (String(input) === RPC_URL) throw new Error('permission denial must precede RPC');
+            return Promise.resolve(response(402, { 'payment-required': paymentRequired }));
+        });
+        const signTransactions = vi.fn(signer.signTransactions.bind(signer));
+        const trackingSigner = new Proxy(signer, {
+            get: (target, property, receiver) =>
+                property === 'signTransactions' ? signTransactions : Reflect.get(target, property, receiver),
+        });
+        const client = await createPayKitClient({
+            accept: ['x402'],
+            signer: trackingSigner,
+            rpcUrl: RPC_URL,
+            permissions: ClientPermissions.builder().allowRecipient(merchant.address).build(),
+        });
+        const error: unknown = await client.fetch('https://api.test/paid').catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(PermissionDeniedError);
+        expect((error as PermissionDeniedError).rejections).toEqual([
+            expect.objectContaining({
+                code: 'recipient_not_allowed',
+                message: expect.stringContaining(denied.address),
+            }),
+        ]);
+        expect(signTransactions).not.toHaveBeenCalled();
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
     it('denies an x402 payTo outside the recipient allowlist before signing', async () => {
         const merchant = await generateKeyPairSigner();
         const paymentRequired = btoa(

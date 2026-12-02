@@ -585,3 +585,18 @@ func TestVerifyVoucherForChannelOrderingSignatureBeatsExpiry(t *testing.T) {
 		t.Fatalf("reason = %s, want invalid-signature before expired", result.Reason)
 	}
 }
+
+func TestVoucherStrictPoints(t *testing.T) {
+	identity := make([]byte, 32)
+	identity[0] = 1
+	if voucherPointIsStrict(identity) {
+		t.Fatal("accepted identity")
+	}
+	if voucherPointIsStrict(make([]byte, 32)) {
+		t.Fatal("accepted order-four point")
+	}
+	signer := newTestVoucherSigner(t)
+	if !voucherPointIsStrict(signer.pub) {
+		t.Fatal("rejected ordinary public key")
+	}
+}

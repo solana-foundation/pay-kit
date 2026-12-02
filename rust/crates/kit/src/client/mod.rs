@@ -543,8 +543,8 @@ impl PaymentTerms {
     }
 
     /// Terms of an x402 `exact` requirement, or `None` for one this client
-    /// does not answer (another scheme, native SOL). The single destination
-    /// is `payTo`.
+    /// does not answer (another scheme, native SOL). Destinations match the
+    /// primary remainder and every split the exact builder signs.
     pub fn from_x402_exact(
         requirement: &PaymentRequirements,
         origin: &str,
@@ -570,10 +570,18 @@ impl PaymentTerms {
             .amount
             .parse()
             .map_err(|_| PermissionRejection::invalid_terms("invalid x402 payment amount"))?;
-        let destinations = vec![PaymentDestination::new(
-            parse_recipient(&requirement.recipient, "x402 payTo")?,
-            amount,
-        )];
+        let destinations = if crate::x402::exact::uses_split_terms(requirement) {
+            crate::x402::exact::payment_legs(requirement)
+                .map_err(|error| PermissionRejection::invalid_terms(error.to_string()))?
+                .into_iter()
+                .map(|leg| PaymentDestination::new(leg.owner, leg.amount))
+                .collect()
+        } else {
+            vec![PaymentDestination::new(
+                parse_recipient(&requirement.recipient, "x402 payTo")?,
+                amount,
+            )]
+        };
         Ok(Some(Self {
             origin: origin.to_string(),
             network,
@@ -1784,6 +1792,51 @@ mod tests {
                 );
             }
             assert_eq!(calls.load(Ordering::SeqCst) > 0, signed);
+        }
+    }
+
+    #[tokio::test]
+    async fn x402_split_to_an_unapproved_recipient_is_denied_before_signing() {
+        let (recipient, split) = (Pubkey::new_unique(), Pubkey::new_unique());
+        for (approved, signed) in [(vec![recipient], false), (vec![recipient, split], true)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let signer = CountingSigner {
+                calls: calls.clone(),
+                pubkey: Pubkey::new_unique(),
+            };
+            let (url, saw_payment, task) = x402_offer_server(serde_json::json!({
+                "scheme":"exact", "network":SOLANA_MAINNET, "amount":"1000",
+                "asset":USDC_MAINNET, "payTo":recipient.to_string(), "maxTimeoutSeconds":300,
+                "extra":{"decimals":6,"tokenProgram":TOKEN_PROGRAM,"recentBlockhash":Hash::new_unique().to_string(),
+                    "feePayer":Pubkey::new_unique().to_string(),"splits":[{"payTo":split.to_string(),"amount":"400"}]}
+            })).await;
+            let mut permissions = ClientPermissions::builder();
+            for key in approved {
+                permissions = permissions.allow_recipient(key);
+            }
+            let client = PayKitClient::builder()
+                .signer(signer)
+                .rpc_url(live_rpc().await)
+                .network(SolanaNetwork::Mainnet)
+                .permissions(permissions.build().unwrap())
+                .accept([ClientProtocol::X402])
+                .build()
+                .unwrap();
+            let result = client.get(url).send().await;
+            if signed {
+                assert!(matches!(result, Err(ClientError::X402(_))));
+            } else {
+                let Err(ClientError::PermissionDenied(denial)) = result else {
+                    panic!("expected recipient denial");
+                };
+                assert_eq!(
+                    denial.rejections[0].code,
+                    PermissionDeniedCode::RecipientNotAllowed
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst) > 0, signed);
+            assert!(!saw_payment.load(Ordering::SeqCst));
+            task.abort();
         }
     }
 

@@ -386,7 +386,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                     const amount = challengeAmount(requirementAmount(requirement));
                     permissions.authorize({
                         amount,
-                        destinations: [{ amount, recipient: requirement.payTo }],
+                        destinations: x402Destinations(requirement, amount, options.signer.address),
                         mint: requirement.asset,
                         network: normalizeNetwork(requirement.network, network),
                         origin,
@@ -502,6 +502,47 @@ function challengeAmount(value: string): bigint {
     return BigInt(value);
 }
 
+function x402Destinations(
+    requirement: PaymentRequirements | PaymentRequirementsV1,
+    amount: bigint,
+    wallet: string,
+): PaymentDestination[] {
+    const raw: unknown = requirement.extra?.splits ?? [];
+    const invalid = () =>
+        new PermissionDeniedError([{ code: 'invalid_challenge_terms', message: 'Invalid x402 split terms' }]);
+    // Solana token instructions encode amounts as unsigned 64-bit integers.
+    const amountMax = (1n << 64n) - 1n;
+    if (amount > amountMax) throw invalid();
+    // Exact SVM permits at most eight additional payment legs.
+    if (!Array.isArray(raw) || raw.length > 8) throw invalid();
+    if (
+        requirement.extra?.feePayer === wallet &&
+        (requirement.extra.ataCreationRequired === true ||
+            raw.some(
+                (entry: unknown) =>
+                    typeof entry === 'object' &&
+                    entry !== null &&
+                    'ataCreationRequired' in entry &&
+                    entry.ataCreationRequired === true,
+            ))
+    ) {
+        throw new PermissionDeniedError([
+            {
+                code: 'invalid_challenge_terms',
+                message: 'invalid_exact_svm_splits_invalid: payer-funded ATA creation is not authorized',
+            },
+        ]);
+    }
+    const splits = raw.map((value: unknown) => {
+        if (typeof value !== 'object' || value === null) throw invalid();
+        if (!('payTo' in value) || typeof value.payTo !== 'string') throw invalid();
+        if (!('amount' in value) || typeof value.amount !== 'string') throw invalid();
+        if (!/^[1-9][0-9]*$/.test(value.amount) || BigInt(value.amount) > amountMax) throw invalid();
+        return { amount: value.amount, recipient: value.payTo };
+    });
+    return chargeDestinations(requirement.payTo, amount, splits);
+}
+
 /**
  * Every transfer leg of an MPP charge, as the charge builder pays it: the
  * primary `recipient` receives `amount` minus the splits, then each
@@ -516,7 +557,10 @@ function chargeDestinations(
     const primary = legs.reduce((rest, leg) => rest - leg.amount, amount);
     if (primary <= 0n) {
         throw new PermissionDeniedError([
-            { code: 'invalid_challenge_terms', message: 'MPP splits leave nothing for the recipient' },
+            {
+                code: 'invalid_challenge_terms',
+                message: 'split_remainder_not_positive: payment splits consume the entire amount or exceed it',
+            },
         ]);
     }
     return [{ amount: primary, recipient }, ...legs];

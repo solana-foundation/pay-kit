@@ -13,6 +13,8 @@ import base64
 import struct
 from typing import Any, cast
 
+from solders.instruction import CompiledInstruction
+
 from solana_pay_kit._paycore import txv1
 from solana_pay_kit._paycore.mints import derive_ata
 from solana_pay_kit._paycore.solana import TOKEN_PROGRAM as SPL_TOKEN_PROGRAM
@@ -113,6 +115,9 @@ class ExactVerifier:
         transaction_base64: str,
         requirement: dict[str, Any],
         managed_signers: list[str],
+        *,
+        max_splits: int = 0,
+        ata_creation_sponsored: bool = False,
     ) -> dict[str, Any]:
         """Verify a base64 transaction against the route's x402 requirement.
 
@@ -162,11 +167,35 @@ class ExactVerifier:
         if header_budget:
             ExactVerifier._verify_v1_config(message)
 
+        protocol: list[CompiledInstruction] = []
+        for instruction in instructions:
+            if ExactVerifier._program_of(account_keys, instruction) == LIGHTHOUSE_PROGRAM:
+                data = bytes(instruction.data)
+                if not data or not 2 <= data[0] <= 17:
+                    raise _invalid("invalid_exact_svm_payload_invalid_lighthouse_instruction")
+                indexes = [int(instruction.program_id_index), *bytes(instruction.accounts)]
+                if any(index >= len(account_keys) for index in indexes):
+                    raise _invalid("invalid_exact_svm_payload_transaction")
+                if any(account_keys[index] in managed_signers for index in indexes):
+                    raise _invalid("invalid_exact_svm_payload_transaction_fee_payer_in_instruction_accounts")
+            else:
+                protocol.append(instruction)
+        instructions = protocol
+
+        from solana_pay_kit.protocols.x402.exact.splits import uses_split_terms, validate_split_policy
+
+        legs = None
+        if uses_split_terms(requirement):
+            try:
+                legs = validate_split_policy(requirement, max_splits, ata_creation_sponsored)
+            except ValueError as error:
+                raise _invalid(str(error)) from error
+
         # Rule 1: version 0 is [limit, price, transfer, <=4 optional] (3 to 7
         # instructions); version 1 is [transfer, <=4 optional].
         prefix = 0 if header_budget else 2
         n = len(instructions)
-        if n < prefix + 1 or n > prefix + 5:
+        if n < prefix + 1:
             raise _invalid("invalid_exact_svm_payload_transaction_instructions_length")
 
         if not header_budget:
@@ -175,32 +204,41 @@ class ExactVerifier:
             # Rule 3: ix[1] = ComputeBudget SetComputeUnitPrice (disc 3, 9 bytes, <= MAX).
             ExactVerifier._verify_compute_price(instructions[1], account_keys)
         # Rules 4 + 5 + 6 + 7 + 8 + 11: transferChecked.
-        transfer = ExactVerifier._verify_transfer(instructions[prefix], account_keys, requirement, managed_signers)
+        optional_start = prefix + 1
+        isolation_instructions = instructions
+        if legs is None:
+            transfer = ExactVerifier._verify_transfer(instructions[prefix], account_keys, requirement, managed_signers)
+        else:
+            from solana_pay_kit.protocols.x402.exact.split_verify import verify_suffix
+
+            transfer, consumed, creations = verify_suffix(
+                account_keys, instructions[prefix:], requirement, managed_signers, legs
+            )
+            optional_start = prefix + consumed
+            isolation_instructions = instructions[:prefix] + instructions[prefix + creations :]
 
         # §2.1.1: the fee payer (any managed signer) MUST NOT appear in the
         # accounts of ANY instruction, nor be invoked as a program. Checked
         # before the optional-instruction allowlist, as the Rust spine does, so
         # a sponsor-drain instruction is named for the fee payer it abuses.
-        for ix in instructions:
+        for ix in isolation_instructions:
             indexes = [int(ix.program_id_index), *(int(idx) for idx in bytes(ix.accounts))]
             for idx in indexes:
                 key = account_keys[idx] if 0 <= idx < len(account_keys) else None
                 if key is not None and key in managed_signers:
                     raise _invalid("invalid_exact_svm_payload_transaction_fee_payer_in_instruction_accounts")
 
-        # Rule 9: optional-slot allowlist (scheme_exact_svm.md §3.1). Slots
-        # 4-6 take Lighthouse (wallet-injected user-protection asserts) or SPL
-        # Memo; slot 7 takes Memo only. A Create-ATA instruction is never
-        # accepted: the destination ATA MUST pre-exist (Rule 7 pins it).
+        # Guards have already passed isolation and assertion checks. Only
+        # trailing memos remain in the protocol sequence after the transfer.
         reasons = (
             "invalid_exact_svm_payload_unknown_fourth_instruction",
             "invalid_exact_svm_payload_unknown_fifth_instruction",
             "invalid_exact_svm_payload_unknown_sixth_instruction",
             "invalid_exact_svm_payload_unknown_seventh_instruction",
         )
-        for slot_index, ix in enumerate(instructions[prefix + 1 :]):
+        for slot_index, ix in enumerate(instructions[optional_start:]):
             program = ExactVerifier._program_of(account_keys, ix)
-            if program == MEMO_PROGRAM or (slot_index < 3 and program == LIGHTHOUSE_PROGRAM):
+            if program == MEMO_PROGRAM:
                 continue
             reason = (
                 reasons[slot_index]
@@ -212,7 +250,7 @@ class ExactVerifier:
         # Rule 10: memo binding (exactly one Memo == extra.memo if set).
         expected_memo = ExactVerifier._string_extra(requirement, "memo", required=False)
         if expected_memo:
-            ExactVerifier._find_memo_match(account_keys, instructions[prefix + 1 :], expected_memo)
+            ExactVerifier._find_memo_match(account_keys, instructions[optional_start:], expected_memo)
 
         # The sponsor pays whatever priority fee the client's limit and price
         # add up to: bound the product, not each factor (RULINGS S6).

@@ -31,6 +31,7 @@ from solana_pay_kit.protocols.x402.client.exact.payment import (
 )
 from solana_pay_kit.protocols.x402.client.exact.transport import PAYMENT_SIGNATURE_HEADER
 from solana_pay_kit.protocols.x402.exact.legacy import X402_LEGACY_PAYMENT_HEADER
+from solana_pay_kit.protocols.x402.exact.splits import payment_legs, uses_split_terms
 from solana_pay_kit.protocols.x402.exact.verify import X402_VERSION_V1
 
 logger = logging.getLogger("solana_pay_kit")
@@ -132,7 +133,14 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
                         raw_amount = terms.get("maxAmountRequired")
                     amount = _amount(raw_amount)
                     asset = requirement.get("asset")
-                    destinations = (PaymentDestination(x402_exact_pay_to(requirement), amount),)
+                    if uses_split_terms(terms):
+                        try:
+                            legs = payment_legs({**requirement, "amount": str(amount)})
+                        except ValueError as error:
+                            raise _invalid(str(error)) from error
+                        destinations = tuple(PaymentDestination(leg.owner, leg.amount) for leg in legs)
+                    else:
+                        destinations = (PaymentDestination(x402_exact_pay_to(requirement), amount),)
                     self._permissions.authorize(
                         PaymentCandidate(amount, asset, network, origin, destinations=destinations)
                     )

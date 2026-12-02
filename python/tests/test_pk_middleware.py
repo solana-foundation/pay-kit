@@ -497,3 +497,26 @@ def test_usd_and_eur_shorthands():
 
     assert solana_pay_kit.usd("1.00", Stablecoin.USDC).currency.value == "USD"
     assert solana_pay_kit.eur("2.00").currency.value == "EUR"
+
+
+def test_x402_fee_gate_uses_advertised_split_capacity():
+    from solana_pay_kit.config import X402Config
+
+    cfg = _cfg().model_copy(update={"x402": X402Config(max_splits=1)})
+    core = PayCore(cfg)
+    gate = _gate(cfg, accept=(Protocol.X402,), fee_on_top={FEE_A: Price.usd("0.02", Stablecoin.USDC)})
+    assert core.detect_adapter(gate, {"payment-signature": "proof"}) is core._x402
+    _, body = core.build_402(gate, _Req())
+    offer = body["accepts"][0]
+    assert offer["amount"] == "120000"
+    assert offer["extra"]["splits"] == [{"payTo": FEE_A, "amount": "20000"}]
+    assert core._x402 is not None
+    assert core._x402.split_supported_extra() == {"maxSplits": 1, "ataCreationSponsored": False}
+
+
+def test_x402_only_fee_gate_refuses_unadvertised_splits():
+    cfg = _cfg()
+    core = PayCore(cfg)
+    gate = _gate(cfg, accept=(Protocol.X402,), fee_on_top={FEE_A: Price.usd("0.02", Stablecoin.USDC)})
+    with pytest.raises(ProtocolNotSupportedError, match="no sponsor advertises"):
+        core.build_402(gate, _Req())

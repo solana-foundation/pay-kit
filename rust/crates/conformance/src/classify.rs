@@ -16,7 +16,19 @@ pub fn classify(message: &str) -> Option<RejectCode> {
     let has = |needle: &str| m.contains(needle);
     // Ordered: specific x402 verifier reasons first, then the reject.ts
     // patterns, then the generic fallback.
-    let code = if (has("transaction version") && has("not accepted"))
+    let code = if has("invalid_exact_svm_splits_invalid") {
+        InvalidChallenge
+    } else if has("split_remainder_not_positive") {
+        SplitsExceedAmount
+    } else if has("split_count_exceeded") {
+        TooManySplits
+    } else if has("split_leg_unmatched") {
+        NoMatchingTransfer
+    } else if has("split_unexpected_transfer") || has("split_ata_creation_not_authorized") {
+        UnexpectedInstruction
+    } else if has("split_authority_mismatch") {
+        MixedFundingAuthority
+    } else if (has("transaction version") && has("not accepted"))
         || has("unsupported_transaction_version")
         || has("signs up to version")
         || has("advertises no transaction version")
@@ -134,6 +146,7 @@ pub fn classify(message: &str) -> Option<RejectCode> {
         NoMatchingTransfer
     } else if (has("unknown_") && has("instruction"))
         || has("instructions_length")
+        || has("invalid_lighthouse_instruction")
         || (has("unexpected") && (has("instruction") || has("transfer")))
     {
         UnexpectedInstruction

@@ -14,8 +14,8 @@ middleware:
   :class:`~solana_pay_kit.price.Price`) into a concrete validated gate.
 * :meth:`PayCore.detect_adapter` walks the gate's accept list in order and picks
   the scheme adapter whose proof header is present. x402 wins when both proofs
-  arrive; a fee-bearing gate disables x402 entirely (stock x402 facilitators
-  settle to a single address).
+  arrive; fee-bearing gates require the sponsor to advertise sufficient
+  exact split capacity.
 * :meth:`PayCore.process` runs verification and returns a settled
   :class:`~solana_pay_kit.payment.Payment`, or raises :class:`PaymentRequiredError`
   (carrying the 402 challenge headers + JSON body on the exception) /
@@ -162,7 +162,7 @@ class PayCore:
         """Pick the scheme adapter whose proof header is present, in accept order.
 
         x402 requires a non-empty ``Payment-Signature`` header, the gate to
-        accept x402, no fees on the gate, and a wired x402 adapter. MPP requires
+        accept x402, sufficient sponsor split capacity, and a wired x402 adapter. MPP requires
         an ``Authorization`` header whose scheme is ``payment`` (case-insensitive).
         When both proofs are present x402 wins, matching the PHP/Ruby reference.
         """
@@ -171,7 +171,7 @@ class PayCore:
         signature = _read_header(headers, "payment-signature")
 
         for scheme in accept:
-            if scheme == Protocol.X402 and signature and self._x402 is not None and not gate.has_fees():
+            if scheme == Protocol.X402 and signature and self._x402 is not None and self._x402.supports_gate(gate):
                 return self._x402
             if scheme == Protocol.MPP and authorization and authorization.strip().lower().startswith("payment "):
                 return self._mpp
@@ -211,19 +211,21 @@ class PayCore:
 
         Returns ``(headers, body)`` where ``body`` is
         ``{"error", "resource", "accepts"}``. x402 is offered first when the
-        gate accepts it and carries no fees; MPP is offered whenever accepted.
+        gate accepts it and the sponsor covers its splits; MPP is offered whenever accepted.
         """
         accept = gate.accept if gate.accept is not None else self._config.accept
         accepts: list[X402AcceptsEntry | MppAcceptsEntry] = []
         headers: dict[str, str] = {}
 
-        if self._x402 is not None and Protocol.X402 in accept and not gate.has_fees():
+        if self._x402 is not None and Protocol.X402 in accept and self._x402.supports_gate(gate):
             accepts.append(self._x402.accepts_entry(gate, request))
             headers.update(self._x402.challenge_headers(gate, request))
         if Protocol.MPP in accept:
             accepts.append(self._mpp.accepts_entry(gate, request))
             headers.update(self._mpp.challenge_headers(gate, request))
 
+        if not accepts:
+            raise ProtocolNotSupportedError("solana_pay_kit: no sponsor advertises the capabilities this gate requires")
         headers.setdefault("content-type", "application/json")
         body = {
             "error": "payment_required",

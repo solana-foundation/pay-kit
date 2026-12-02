@@ -231,3 +231,151 @@ ids = [
 ]
 reason = "refuses a valid version-1 x402 build: the verifier cannot decode or admit version 1"
 tracking = "FINDINGS.md#txv1-ruby"
+
+[[known_failing]]
+ids = [
+  "vector/x402-exact-verify-lighthouse-empty-reject",
+  "vector/x402-exact-verify-lighthouse-memory-write-reject",
+  "vector/x402-exact-verify-lighthouse-memory-close-reject",
+  "vector/x402-exact-verify-lighthouse-unknown-reject",
+]
+reason = "the exact verifier allowlists the Lighthouse program without restricting its discriminator to assertion variants 2 through 17"
+tracking = "FINDINGS.md#exact-lighthouse-assertion-variants"
+
+
+[[known_failing]]
+ids = [
+  "vector/x402-split-verify-accept",
+  "vector/x402-split-verify-ata-accept",
+  "vector/x402-split-verify-ata-address-reject",
+  "vector/x402-split-verify-client-funded-ata-reject",
+  "vector/x402-split-verify-extra-leg-reject",
+  "vector/x402-split-verify-missing-leg-reject",
+  "vector/x402-split-verify-mixed-authority-reject",
+  "vector/x402-split-verify-non-idempotent-ata-reject",
+  "vector/x402-split-verify-sponsor-recipient-ata-accept",
+  "vector/x402-split-verify-unadvertised-reject",
+  "vector/x402-split-verify-unmarked-ata-reject",
+  "vector/x402-split-verify-unsponsored-ata-reject",
+  "vector/x402-split-verify-wrong-ata-mint-reject",
+  "vector/x402-split-verify-wrong-recipient-reject",
+]
+reason = "this SDK predates exact split requirements and does not build or verify the declared payment legs and sponsor ATA policy"
+tracking = "FINDINGS.md#exact-split-sdk-gaps"
+
+
+[[unsupported]]
+ids = [
+  "vector/x402-split-build-duplicate-primary-reject",
+  "vector/x402-split-build-duplicate-split-reject",
+  "vector/x402-split-build-eight-v1",
+  "vector/x402-split-build-excess-reject",
+  "vector/x402-split-build-fraction-reject",
+  "vector/x402-split-build-invalid-schema-reject",
+  "vector/x402-split-build-label",
+  "vector/x402-split-build-label-boundary",
+  "vector/x402-split-build-label-bytes-reject",
+  "vector/x402-split-build-leading-zero-reject",
+  "vector/x402-split-build-negative-reject",
+  "vector/x402-split-build-nine-reject",
+  "vector/x402-split-build-no-remainder-reject",
+  "vector/x402-split-build-non-boolean-ata-reject",
+  "vector/x402-split-build-null-label-reject",
+  "vector/x402-split-build-numeric-amount-reject",
+  "vector/x402-split-build-other-mint-reject",
+  "vector/x402-split-build-overflow-reject",
+  "vector/x402-split-build-sponsored-ata",
+  "vector/x402-split-build-token-2022",
+  "vector/x402-split-build-v0",
+  "vector/x402-split-build-v0-packet-limit-reject",
+  "vector/x402-split-build-v1",
+  "vector/x402-split-build-v1-nine-atas",
+  "vector/x402-split-build-zero-reject",
+]
+reason = "this server-only SDK has no exact client builder"
+
+
+[[known_failing]]
+ids = [
+  "cross/x402-split-build-eight-v1/go/ruby",
+  "cross/x402-split-build-eight-v1/python/ruby",
+  "cross/x402-split-build-eight-v1/rust/ruby",
+  "cross/x402-split-build-eight-v1/swift/ruby",
+  "cross/x402-split-build-eight-v1/typescript/ruby",
+  "cross/x402-split-build-label-boundary/go/ruby",
+  "cross/x402-split-build-label-boundary/python/ruby",
+  "cross/x402-split-build-label-boundary/rust/ruby",
+  "cross/x402-split-build-label-boundary/swift/ruby",
+  "cross/x402-split-build-label-boundary/typescript/ruby",
+  "cross/x402-split-build-label/go/ruby",
+  "cross/x402-split-build-label/python/ruby",
+  "cross/x402-split-build-label/rust/ruby",
+  "cross/x402-split-build-label/swift/ruby",
+  "cross/x402-split-build-label/typescript/ruby",
+  "cross/x402-split-build-sponsored-ata/go/ruby",
+  "cross/x402-split-build-sponsored-ata/python/ruby",
+  "cross/x402-split-build-sponsored-ata/rust/ruby",
+  "cross/x402-split-build-sponsored-ata/swift/ruby",
+  "cross/x402-split-build-sponsored-ata/typescript/ruby",
+  "cross/x402-split-build-token-2022/go/ruby",
+  "cross/x402-split-build-token-2022/python/ruby",
+  "cross/x402-split-build-token-2022/rust/ruby",
+  "cross/x402-split-build-token-2022/swift/ruby",
+  "cross/x402-split-build-token-2022/typescript/ruby",
+  "cross/x402-split-build-v0/go/ruby",
+  "cross/x402-split-build-v0/python/ruby",
+  "cross/x402-split-build-v0/rust/ruby",
+  "cross/x402-split-build-v0/swift/ruby",
+  "cross/x402-split-build-v0/typescript/ruby",
+  "cross/x402-split-build-v1-nine-atas/go/ruby",
+  "cross/x402-split-build-v1-nine-atas/python/ruby",
+  "cross/x402-split-build-v1-nine-atas/rust/ruby",
+  "cross/x402-split-build-v1-nine-atas/swift/ruby",
+  "cross/x402-split-build-v1-nine-atas/typescript/ruby",
+  "cross/x402-split-build-v1/go/ruby",
+  "cross/x402-split-build-v1/python/ruby",
+  "cross/x402-split-build-v1/rust/ruby",
+  "cross/x402-split-build-v1/swift/ruby",
+  "cross/x402-split-build-v1/typescript/ruby",
+]
+reason = "the verifier predates exact splits and disagrees with the Rust judge on split client builds"
+tracking = "FINDINGS.md#exact-split-sdk-gaps"
+
+[[known_failing]]
+ids = [
+  "vector/x402-split-verify-primary-ata-without-splits-accept",
+  "vector/x402-split-verify-primary-ata-unsponsored-reject",
+]
+reason = "the exact verifier treats the authorized primary ATA prefix as a missing transfer and cannot apply the sponsor ATA capability policy"
+tracking = "FINDINGS.md#exact-split-sdk-gaps"
+
+[[unsupported]]
+ids = [
+  "vector/x402-split-build-client-funded-primary-ata-reject",
+  "vector/x402-split-build-client-funded-split-ata-reject",
+]
+reason = "ruby is a server-only SDK and has no exact client builder"
+
+[[unsupported]]
+reason = "the SDK is server-only and has no client-side x402 transaction builder"
+ids = [
+  "vector/x402-split-build-prefunded-primary-ata",
+  "vector/x402-split-build-initialized-primary-ata",
+]
+
+[[known_failing]]
+reason = "the legacy verifier rejects the valid sponsored ATA creation instruction"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/python/ruby",
+  "cross/x402-split-build-prefunded-primary-ata/rust/ruby",
+]
+
+[[known_failing]]
+reason = "the offline verifier accepts a transfer without required ATA creation; token-account initialization failure is deferred to simulation, outside this static adapter"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/go/ruby",
+  "cross/x402-split-build-prefunded-primary-ata/swift/ruby",
+  "cross/x402-split-build-prefunded-primary-ata/typescript/ruby",
+]

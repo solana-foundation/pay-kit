@@ -24,12 +24,14 @@ package server
 // accept decision consistent with what the program will accept at settle time.
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"fmt"
 	"math"
 	"strconv"
 	"time"
 
+	"filippo.io/edwards25519"
 	solana "github.com/gagliardetto/solana-go"
 
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
@@ -296,6 +298,9 @@ func verifyVoucherSignatureBytes(signed intents.SignedVoucher, authorizedSigner 
 	if err != nil {
 		return fmt.Errorf("invalid authorized signer: %w", err)
 	}
+	if !voucherPointIsStrict(pubkey.Bytes()) || !voucherPointIsStrict(signature[:32]) {
+		return fmt.Errorf("voucher signature contains an invalid or small-order point")
+	}
 	if !ed25519.Verify(ed25519.PublicKey(pubkey.Bytes()), message, signature[:]) {
 		return fmt.Errorf("voucher signature verification failed")
 	}
@@ -316,4 +321,17 @@ func verifySessionVoucher(signed intents.SignedVoucher, authorizedSigner string,
 		return fmt.Errorf("%s", rejection.Detail)
 	}
 	return verifyVoucherSignatureBytes(signed, authorizedSigner)
+}
+
+// voucherPointIsStrict rejects noncanonical encodings and small-order points
+// before Go verification, matching the settlement verifier's weak-point guard.
+func voucherPointIsStrict(encoded []byte) bool {
+	point, err := new(edwards25519.Point).SetBytes(encoded)
+	if err != nil {
+		return false
+	}
+	if !bytes.Equal(point.Bytes(), encoded) {
+		return false
+	}
+	return new(edwards25519.Point).MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) == 0
 }

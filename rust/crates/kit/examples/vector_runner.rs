@@ -864,7 +864,21 @@ async fn x402_verify(input: &Value) -> Result<Outcome, Rejection> {
     // The sponsor's transactionVersions, which the route copies into its
     // offer unchanged (§1.5); absent leaves the kit's default (`[0]`, not
     // advertised).
-    let mut server = X402::new(config).map_err(|e| format!("server config: {e}"))?;
+    let mut server = X402::new(config)
+        .map_err(|e| format!("server config: {e}"))?
+        .with_split_policy(solana_pay_kit::x402::exact::SplitPolicy {
+            max_splits: input
+                .get("x402ServerMaxSplits")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .try_into()
+                .map_err(|_| "maxSplits exceeds u8")?,
+            ata_creation_sponsored: input
+                .get("x402ServerAtaCreationSponsored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+        .map_err(|error| error.to_string())?;
     if let Some(value) = input
         .get("x402ServerTransactionVersions")
         .filter(|v| !v.is_null())
@@ -885,9 +899,23 @@ async fn x402_verify(input: &Value) -> Result<Outcome, Rejection> {
         memo: input.get("x402ServerMemo").and_then(Value::as_str),
         ..Default::default()
     };
-    let requirements = server
+    let mut requirements = server
         .exact_requirements(&price, options)
         .map_err(|e| format!("route requirements: {e}"))?;
+    if let Some(extra) = input.get("x402ServerExtra") {
+        requirements.extra = Some(extra.clone());
+    }
+    if let Some(program) = input.get("x402ServerTokenProgram").and_then(Value::as_str) {
+        requirements.token_program = Some(program.to_string());
+    }
+    for (source, destination) in [
+        ("x402ServerSplits", "splits"),
+        ("x402ServerAtaCreationRequired", "ataCreationRequired"),
+    ] {
+        if let Some(value) = input.get(source) {
+            requirements.extra.get_or_insert_with(|| json!({}))[destination] = value.clone();
+        }
+    }
     if let Err(error) = server
         .verify_payment_signature_for_requirements(header, &requirements)
         .await
@@ -995,6 +1023,27 @@ fn envelope_fields(header_b64: &str) -> Result<Map<String, Value>, String> {
 // ── reject classification (mirrors harness/src/conformance/reject.ts) ───────
 
 fn classify_reject(message: &str) -> Option<&'static str> {
+    let split_message = message.to_ascii_lowercase();
+    let has = |needle: &str| split_message.contains(needle);
+    if has("invalid_exact_svm_splits_invalid") {
+        return Some("invalid-challenge");
+    }
+    if has("split_remainder_not_positive") {
+        return Some("splits-exceed-amount");
+    }
+    if has("split_count_exceeded") {
+        return Some("too-many-splits");
+    }
+    if has("split_leg_unmatched") {
+        return Some("no-matching-transfer");
+    }
+    if has("split_unexpected_transfer") || has("split_ata_creation_not_authorized") {
+        return Some("unexpected-instruction");
+    }
+    if has("split_authority_mismatch") {
+        return Some("mixed-funding-authority");
+    }
+
     if let Some(code) = classify_x402_exact_reason(message) {
         return Some(code);
     }
@@ -1110,6 +1159,7 @@ fn classify_reject(message: &str) -> Option<&'static str> {
 fn classify_x402_exact_reason(message: &str) -> Option<&'static str> {
     let reason = message.strip_prefix("invalid_exact_svm_payload_")?;
     let has = |needle: &str| reason.contains(needle);
+
     Some(if has("fee_payer") {
         "fee-payer-not-authority"
     } else if has("compute_price_instruction_too_high") {
@@ -1125,6 +1175,7 @@ fn classify_x402_exact_reason(message: &str) -> Option<&'static str> {
     } else if has("multiple_matching_transfers")
         || has("unknown_")
         || has("instructions_length")
+        || has("invalid_lighthouse_instruction")
         || has("unexpected_signer")
     {
         "unexpected-instruction"

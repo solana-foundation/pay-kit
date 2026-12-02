@@ -48,6 +48,6 @@ transaction version 0
          destination    PjeTAeWHZHjrBForCEJvMVmRJpW5dngPaRzCp8w1MM4 (ATA(x402 payTo, mint, SPL Token))
          authority      GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB (client)
     #3 unknown program L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95
-         data           00
+         data           02
     #4 Memo
          text           "x402exactverifyl0000000000000000"

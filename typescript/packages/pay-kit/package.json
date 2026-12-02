@@ -1,6 +1,6 @@
 {
     "name": "@solana/pay-kit",
-    "version": "0.14.0",
+    "version": "0.15.1",
     "description": "Building blocks for Agentic payments (x402, MPP, AP2)",
     "repository": {
         "type": "git",
@@ -38,8 +38,8 @@
     "devDependencies": {
         "@solana/mpp": "workspace:^",
         "@types/node": "^25.5.0",
-        "@x402/core": "file:../../.x402-vendor/x402-core-2.28.0.tgz",
-        "@x402/svm": "file:../../.x402-vendor/x402-svm-2.28.0.tgz",
+        "@x402/core": "file:../../.x402-vendor/x402-core-2.33.0.tgz",
+        "@x402/svm": "file:../../.x402-vendor/x402-svm-2.33.0.tgz",
         "tsup": "^8.5.0"
     }
 }

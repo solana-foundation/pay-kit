@@ -4270,12 +4270,12 @@
     "mode": "verify-transaction",
     "provenance": "authored",
     "requirements": [
-      "X402-d29d49ebde"
+      "X402-7b74ad9aac"
     ],
     "role": "server",
     "spec": {
       "doc": "x402/specs/schemes/batch-settlement/scheme_batch_settlement_svm.md",
-      "quote": "For every request, `paymentPayload.accepted` MUST equal `paymentRequirements`.",
+      "quote": "`paymentPayload.accepted` MUST equal `paymentRequirements`, ignoring the",
       "section": "4.5 Facilitator Interface"
     },
     "tier": "offline"
@@ -4428,12 +4428,12 @@
     "mode": "verify-transaction",
     "provenance": "authored",
     "requirements": [
-      "X402-d29d49ebde"
+      "X402-7b74ad9aac"
     ],
     "role": "server",
     "spec": {
       "doc": "x402/specs/schemes/batch-settlement/scheme_batch_settlement_svm.md",
-      "quote": "For every request, `paymentPayload.accepted` MUST equal `paymentRequirements`.",
+      "quote": "`paymentPayload.accepted` MUST equal `paymentRequirements`, ignoring the",
       "section": "4.5 Facilitator Interface"
     },
     "tier": "offline"
@@ -4586,12 +4586,12 @@
     "mode": "verify-transaction",
     "provenance": "authored",
     "requirements": [
-      "X402-d29d49ebde"
+      "X402-7b74ad9aac"
     ],
     "role": "server",
     "spec": {
       "doc": "x402/specs/schemes/batch-settlement/scheme_batch_settlement_svm.md",
-      "quote": "For every request, `paymentPayload.accepted` MUST equal `paymentRequirements`.",
+      "quote": "`paymentPayload.accepted` MUST equal `paymentRequirements`, ignoring the",
       "section": "4.5 Facilitator Interface"
     },
     "tier": "offline"
@@ -4744,12 +4744,12 @@
     "mode": "verify-transaction",
     "provenance": "generated",
     "requirements": [
-      "X402-d29d49ebde"
+      "X402-7b74ad9aac"
     ],
     "role": "server",
     "spec": {
       "doc": "x402/specs/schemes/batch-settlement/scheme_batch_settlement_svm.md",
-      "quote": "For every request, `paymentPayload.accepted` MUST equal `paymentRequirements`.",
+      "quote": "`paymentPayload.accepted` MUST equal `paymentRequirements`, ignoring the",
       "section": "4.5 Facilitator Interface"
     },
     "tier": "offline"
