@@ -57,9 +57,19 @@ module PayKit
       )
     end
 
+    # Fee entries deducted from the base amount, in declaration order.
+    def fee_within
+      fees.select(&:within?).freeze
+    end
+
+    # Fee entries added to the base amount, in declaration order.
+    def fee_on_top
+      fees.select(&:on_top?).freeze
+    end
+
     # The amount the customer actually pays: base + sum of on-top fees.
     def total
-      on_top_sum = fees.select(&:on_top?).map { |f| f.price.to_d }.sum
+      on_top_sum = fee_on_top.sum { |fee| fee.price.to_d }
       return amount if on_top_sum.zero?
 
       amount.with_amount(Gate.format_decimal(amount.to_d + on_top_sum))
@@ -70,7 +80,7 @@ module PayKit
     # any other address: raises (typos shouldn't return 0 silently).
     def payout(to:)
       if to == pay_to
-        within_sum = fees.select(&:within?).map { |f| f.price.to_d }.sum
+        within_sum = fee_within.sum { |fee| fee.price.to_d }
         return amount if within_sum.zero?
         return amount.with_amount(Gate.format_decimal(amount.to_d - within_sum))
       end
