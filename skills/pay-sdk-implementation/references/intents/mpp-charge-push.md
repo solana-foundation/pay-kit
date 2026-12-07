@@ -3,8 +3,13 @@
 **Push mode**: client builds, signs, **and broadcasts** the transaction
 itself; the server only verifies the on-chain signature. The credential
 payload carries a Solana signature instead of a serialized transaction.
-This is the default in browser flows (payment links) where the client
-wallet does the broadcasting.
+
+Servers reject push mode by default (ruling C7 in
+`harness/expectations/RULINGS.md`). A landed signature carries no
+challenge-specific marker, so it can match more than one challenge and
+another caller can redeem it first. A client must not broadcast unless it
+knows the server opted in: the payment settles even if the credential is
+then refused.
 
 Spec: <https://paymentauth.org>, charge intent.
 Rust reference: `rust/crates/kit/src/mpp/server/charge.rs::verify_push`,
@@ -35,6 +40,11 @@ Mirror `verify_push` (search `rust/crates/kit/src/mpp/server/charge.rs` for the 
 the entry is `match payload { CredentialPayload::Signature { ref
 signature } => self.verify_push(...) }` at `rust/crates/kit/src/mpp/server/charge.rs`):
 
+0. **Opt-in gate.** Reject `type="signature"` unless the server set its
+   push opt-in (`accept_push_mode` / `acceptPushMode`, default off). Do
+   this before any RPC call or replay-store write. Refuse the opt-in at
+   configuration time when the route has a server fee payer, since such
+   routes always reject push credentials.
 1. **HMAC tier-1** + **expiry** + **pinned-field tier-2** + **cross-route
    tier-2** — same as pull (see `mpp-charge-pull.md`).
 2. **Decode signature.** Base58 → 64-byte `Signature`.
@@ -118,6 +128,9 @@ see the service worker pattern in
 
 Unit tests (mirror Rust's `verify_push`-adjacent tests):
 
+- Opt-in gate: read `harness/test/fixtures/charge-push-policy.json` and
+  assert each row. A rejected row makes no RPC call and leaves the
+  replay store empty.
 - Signature parse — valid base58, invalid base58, wrong byte length.
 - Transaction-fetch error paths: not found, RPC failure, finalization
   timeout.
