@@ -48,6 +48,11 @@ packages = ["src/solana_pay_kit"]
 # docspec-python constrains Black to the vulnerable 23.x line even though its
 # formatter integration remains compatible with current Black releases.
 override-dependencies = ["black>=26.10.1"]
+# Soup Sieve 3.0+ (every release patching GHSA-mmhr-3c5m-f64f, GHSA-7g44-g9rc-x53w
+# and GHSA-6655-6qjp-jx7x) requires Python >=3.11.5, so a lock spanning 3.11.0-3.11.4
+# would keep a vulnerable 2.x fork. Lock only for 3.11.5+; installs from the
+# published metadata still accept >=3.11.
+environments = ["python_full_version >= '3.11.5'"]
 
 [tool.ruff]
 target-version = "py311"

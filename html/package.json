@@ -25,6 +25,7 @@
     "typescript": "^5.7.0"
   },
   "overrides": {
-    "image-size": "2.0.3"
+    "image-size": "2.0.3",
+    "ws": "8.23.1"
   }
 }

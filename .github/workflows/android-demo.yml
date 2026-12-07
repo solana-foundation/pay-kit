@@ -11,6 +11,9 @@ on:
       - 'kotlin/**'
       - '.github/workflows/android-demo.yml'
 
+permissions:
+  contents: read
+
 jobs:
   assemble-debug:
     name: demo

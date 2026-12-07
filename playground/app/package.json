@@ -23,7 +23,7 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^9.0.1",
-    "react-router-dom": "^7.13.1",
+    "react-router-dom": "^7.18.7",
     "remark-gfm": "^4.0.0"
   },
   "devDependencies": {
