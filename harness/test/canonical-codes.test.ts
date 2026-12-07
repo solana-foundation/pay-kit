@@ -41,6 +41,17 @@ const cases = [
 ] as const;
 
 describe("canonical replay error classification", () => {
+  it("distinguishes disabled push mode from a fee-sponsored route", () => {
+    expect(
+      classifyMessageToCanonicalCode("Push-mode credentials are not accepted by this server"),
+    ).toBe("payment_invalid");
+    expect(
+      classifyMessageToCanonicalCode(
+        "Push-mode credentials are not allowed when the route uses a server-side fee payer",
+      ),
+    ).toBe("charge_request_mismatch");
+  });
+
   it.each(cases)("%s → %s", (message, code) => {
     expect(classifyMessageToCanonicalCode(message)).toBe(code);
     expect(
