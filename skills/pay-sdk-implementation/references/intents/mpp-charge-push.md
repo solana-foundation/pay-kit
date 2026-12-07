@@ -5,11 +5,11 @@ itself; the server only verifies the on-chain signature. The credential
 payload carries a Solana signature instead of a serialized transaction.
 
 Servers reject push mode by default (ruling C7 in
-`harness/expectations/RULINGS.md`). A landed signature carries no
-challenge-specific marker, so it can match more than one challenge and
-another caller can redeem it first. A client must not broadcast unless it
-knows the server opted in: the payment settles even if the credential is
-then refused.
+`harness/expectations/RULINGS.md`). The protocol does not require a
+challenge-specific marker on the transaction. A signature can therefore
+match more than one challenge and another caller can redeem it first.
+Confirm server opt-in before broadcasting. The payment can settle even
+if the server later rejects the credential.
 
 Spec: <https://paymentauth.org>, charge intent.
 Rust reference: `rust/crates/kit/src/mpp/server/charge.rs::verify_push`,
@@ -27,7 +27,7 @@ itself.
 ### Credential — payload variant
 
 ```json
-{ "signature": "<base58>" }
+{ "type": "signature", "signature": "<base58>" }
 ```
 
 The credential payload is a `CredentialPayload::Signature { signature }`
@@ -40,13 +40,12 @@ Mirror `verify_push` (search `rust/crates/kit/src/mpp/server/charge.rs` for the 
 the entry is `match payload { CredentialPayload::Signature { ref
 signature } => self.verify_push(...) }` at `rust/crates/kit/src/mpp/server/charge.rs`):
 
-0. **Opt-in gate.** Reject `type="signature"` unless the server set its
-   push opt-in (`accept_push_mode` / `acceptPushMode`, default off). Do
-   this before any RPC call or replay-store write. Refuse the opt-in at
-   configuration time when the route has a server fee payer, since such
-   routes always reject push credentials.
 1. **HMAC tier-1** + **expiry** + **pinned-field tier-2** + **cross-route
    tier-2** — same as pull (see `mpp-charge-pull.md`).
+   Before fetching the transaction or claiming its signature, reject
+   `type="signature"` unless the server explicitly accepts push mode and
+   the route has no server fee payer. TypeScript and Ruby also reject
+   configuring a server fee payer together with push opt-in.
 2. **Decode signature.** Base58 → 64-byte `Signature`.
 3. **Fetch the transaction.** `rpc.get_transaction(signature,
    UiTransactionEncoding::Base64)` — note: confirmed transactions on
@@ -76,25 +75,18 @@ signature } => self.verify_push(...) }` at `rust/crates/kit/src/mpp/server/charg
 
 ## Client obligations
 
-The push client builds the transaction the same way as pull, then
-signs and broadcasts:
-
-1. Parse `WWW-Authenticate` (same as pull).
-2. Build the transaction (same as pull) — but set the fee payer to the
-   client's own pubkey, ignoring `methodDetails.feePayer`/`feePayerKey`
-   advertisements if you do not want server-broadcast.
-3. Sign locally; broadcast via `rpc.send_transaction`.
+1. Parse `WWW-Authenticate`. If `methodDetails.feePayer` is true or server
+   opt-in is unknown, use pull or stop before broadcasting.
+2. Build the transaction with the client as fee payer.
+3. Sign locally and broadcast via `rpc.send_transaction`.
 4. Wait for confirmation (`rpc.confirm_transaction` or
    `getSignatureStatuses` polling).
 5. Encode the resulting signature as base58.
-6. Build the credential payload: `{"signature": "<base58>"}`.
-7. Send `Authorization: Payment id=..., payload=<b64u-json>, ...`.
+6. Build the credential payload `{"type":"signature","signature":"<base58>"}`.
+7. Serialize the credential with the SDK and send it in `Authorization`.
 
-For payment-link / browser flows, the wallet adapter does steps 3-4 and
-hands the signature back. The MPP SDK's role is steps 1-2 and 5-7;
-see the service worker pattern in
-`rust/crates/kit/src/mpp/server/html/service_worker.gen.js` and the example at
-`rust/crates/kit/examples/payment_link_server.rs`.
+Pay Kit's browser payment links use pull. See the `type: 'transaction'`
+credentials in `html/src/main.ts`.
 
 ## Things to pay attention to
 
@@ -129,8 +121,8 @@ see the service worker pattern in
 Unit tests (mirror Rust's `verify_push`-adjacent tests):
 
 - Opt-in gate: read `harness/test/fixtures/charge-push-policy.json` and
-  assert each row. A rejected row makes no RPC call and leaves the
-  replay store empty.
+  assert each row. Rejection must precede the transaction lookup and
+  leave the replay store unchanged.
 - Signature parse — valid base58, invalid base58, wrong byte length.
 - Transaction-fetch error paths: not found, RPC failure, finalization
   timeout.
@@ -138,12 +130,6 @@ Unit tests (mirror Rust's `verify_push`-adjacent tests):
 - Replay across modes — a signature consumed by pull cannot be reused
   by push and vice versa (same store key).
 
-Harness scenarios: scaffold a `charge-basic-push` variant. The current
-default scenario (`charge-basic`) exercises pull because the TS server
-is fee-payer; once the new SDK enables push for the client adapter,
-add an explicit push-mode variant to `harness/src/contracts.ts`.
-
-E2E: the Playwright tests in `html/tests` exercise the push flow via a
-browser wallet. The new-language server must run this suite (see
-`test-payment-links-rust` job in `.github/workflows/ci.yml`) on
-`localhost:3001` to claim push-mode support.
+The `charge-push` scenario in `rust/crates/conformance/src/interop/scenarios.rs`
+tests an opted-in Rust server with a TypeScript client. Test the default
+rejection separately in each server SDK.

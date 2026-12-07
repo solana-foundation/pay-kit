@@ -74,9 +74,9 @@ credentials by default, before fetching the transaction. This is an SDK
 policy. Opting in still cannot override the fee sponsorship restriction.
 The TypeScript and Ruby server tests share `test/fixtures/charge-push-policy.json`
 because the offline transaction verifier does not receive server settings.
-No interop scenario covers the default rejection yet: every harness server
-opts in exactly when `MPP_HARNESS_PAYMENT_MODE` is `push`, the same variable
-that makes the client broadcast.
+The `charge-push` interop scenario pairs the TypeScript client with the Rust
+server. The same `MPP_HARNESS_PAYMENT_MODE` setting enables broadcast and
+server opt-in, so this scenario does not cover rejection by a default server.
 
 ## MPP core
 
