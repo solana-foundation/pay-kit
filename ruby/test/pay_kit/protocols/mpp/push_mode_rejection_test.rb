@@ -38,7 +38,7 @@ class PushModeRejectionTest < Minitest::Test
       next if result.ok?
 
       assert_equal ::PayCore::ErrorCodes::CODE_PAYMENT_INVALID, result.code
-      assert_match(/push mode/i, result.reason)
+      assert_match(/push-mode credentials are not accepted/i, result.reason)
     end
   end
 

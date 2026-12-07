@@ -860,7 +860,7 @@ class ChargeHandlerTest < Minitest::Test
     response = handler.handle(credential.to_authorization_header, request)
 
     assert_equal 402, response.status
-    assert_match(/push mode/i, response.body["message"])
+    assert_match(/push-mode credentials are not accepted/i, response.body["message"])
   end
 
   def test_settles_push_signature_by_fetching_transaction

@@ -88,6 +88,15 @@ describe('createMppAdapter', () => {
         expect(lookups).toHaveLength(acceptPushMode ? 1 : 0);
     });
 
+    it('refuses the push opt-in while the operator sponsors fees', async () => {
+        await expect(
+            configure({
+                mpp: { acceptPushMode: true, challengeBindingSecret: 'adapter-test-secret-at-least-32-bytes' },
+                operator: { recipient: SELLER, signer: await Signer.generate() },
+            }),
+        ).rejects.toThrow(/operator\.feePayer/);
+    });
+
     it('issues an MPP challenge for credential-less requests', async () => {
         const { adapter } = await setup();
         const headers = await adapter.challengeHeaders(gate(), new Request('http://t/marketplace'));

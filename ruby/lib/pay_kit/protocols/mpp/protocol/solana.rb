@@ -48,6 +48,11 @@ module PayKit::Protocols::Mpp
       #   )
       def self.charge(recipient:, currency:, rpc:, network: DEFAULT_NETWORK, fee_payer: nil, decimals: nil, accept_push_mode: false)
         validate_network!(network)
+        # A route with a server fee payer always rejects push-mode credentials,
+        # so opting in alongside one would refuse every such payment.
+        if accept_push_mode == true && fee_payer
+          raise Error.new("accept_push_mode cannot be combined with a fee payer", code: ::PayCore::ErrorCodes::CODE_PAYMENT_INVALID)
+        end
         wire_currency = wire_currency_for(currency, network)
         ChargeMethod.new(
           recipient: recipient,
