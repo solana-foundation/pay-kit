@@ -123,6 +123,12 @@ export function charge(parameters: charge.Parameters) {
         );
     }
 
+    // A fee-sponsored route always rejects push-mode credentials, so opting in
+    // alongside a fee payer would look enabled and refuse every payment.
+    if (acceptPushMode === true && signer) {
+        throw new Error('acceptPushMode cannot be combined with a fee payer signer');
+    }
+
     // Validate splits at issuance (audit #21): count cap, parseable recipient,
     // positive parseable amount, no duplicate recipients, no aggregate overflow.
     // Invalid splits would otherwise only surface at on-chain settlement.
@@ -241,7 +247,7 @@ export function charge(parameters: charge.Parameters) {
             }
 
             if (acceptPushMode !== true) {
-                throw new Error('Push-mode credentials are disabled by default. Set acceptPushMode to true to opt in.');
+                throw new Error('Push-mode credentials are not accepted by this server');
             }
             // Spec: type="signature" MUST NOT be used with feePayer: true
             if (challenge.methodDetails.feePayer) {

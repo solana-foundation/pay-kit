@@ -236,6 +236,12 @@ export async function configure(params: ConfigureParams = {}): Promise<PayKitCon
         signer,
     };
 
+    // Fee-sponsored routes always reject push-mode credentials, so this pair
+    // would look enabled and refuse every client-broadcast payment.
+    if (params.mpp?.acceptPushMode === true && operator.feePayer) {
+        throw new ConfigurationError('mpp.acceptPushMode requires operator.feePayer to be false.');
+    }
+
     const expiresIn = params.mpp?.expiresIn ?? DEFAULT_EXPIRES_IN_SECONDS;
     if (expiresIn < 0 || !Number.isInteger(expiresIn)) {
         throw new ConfigurationError('mpp.expiresIn must be a non-negative integer number of seconds.');

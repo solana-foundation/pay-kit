@@ -38,7 +38,7 @@ module PayKit::Protocols::Mpp
           # A public signature can match multiple challenges. Replay protection
           # alone cannot ensure the payer is the first caller to redeem it.
           unless @accept_push_mode
-            return VerificationResult.failure("Push mode is disabled on this server", code: ::PayCore::ErrorCodes::CODE_PAYMENT_INVALID)
+            return VerificationResult.failure("Push-mode credentials are not accepted by this server", code: ::PayCore::ErrorCodes::CODE_PAYMENT_INVALID)
           end
 
           # B34: reject push-mode (type=signature) credentials when the

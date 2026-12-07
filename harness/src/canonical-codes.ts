@@ -77,6 +77,8 @@ const MESSAGE_PATTERNS: readonly { pattern: RegExp; code: CanonicalErrorCode }[]
   { pattern: /splits consume the entire amount/i, code: "charge_request_mismatch" },
   { pattern: /too many splits/i, code: "charge_request_mismatch" },
   { pattern: /push-mode credentials are not allowed/i, code: "charge_request_mismatch" },
+  // Ruling C7: a server that has not opted in to push mode.
+  { pattern: /push-mode credentials are not accepted/i, code: "payment_invalid" },
   // Classify allowlist violations as `charge_request_mismatch` to match the
   // current Rust spine (`rust/crates/mpp/src/bin/harness_server.rs::classify_canonical_code`
   // returns `charge_request_mismatch` for this substring). An earlier

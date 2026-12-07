@@ -594,7 +594,7 @@ test.each(pushPolicies)('signature: $name', async ({ acceptPushMode, allowed }) 
         await expect(verification).resolves.toMatchObject({ status: 'success', reference: SIGNATURE });
         return;
     }
-    await expect(verification).rejects.toThrow(/acceptPushMode/);
+    await expect(verification).rejects.toThrow(/push-mode credentials are not accepted/i);
     expect(rpc).not.toHaveBeenCalled();
     expect(await store.get(consumedSignatureKey(SIGNATURE))).toBeNull();
 });
@@ -604,6 +604,13 @@ test('signature: opt-in still rejects fee sponsorship', async () => {
     await expect(
         method.verify({ credential: signatureCredential(SIGNATURE, { feePayer: true }), request: {} as never }),
     ).rejects.toThrow(/fee sponsorship/);
+});
+
+test('signature: opt-in with a fee payer signer is refused at construction', async () => {
+    const signer = await generateKeyPairSigner();
+    expect(() => charge({ acceptPushMode: true, recipient: RECIPIENT, network: 'devnet', signer, store })).toThrow(
+        /acceptPushMode cannot be combined/,
+    );
 });
 
 // ── Native SOL verification ──
