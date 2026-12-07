@@ -46,7 +46,7 @@ module PayKit::Protocols::Mpp
       #     network:   "mainnet",
       #     rpc:       "https://api.mainnet-beta.solana.com",
       #   )
-      def self.charge(recipient:, currency:, rpc:, network: DEFAULT_NETWORK, fee_payer: nil, decimals: nil)
+      def self.charge(recipient:, currency:, rpc:, network: DEFAULT_NETWORK, fee_payer: nil, decimals: nil, accept_push_mode: false)
         validate_network!(network)
         wire_currency = wire_currency_for(currency, network)
         ChargeMethod.new(
@@ -55,6 +55,7 @@ module PayKit::Protocols::Mpp
           network: network,
           rpc: rpc.is_a?(String) ? ::PayCore::Solana::Rpc.new(rpc) : rpc,
           fee_payer: fee_payer,
+          accept_push_mode: accept_push_mode,
           decimals: decimals.nil? ? decimals_for!(wire_currency, network) : Integer(decimals)
         )
       end
@@ -100,14 +101,14 @@ module PayKit::Protocols::Mpp
 
         attr_reader :recipient, :currency, :network, :rpc, :fee_payer, :decimals, :verifier
 
-        def initialize(recipient:, currency:, network:, rpc:, fee_payer:, decimals:)
+        def initialize(recipient:, currency:, network:, rpc:, fee_payer:, decimals:, accept_push_mode: false)
           @recipient = recipient
           @currency = currency
           @network = network
           @rpc = rpc
           @fee_payer = fee_payer
           @decimals = decimals
-          @verifier = Verifier.new
+          @verifier = Verifier.new(accept_push_mode: accept_push_mode)
           @blockhash = nil
           @blockhash_at = 0.0
         end

@@ -21,6 +21,10 @@ module PayKit::Protocols::Mpp
         # Mirrors the Rust spine MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS_FEE_SPONSORED.
         MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS_FEE_SPONSORED = 10_000
 
+        def initialize(accept_push_mode: false)
+          @accept_push_mode = accept_push_mode == true
+        end
+
         # Verify a credential payload against a charge challenge.
         def verify(credential, challenge, expected_request: nil)
           if credential.payload["transaction"].is_a?(String) && !credential.payload["transaction"].empty?
@@ -30,6 +34,12 @@ module PayKit::Protocols::Mpp
 
           signature = credential.payload["signature"]
           return VerificationResult.failure("missing transaction or signature payload", code: ::PayCore::ErrorCodes::CODE_PAYMENT_INVALID) unless signature.is_a?(String) && !signature.empty?
+
+          # A public signature can match multiple challenges. Replay protection
+          # alone cannot ensure the payer is the first caller to redeem it.
+          unless @accept_push_mode
+            return VerificationResult.failure("Push mode is disabled on this server", code: ::PayCore::ErrorCodes::CODE_PAYMENT_INVALID)
+          end
 
           # B34: reject push-mode (type=signature) credentials when the
           # challenge requires a server-side fee payer. A signature-only

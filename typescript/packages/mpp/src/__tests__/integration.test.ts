@@ -99,6 +99,7 @@ beforeAll(async () => {
         secretKey,
         methods: [
             serverSolana.charge({
+                acceptPushMode: true,
                 recipient: recipientSigner.address,
                 network: 'localnet',
                 rpcUrl: RPC_URL,

@@ -188,13 +188,14 @@ module PayKit
     end
 
     class MppConfig
-      attr_accessor :realm, :expires_in
+      attr_accessor :realm, :expires_in, :accept_push_mode
       attr_reader :challenge_binding_secret
 
       def initialize
         @realm = "App"
         @challenge_binding_secret = nil
         @expires_in = 300
+        @accept_push_mode = false
       end
 
       # Server-side HMAC secret used for stateless challenge binding

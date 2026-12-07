@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { Challenge, Credential } from 'mppx';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { createMppAdapter } from '../adapters/mpp.js';
 import { configure } from '../config.js';
+import { InvalidProofError } from '../errors.js';
 import { Gate } from '../gate.js';
 import { usd } from '../price.js';
 import { Signer } from '../signer.js';
@@ -65,6 +67,25 @@ describe('createMppAdapter', () => {
         const entry = await adapter.acceptsEntry(onTop, new Request('http://t/m'));
         expect(entry.amount).toBe('10500000');
         expect(entry.splits).toEqual([{ amount: '500000', recipient: PLATFORM }]);
+    });
+
+    it.each([undefined, true])('looks up client-broadcast payments only with opt-in (%s)', async acceptPushMode => {
+        const config = await configure({
+            mpp: { acceptPushMode, challengeBindingSecret: 'adapter-test-secret-at-least-32-bytes' },
+            operator: { feePayer: false, recipient: SELLER, signer: await Signer.generate() },
+        });
+        const adapter = createMppAdapter(config);
+        const rpc = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ result: null }));
+        onTestFinished(() => rpc.mockRestore());
+        const url = 'http://t/marketplace';
+        const headers = await adapter.challengeHeaders(gate(), new Request(url));
+        const challenge = Challenge.fromResponse(new Response(null, { headers, status: 402 }));
+        const credential = Credential.from({ challenge, payload: { type: 'signature', signature: 'unconfirmed' } });
+        const request = new Request(url, { headers: { authorization: Credential.serialize(credential) } });
+
+        await expect(adapter.verifyAndSettle(gate(), request)).rejects.toThrow(InvalidProofError);
+        const lookups = rpc.mock.calls.filter(([, init]) => String(init?.body).includes('"getTransaction"'));
+        expect(lookups).toHaveLength(acceptPushMode ? 1 : 0);
     });
 
     it('issues an MPP challenge for credential-less requests', async () => {

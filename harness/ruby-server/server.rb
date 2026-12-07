@@ -140,6 +140,7 @@ else
     currency: currency,
     network: network_label,
     rpc: rpc_url,
+    accept_push_mode: ENV["MPP_HARNESS_PAYMENT_MODE"] == "push",
     decimals: Integer(decimals_raw, 10)
   )
 

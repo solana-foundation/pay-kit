@@ -122,6 +122,7 @@ export function createMppAdapter(config: PayKitConfig): ProtocolAdapter {
                 const mppx = Mppx.create({
                     methods: [
                         solana.charge({
+                            acceptPushMode: config.mpp.acceptPushMode,
                             currency: mint,
                             decimals: 6,
                             ...(config.mpp.html ? { html: true } : {}),

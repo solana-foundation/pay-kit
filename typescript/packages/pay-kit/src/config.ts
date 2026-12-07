@@ -17,6 +17,11 @@ type PendingSettlementStore = {
 /** MPP protocol options. */
 export type MppOptions = {
     /**
+     * Accept client-broadcast charges when fee sponsorship is off. Defaults to false.
+     * Another caller can claim a public signature against a matching challenge first.
+     */
+    readonly acceptPushMode?: boolean;
+    /**
      * HMAC secret binding challenges to their contents. Resolved from
      * `PAY_KIT_MPP_SECRET` or `MPP_SECRET_KEY` when omitted; auto-generated
      * (with a warning) on localnet only.
@@ -143,6 +148,7 @@ export type ConfigureParams = {
 export type PayKitConfig = {
     readonly accept: readonly Protocol[];
     readonly mpp: {
+        readonly acceptPushMode: boolean;
         readonly challengeBindingSecret: string;
         readonly expiresIn: number;
         readonly html: boolean;
@@ -244,6 +250,7 @@ export async function configure(params: ConfigureParams = {}): Promise<PayKitCon
     return Object.freeze({
         accept: Object.freeze([...accept]),
         mpp: Object.freeze({
+            acceptPushMode: params.mpp?.acceptPushMode === true,
             challengeBindingSecret,
             expiresIn,
             html: params.mpp?.html ?? false,
