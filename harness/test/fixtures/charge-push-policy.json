@@ -1,0 +1,6 @@
+[
+  { "name": "default", "allowed": false },
+  { "name": "disabled", "acceptPushMode": false, "allowed": false },
+  { "name": "string flag", "acceptPushMode": "false", "allowed": false },
+  { "name": "opted in", "acceptPushMode": true, "allowed": true }
+]

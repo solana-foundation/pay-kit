@@ -74,14 +74,14 @@ class HandlerPathsTest < Minitest::Test
 
   def test_push_fetch_timeout_and_failed_meta
     request = charge_request
-    timeout = handler_with(FakeRpc.new(transaction_response: nil), attempts: 1)
+    timeout = handler_with(FakeRpc.new(transaction_response: nil), attempts: 1, accept_push_mode: true)
     credential = PayKit::Protocols::Mpp::Protocol::Core::Credential.new(challenge: challenges.create_challenge(request).to_echo, payload: {"signature" => valid_signature})
     response = timeout.handle(credential.to_authorization_header, request)
 
     assert_equal 402, response.status
     assert_match(/Timed out fetching/, response.body["message"])
 
-    failed = handler_with(FakeRpc.new(transaction_response: {"meta" => {"err" => {"bad" => true}}, "transaction" => ["x", "base64"]}))
+    failed = handler_with(FakeRpc.new(transaction_response: {"meta" => {"err" => {"bad" => true}}, "transaction" => ["x", "base64"]}), accept_push_mode: true)
     response = failed.handle(credential.to_authorization_header, request)
 
     assert_equal 402, response.status
@@ -92,12 +92,12 @@ class HandlerPathsTest < Minitest::Test
     request = charge_request
     credential = PayKit::Protocols::Mpp::Protocol::Core::Credential.new(challenge: challenges.create_challenge(request).to_echo, payload: {"signature" => valid_signature})
 
-    missing_meta = handler_with(FakeRpc.new(transaction_response: {"transaction" => ["tx", "base64"]}))
+    missing_meta = handler_with(FakeRpc.new(transaction_response: {"transaction" => ["tx", "base64"]}), accept_push_mode: true)
     response = missing_meta.handle(credential.to_authorization_header, request)
     assert_equal 402, response.status
     assert_match(/missing transaction metadata/, response.body["message"])
 
-    missing_wire = handler_with(FakeRpc.new(transaction_response: {"meta" => {"err" => nil}, "transaction" => []}))
+    missing_wire = handler_with(FakeRpc.new(transaction_response: {"meta" => {"err" => nil}, "transaction" => []}), accept_push_mode: true)
     response = missing_wire.handle(credential.to_authorization_header, request)
     assert_equal 402, response.status
     assert_match(/missing base64 transaction/, response.body["message"])
@@ -109,8 +109,9 @@ class HandlerPathsTest < Minitest::Test
     @challenges ||= PayKit::Protocols::Mpp::Protocol::Core::ChallengeStore.new(secret_key: "secret", realm: "api")
   end
 
-  def handler_with(rpc, network: "localnet", attempts: 40)
+  def handler_with(rpc, network: "localnet", attempts: 40, accept_push_mode: false)
     PayKit::Protocols::Mpp::Server::Charge::Handler.new(
+      verifier: PayKit::Protocols::Mpp::Protocol::Solana::Verifier.new(accept_push_mode: accept_push_mode),
       challenges: challenges,
       rpc: rpc,
       replay_store: PayKit::Protocols::Mpp::MemoryStore.new,

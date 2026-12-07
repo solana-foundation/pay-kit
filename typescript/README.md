@@ -190,9 +190,14 @@ challenges with a fresh `recentBlockhash`, validates the
 transaction and checks recipient, amount, mint, splits, ATA, memos,
 and compute budget, optionally co-signs as fee payer, broadcasts, polls
 to `confirmed`/`finalized`, and emits `payment-receipt` with the
-settlement signature. For `charge/push` the server fetches the
-transaction by signature, runs the same structural verifier, and
-consumes the signature through the replay store.
+settlement signature.
+
+The server rejects `charge/push` by default. A public signature can match
+more than one challenge, so another caller could redeem it first. To accept
+that risk, set `mpp.acceptPushMode: true` and `operator.feePayer: false` in
+`configure()`, or pass `acceptPushMode: true` to `solana.charge()` without
+a fee payer. The server verifies the transaction on-chain and consumes its
+signature through the replay store.
 
 ## x402
 
