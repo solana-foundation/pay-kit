@@ -162,6 +162,178 @@ pub fn session_open_is_terminal(state: &ChannelState) -> bool {
     state.extra.contains_key(OPEN_TERMINAL_KEY)
 }
 
+/// What [`retire_unfunded_open`] concluded about one stored channel record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRetirement {
+    /// The open was proven dead and its record is now a terminal tombstone:
+    /// its reservation no longer blocks lifecycle work and it can never be
+    /// activated.
+    Retired,
+    /// The record holds no pending open (activated, or already retired).
+    NotPending,
+    /// The open's blockhash has not been invalidated by a finalized bank
+    /// since its recorded observation, so the transaction may still land.
+    /// Retry on a later pass.
+    StillLandable,
+    /// Retirement needs evidence this record cannot provide: a legacy intent,
+    /// no finalized blockhash observation, a channel account, or an observed
+    /// signature. Such an open is never retired automatically.
+    Unprovable,
+}
+
+/// Retire a pending open whose transaction can provably never land, without
+/// the session configuration that opened it.
+///
+/// A rejected broadcast is not proof: a retry of an open whose first
+/// submission landed dies at preflight too, so the server keeps every pending
+/// open (`expiresAt = i64::MAX`) until reconciliation. This is that
+/// reconciliation for records whose originating route configuration is not
+/// available, such as unbound channels scanned by a lifecycle worker. It
+/// relies only on the trusted stored intent: once a finalized bank has
+/// invalidated the open's blockhash after its recorded valid observation, and
+/// a finalized read finds neither the channel account nor a successful
+/// signature, no copy of that transaction (held by the server or the payer)
+/// can land. [`SessionServer::resume_pending_open`] applies the same proof
+/// after also re-deriving the transaction from configuration.
+#[cfg(feature = "server")]
+pub async fn retire_unfunded_open(
+    store: &dyn ChannelStore,
+    pipeline: &crate::core::tx_pipeline::TxPipeline,
+    channel_id: &str,
+) -> Result<OpenRetirement> {
+    let state = store
+        .get_channel(channel_id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| Error::Other("pending open not found".into()))?;
+    assert_eq!(
+        state.channel_id, channel_id,
+        "store returned another channel"
+    );
+    if session_open_is_terminal(&state)
+        || !state
+            .pending_setup
+            .as_ref()
+            .is_some_and(|setup| setup.opens_channel)
+    {
+        return Ok(OpenRetirement::NotPending);
+    }
+    let Some(intent) = state
+        .extra
+        .get(OPEN_INTENT_KEY)
+        .and_then(|value| serde_json::from_value::<OpenIntent>(value.clone()).ok())
+    else {
+        return Ok(OpenRetirement::Unprovable);
+    };
+    if intent.version != 2 || intent.payload.session_id() != channel_id {
+        return Ok(OpenRetirement::Unprovable);
+    }
+    let parsed = (
+        intent
+            .transaction_signature
+            .as_deref()
+            .and_then(|signature| signature.parse::<solana_signature::Signature>().ok()),
+        channel_id.parse::<Pubkey>().ok(),
+    );
+    let (Some(signature), Some(address)) = parsed else {
+        return Ok(OpenRetirement::Unprovable);
+    };
+    let Some(invalid_at) = finalized_blockhash_death(pipeline, &intent).await? else {
+        return Ok(if intent.finalized_valid_at.is_some() {
+            OpenRetirement::StillLandable
+        } else {
+            OpenRetirement::Unprovable
+        });
+    };
+    if tombstone_unfunded_open(store, pipeline, &state, address, signature, invalid_at).await? {
+        Ok(OpenRetirement::Retired)
+    } else {
+        Ok(OpenRetirement::Unprovable)
+    }
+}
+
+/// The finalized slot at which the open's blockhash is observed invalid,
+/// when that observation is newer than the recorded valid one. `None` while
+/// the transaction could still land, or when no valid observation was ever
+/// recorded (which permanently excludes the open from expiry retirement).
+#[cfg(feature = "server")]
+async fn finalized_blockhash_death(
+    pipeline: &crate::core::tx_pipeline::TxPipeline,
+    intent: &OpenIntent,
+) -> Result<Option<u64>> {
+    let Some(valid_at) = intent.finalized_valid_at else {
+        return Ok(None);
+    };
+    let (valid, invalid_at) = pipeline
+        .finalized_blockhash_validity(&intent.recent_blockhash, Some(valid_at))
+        .await
+        .map_err(|error| Error::Rpc(format!("open expiry reconciliation: {error}")))?;
+    if valid || invalid_at <= valid_at {
+        return Ok(None);
+    }
+    Ok(Some(invalid_at))
+}
+
+/// Tombstone `expected` if the finalized chain proves its open unfunded.
+/// Returns whether it was retired. The write is fenced on the whole record,
+/// so a concurrent activation or mutation invalidates the proof.
+#[cfg(feature = "server")]
+async fn tombstone_unfunded_open(
+    store: &(impl ChannelStore + ?Sized),
+    pipeline: &crate::core::tx_pipeline::TxPipeline,
+    expected: &ChannelState,
+    address: Pubkey,
+    signature: solana_signature::Signature,
+    invalid_at: u64,
+) -> Result<bool> {
+    let unfunded = pipeline
+        .finalized_unfunded(address, signature, invalid_at)
+        .await
+        .map_err(|error| Error::Rpc(format!("open funding reconciliation: {error}")))?;
+    if !unfunded {
+        return Ok(false);
+    }
+    let channel_id = expected.channel_id.clone();
+    let expected = expected.clone();
+    let retired = store
+        .update_channel(
+            &channel_id,
+            Box::new(move |current| {
+                let mut current = current
+                    .ok_or_else(|| StoreError::Internal("open intent disappeared".into()))?;
+                let encode = |state: &ChannelState| {
+                    serde_json::to_value(state)
+                        .map_err(|error| StoreError::Internal(error.to_string()))
+                };
+                if encode(&current)? != encode(&expected)? {
+                    return Err(StoreError::Internal(
+                        "open changed before retirement".into(),
+                    ));
+                }
+                current.extra.insert(
+                    OPEN_TERMINAL_KEY.into(),
+                    serde_json::json!({
+                        "version": 1, "finalizedInvalidAt": invalid_at,
+                    }),
+                );
+                current.pending_setup = None;
+                current.lifecycle = None;
+                Ok(current)
+            }),
+        )
+        .await
+        .map_err(store_err)?;
+    assert!(
+        session_open_is_terminal(&retired),
+        "retirement wrote no tombstone"
+    );
+    assert!(
+        retired.pending_setup.is_none(),
+        "retired open kept its reservation"
+    );
+    Ok(true)
+}
+
 /// A cluster slot observed before this ledger's first broadcast of an open.
 /// Only a landing after it proves this ledger opened the channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1149,80 +1321,41 @@ impl<S: ChannelStore> SessionServer<S> {
         }
         #[cfg(feature = "server")]
         if intent.version == 2 {
-            if let Some(valid_at) = intent.finalized_valid_at {
-                let pipeline = self.transaction_pipeline().await?;
-                let (valid, invalid_at) = pipeline
-                    .finalized_blockhash_validity(&intent.recent_blockhash, Some(valid_at))
-                    .await
-                    .map_err(|error| Error::Rpc(format!("open expiry reconciliation: {error}")))?;
-                if !valid && invalid_at > valid_at {
-                    let params = self.payment_channel_open_params(&intent.payload)?;
-                    let prepared = prepare_open_transaction(
-                        &intent.payload,
-                        &params,
-                        &intent.recent_blockhash,
-                        self.config.fee_payer_signer.as_deref(),
-                        &self.accepted_versions,
-                        &self.config,
-                    )
-                    .await?;
-                    let signature = prepared
-                        .0
-                        .signatures
-                        .first()
-                        .copied()
-                        .ok_or_else(|| Error::Other("open signature missing".into()))?;
-                    if intent.transaction_signature.as_deref()
-                        != Some(signature.to_string().as_str())
-                    {
-                        return Err(Error::Other(
-                            "open reconciliation signature mismatch".into(),
-                        ));
-                    }
-                    let address = payment_channels::derive_channel_addresses(&params).channel;
-                    if pipeline
-                        .finalized_unfunded(address, signature, invalid_at)
-                        .await
-                        .map_err(|error| {
-                            Error::Rpc(format!("open funding reconciliation: {error}"))
-                        })?
-                    {
-                        let expected = state.clone();
-                        self.store
-                            .inner
-                            .update_channel(
-                                channel_id,
-                                Box::new(move |current| {
-                                    let mut current = current.ok_or_else(|| {
-                                        StoreError::Internal("open intent disappeared".into())
-                                    })?;
-                                    // Fence the entire state, not merely its channel ID: a
-                                    // concurrent activation or mutation invalidates this proof.
-                                    let encode = |state: &ChannelState| {
-                                        serde_json::to_value(state).map_err(|error| {
-                                            StoreError::Internal(error.to_string())
-                                        })
-                                    };
-                                    if encode(&current)? != encode(&expected)? {
-                                        return Err(StoreError::Internal(
-                                            "open changed before retirement".into(),
-                                        ));
-                                    }
-                                    current.extra.insert(
-                                        OPEN_TERMINAL_KEY.into(),
-                                        serde_json::json!({
-                                            "version": 1, "finalizedInvalidAt": invalid_at,
-                                        }),
-                                    );
-                                    current.pending_setup = None;
-                                    current.lifecycle = None;
-                                    Ok(current)
-                                }),
-                            )
-                            .await
-                            .map_err(store_err)?;
-                        return Err(Error::Other(OPEN_TERMINAL_ERROR.into()));
-                    }
+            let pipeline = self.transaction_pipeline().await?;
+            if let Some(invalid_at) = finalized_blockhash_death(&pipeline, &intent).await? {
+                let params = self.payment_channel_open_params(&intent.payload)?;
+                let prepared = prepare_open_transaction(
+                    &intent.payload,
+                    &params,
+                    &intent.recent_blockhash,
+                    self.config.fee_payer_signer.as_deref(),
+                    &self.accepted_versions,
+                    &self.config,
+                )
+                .await?;
+                let signature = prepared
+                    .0
+                    .signatures
+                    .first()
+                    .copied()
+                    .ok_or_else(|| Error::Other("open signature missing".into()))?;
+                if intent.transaction_signature.as_deref() != Some(signature.to_string().as_str()) {
+                    return Err(Error::Other(
+                        "open reconciliation signature mismatch".into(),
+                    ));
+                }
+                let address = payment_channels::derive_channel_addresses(&params).channel;
+                if tombstone_unfunded_open(
+                    &self.store.inner,
+                    &pipeline,
+                    &state,
+                    address,
+                    signature,
+                    invalid_at,
+                )
+                .await?
+                {
+                    return Err(Error::Other(OPEN_TERMINAL_ERROR.into()));
                 }
             }
         }
@@ -3794,12 +3927,28 @@ async fn submit_and_fetch_open(
         (Ok(_), confirmed) => confirmed,
         // An active row's channel account is authoritative for this exact open.
         (Err(_), Ok(settled)) if activation_floor.is_none() => Ok(settled),
-        (Err(error), _) => Err(Error::Rpc(format!("open submission failed: {error}"))),
+        (Err(error), _) => Err(open_submission_error(error)),
     }?;
     Ok(OpenSubmission::Landed {
         signature: transaction_signature,
         settled,
     })
+}
+
+/// Classify a failed open broadcast for the host. A simulation rejection
+/// (the payer cannot fund the deposit, a stale blockhash) will reject an
+/// identical retry too, so it is surfaced as [`Error::SimulationFailed`] for
+/// hosts to report as not retryable. The pending record is kept either way:
+/// a rejection is not proof the transaction never landed (see
+/// [`retire_unfunded_open`]).
+#[cfg(feature = "server")]
+fn open_submission_error(error: crate::core::tx_pipeline::TxPipelineError) -> Error {
+    use crate::core::tx_pipeline::TxPipelineError;
+    let message = format!("open submission failed: {error}");
+    match error {
+        TxPipelineError::SimulationFailed { .. } => Error::SimulationFailed(message),
+        _ => Error::Rpc(message),
+    }
 }
 
 /// Broadcast a validated client `open` or `topUp` and await confirmation.
@@ -5182,8 +5331,23 @@ mod tests {
             if lands {
                 result.unwrap();
             } else {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains("failed simulation"), "{error}");
+                // Typed so the host can answer "not retryable"; the reservation
+                // stays, since a rejection is not proof the open never landed.
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::SimulationFailed(_)), "{error}");
+                assert!(error.to_string().contains("failed simulation"), "{error}");
+                let kept = server
+                    .store
+                    .inner
+                    .get_channel(&open.channel_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(kept
+                    .pending_setup
+                    .as_ref()
+                    .is_some_and(|setup| setup.opens_channel));
+                assert!(!session_open_is_terminal(&kept));
             }
             assert_eq!(
                 sends.load(std::sync::atomic::Ordering::SeqCst),
@@ -6128,6 +6292,129 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(!session_open_is_terminal(&retained));
+            assert_eq!(
+                serde_json::to_value(retained).unwrap(),
+                serde_json::to_value(pending).unwrap()
+            );
+            rpc.abort();
+        }
+    }
+
+    /// The configuration-free retirement a lifecycle worker uses: an
+    /// unbound pending open whose blockhash expired unfunded is tombstoned,
+    /// stops blocking closes, and is reported once.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn retire_unfunded_open_tombstones_an_expired_unbound_open() {
+        use serde_json::json;
+        let (url, rpc) = expiry_rpc(false, json!(null), json!(null)).await;
+        let server = SessionServer::new(config(VoucherSigner::Client), MemoryChannelStore::new())
+            .with_channel_binding(json!({"version": 1}));
+        let (open, _) = signed_open(&server, 4).await;
+        let mut pending = pending_before_broadcast(&server, &open).await;
+        // Unbound, as written by a server without a host policy binding.
+        pending.extra.retain(|key, _| key == OPEN_INTENT_KEY);
+        assert!(channel_binding(&pending).unwrap().is_none());
+        assert!(pending.has_blocking_authorization(i64::MAX - 1));
+        let store = MemoryChannelStore::new();
+        store.put_channel(&open.channel_id, pending).await.unwrap();
+        let pipeline = crate::core::tx_pipeline::TxPipeline::new(
+            url,
+            crate::core::tx_pipeline::TxPipelineConfig::default(),
+        );
+        assert_eq!(
+            retire_unfunded_open(&store, &pipeline, &open.channel_id)
+                .await
+                .unwrap(),
+            OpenRetirement::Retired
+        );
+        let retired = store.get_channel(&open.channel_id).await.unwrap().unwrap();
+        assert!(session_open_is_terminal(&retired));
+        assert!(retired.pending_setup.is_none());
+        assert!(retired.lifecycle.is_none());
+        assert!(!retired.has_blocking_authorization(0));
+        assert_eq!(retired.deposit, 0);
+        assert_eq!(
+            retire_unfunded_open(&store, &pipeline, &open.channel_id)
+                .await
+                .unwrap(),
+            OpenRetirement::NotPending
+        );
+        rpc.abort();
+    }
+
+    /// Every case `resume_pending_open` refuses to retire is refused by the
+    /// configuration-free path too, and the row is left untouched.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn retire_unfunded_open_never_retires_a_landable_or_unprovable_open() {
+        use serde_json::json;
+        let success = json!({"slot": 499, "confirmations": null, "err": null,
+            "confirmationStatus":"finalized", "status":{"Ok":null}});
+        let cases = [
+            (
+                false,
+                json!({"conflicting":"account"}),
+                json!(null),
+                false,
+                OpenRetirement::Unprovable,
+            ),
+            (
+                false,
+                json!(null),
+                success,
+                false,
+                OpenRetirement::Unprovable,
+            ),
+            (
+                true,
+                json!(null),
+                json!(null),
+                false,
+                OpenRetirement::StillLandable,
+            ),
+            (
+                false,
+                json!(null),
+                json!(null),
+                true,
+                OpenRetirement::Unprovable,
+            ),
+        ];
+        for (valid, account, status, legacy, expected) in cases {
+            let (url, rpc) = expiry_rpc(valid, account, status).await;
+            let server =
+                SessionServer::new(config(VoucherSigner::Client), MemoryChannelStore::new())
+                    .with_channel_binding(json!({"version": 1}));
+            let (open, _) = signed_open(&server, 4).await;
+            let mut pending = pending_before_broadcast(&server, &open).await;
+            if legacy {
+                let intent = pending
+                    .extra
+                    .get_mut(OPEN_INTENT_KEY)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap();
+                intent.insert("version".into(), json!(1));
+                intent.remove("finalized_valid_at");
+                intent.remove("transaction_signature");
+            }
+            let store = MemoryChannelStore::new();
+            store
+                .put_channel(&open.channel_id, pending.clone())
+                .await
+                .unwrap();
+            let pipeline = crate::core::tx_pipeline::TxPipeline::new(
+                url,
+                crate::core::tx_pipeline::TxPipelineConfig::default(),
+            );
+            assert_eq!(
+                retire_unfunded_open(&store, &pipeline, &open.channel_id)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            let retained = store.get_channel(&open.channel_id).await.unwrap().unwrap();
             assert_eq!(
                 serde_json::to_value(retained).unwrap(),
                 serde_json::to_value(pending).unwrap()
