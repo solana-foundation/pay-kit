@@ -262,12 +262,12 @@ regenerated with `pnpm coverage` and CI fails when it is stale.
 | protocol | 91 | 91 | — | 91 | 91 | 91 | 91 | 91 | — | 91 |
 | vector charge | 119 | 73 · 46k | — | 57 · 31u · 31k | 59 · 31u · 29k | 119 | 60 · 31u · 28k | 119 | 31 · 72u · 16k | 119 |
 | vector session | 215 | 8 · 207u | 3 · 212u | — | — | 201 · 14k | — | 215 | 3 · 212u | 215 |
-| vector subscription | 123 | — | — | — | — | 123 | — | 123 | — | 123 |
+| vector subscription | 123 | — | — | — | — | 123 · [partial server](expectations/FINDINGS.md#python-subscription-server-partial) | — | 123 | — | 123 |
 | vector x402-batch-settlement | 175 | — | — | — | — | 175 | — | 175 | — | 175 |
 | vector x402-exact | 130 | 53 · 77k | — | 37 · 50u · 43k | 37 · 52u · 41k | 130 | 33 · 50u · 47k | 130 | 15 · 78u · 37k | 128 · 2k |
 | vector x402-upto | 128 | — | — | — | — | 128 | — | 128 | — | 128 |
 
-Each cell counts the cases that must pass, then `u` unsupported (declared, executed, must report unsupported) and `k` known failing (declared with tracking, executed, must fail). `—` means the SDK does not claim the suite. Source: `harness/expectations/<language>.toml`.
+Each cell counts the cases that must pass, then `u` unsupported (declared, executed, must report unsupported) and `k` known failing (declared with tracking, executed, must fail). `—` means the SDK does not claim the suite. A linked `partial server` marker describes server coverage gaps outside the counted cases. Source: `harness/expectations/<language>.toml`.
 <!-- coverage:end -->
 
 ### Offline cross-verification (generated)
