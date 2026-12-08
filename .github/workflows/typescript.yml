@@ -32,6 +32,7 @@ jobs:
           filters: |
             code:
               - 'typescript/**'
+              - 'harness/test/fixtures/**'
               - 'html/**'
               - 'package.json'
               - '.node-version'

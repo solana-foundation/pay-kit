@@ -5,7 +5,8 @@
  * - Push mode (type="signature"): server fetches + verifies on-chain
  * - Pull mode (type="transaction"): server broadcasts, confirms, then verifies on-chain
  */
-import { test, expect, beforeEach, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Store } from 'mppx/server';
 import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction } from '@solana-program/compute-budget';
 import { getTransferSolInstruction } from '@solana-program/system';
@@ -569,32 +570,56 @@ test('request() returns the challenge request when credential is present', async
 // Push mode (type="signature")
 // ══════════════════════════════════════════════════════════════════════
 
-// ── Native SOL verification ──
+function pushCharge(parameters: charge.Parameters) {
+    return charge({ ...parameters, acceptPushMode: true });
+}
 
-test('signature: accepts valid native SOL transfer', async () => {
+const pushPolicies: { name: string; acceptPushMode?: boolean | string; allowed: boolean }[] = JSON.parse(
+    readFileSync(new URL('../../../../../harness/test/fixtures/charge-push-policy.json', import.meta.url), 'utf8'),
+);
+
+test.each(pushPolicies)('signature: $name', async ({ acceptPushMode, allowed }) => {
     const method = charge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
         store,
+        ...(acceptPushMode === undefined ? {} : { acceptPushMode: acceptPushMode as boolean }),
     });
+    const rpc = vi.fn(async () => rpcSuccess(solTransferTx(RECIPIENT, 1000000)));
+    globalThis.fetch = rpc;
 
-    globalThis.fetch = async () => rpcSuccess(solTransferTx(RECIPIENT, 1000000));
-
-    const receipt = await method.verify({
-        credential: signatureCredential(SIGNATURE, { amount: '1000000' }),
-        request: {} as any,
-    });
-
-    expect(receipt.status).toBe('success');
-    expect(receipt.reference).toBe(SIGNATURE);
+    const verification = method.verify({ credential: signatureCredential(SIGNATURE), request: {} as never });
+    if (allowed) {
+        await expect(verification).resolves.toMatchObject({ status: 'success', reference: SIGNATURE });
+        return;
+    }
+    await expect(verification).rejects.toThrow(/push-mode credentials are not accepted/i);
+    expect(rpc).not.toHaveBeenCalled();
+    expect(await store.get(consumedSignatureKey(SIGNATURE))).toBeNull();
 });
+
+test('signature: opt-in still rejects fee sponsorship', async () => {
+    const method = charge({ acceptPushMode: true, recipient: RECIPIENT, network: 'devnet', store });
+    await expect(
+        method.verify({ credential: signatureCredential(SIGNATURE, { feePayer: true }), request: {} as never }),
+    ).rejects.toThrow(/fee sponsorship/);
+});
+
+test('signature: opt-in with a fee payer signer is refused at construction', async () => {
+    const signer = await generateKeyPairSigner();
+    expect(() => charge({ acceptPushMode: true, recipient: RECIPIENT, network: 'devnet', signer, store })).toThrow(
+        /acceptPushMode cannot be combined/,
+    );
+});
+
+// ── Native SOL verification ──
 
 // One on-chain payment authorizes one request across protocols: a signature
 // another protocol (PayKit's x402 adapter) already claimed in the shared
 // ledger is refused, and MPP claims its own payments in that same ledger.
 test('signature: shares one consumed-signature ledger with other protocols', async () => {
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
     globalThis.fetch = async () => rpcSuccess(solTransferTx(RECIPIENT, 1000000));
     const credential = signatureCredential(SIGNATURE, { amount: '1000000' });
 
@@ -611,7 +636,7 @@ test('signature: shares one consumed-signature ledger with other protocols', asy
 // the legacy key. Every claim takes it too, so such a replica refuses a
 // payment this release accepted, through either settlement mode.
 test('a settled payment is visible to replicas on the previous release', async () => {
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
     globalThis.fetch = async () => rpcSuccess(solTransferTx(RECIPIENT, 1000000));
     await expect(
         method.verify({ credential: signatureCredential(SIGNATURE, { amount: '1000000' }), request: {} as any }),
@@ -662,7 +687,7 @@ test('pull: a legacy claim taken by a previous release stops the broadcast', asy
 // just before an upgrade) stays consumed for every claim path; the legacy
 // record is only read, never rewritten.
 test('signature: a pre-ledger consumed record stays consumed', async () => {
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
     globalThis.fetch = async () => rpcSuccess(solTransferTx(RECIPIENT, 1000000));
     const legacyKey = `solana-charge:consumed:${SIGNATURE}`;
     await store.put(legacyKey, true);
@@ -682,7 +707,7 @@ test('signature: a pre-ledger consumed record stays consumed', async () => {
 });
 
 test('signature: rejects SOL transfer with wrong recipient', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -700,7 +725,7 @@ test('signature: rejects SOL transfer with wrong recipient', async () => {
 });
 
 test('signature: rejects SOL transfer with wrong amount', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -862,7 +887,7 @@ test('client: rejects split memos above the SPL Memo byte limit', async () => {
 });
 
 test('signature: accepts SOL externalId memo when requested', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -893,7 +918,7 @@ test.each([
     ['memo', memoInfoIx('memo', 'order-123')],
     ['data', memoInfoIx('data', 'order-123')],
 ])('signature: accepts SOL externalId memo parsed as info.%s', async (_field, memoInstruction) => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -920,7 +945,7 @@ test.each([
 });
 
 test('signature: rejects SOL externalId memo when missing', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -938,7 +963,7 @@ test('signature: rejects SOL externalId memo when missing', async () => {
 });
 
 test('signature: rejects SOL externalId memo when wrong', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -966,7 +991,7 @@ test('signature: rejects SOL externalId memo when wrong', async () => {
 
 test('signature: accepts SOL split memo when requested', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000', memo: 'platform fee' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -996,7 +1021,7 @@ test.each([
     ['data', memoInfoIx('data', 'platform fee')],
 ])('signature: accepts SOL split memo parsed as info.%s', async (_field, memoInstruction) => {
     const splits = [{ recipient: PLATFORM, amount: '50000', memo: 'platform fee' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1023,7 +1048,7 @@ test.each([
 
 test('signature: rejects SOL split when requested memo is missing', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000', memo: 'platform fee' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1049,7 +1074,7 @@ test('signature: rejects SOL split when requested memo is missing', async () => 
 
 test('signature: rejects SOL split when requested memo is wrong', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000', memo: 'platform fee' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1075,7 +1100,7 @@ test('signature: rejects SOL split when requested memo is wrong', async () => {
 });
 
 test('signature: rejects unrequested SOL memo instructions', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1107,7 +1132,7 @@ test('signature: duplicate requested SOL memos require distinct memo instruction
         { recipient: PLATFORM, amount: '30000', memo: 'platform fee' },
         { recipient: referrer, amount: '20000', memo: 'platform fee' },
     ];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1136,7 +1161,7 @@ test('signature: duplicate requested SOL memos require distinct memo instruction
 // ── SPL token verification ──
 
 test('signature: accepts valid SPL token transfer', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1167,7 +1192,7 @@ test('signature: accepts valid SPL token transfer', async () => {
 });
 
 test('signature: accepts SPL externalId memo when requested', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1200,7 +1225,7 @@ test('signature: accepts SPL externalId memo when requested', async () => {
 });
 
 test('signature: rejects SPL externalId memo when missing', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1232,7 +1257,7 @@ test('signature: rejects SPL externalId memo when missing', async () => {
 
 test('signature: accepts SPL split memo when requested', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000', memo: 'platform fee' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1272,7 +1297,7 @@ test('signature: accepts SPL split memo when requested', async () => {
 
 test('signature: rejects SPL split when requested memo is missing', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000', memo: 'platform fee' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1316,7 +1341,7 @@ test('signature: rejects SPL split when requested memo is missing', async () => 
 
 test('signature: rejects SPL split when requested memo is wrong', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000', memo: 'platform fee' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1360,7 +1385,7 @@ test('signature: rejects SPL split when requested memo is wrong', async () => {
 });
 
 test('signature: rejects unrequested SPL memo instructions', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1387,7 +1412,7 @@ test('signature: rejects unrequested SPL memo instructions', async () => {
 });
 
 test('signature: rejects SPL transfer with wrong mint', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1418,7 +1443,7 @@ test('signature: rejects SPL transfer with wrong mint', async () => {
 });
 
 test('signature: rejects SPL transfer with wrong amount', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1448,7 +1473,7 @@ test('signature: rejects SPL transfer with wrong amount', async () => {
 });
 
 test('signature: rejects SPL transfer with wrong destination ATA', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1473,7 +1498,7 @@ test('signature: rejects SPL transfer with wrong destination ATA', async () => {
 });
 
 test('signature: rejects extra SPL payment legs after required transfer is matched', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1515,7 +1540,7 @@ test('signature: rejects extra SPL payment legs after required transfer is match
 });
 
 test('signature: rejects ATA creation for owner not authorized by the challenge', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1563,7 +1588,7 @@ test('signature: rejects ATA creation for owner not authorized by the challenge'
 });
 
 test('signature: rejects ATA creation for top-level recipient', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -1607,7 +1632,7 @@ test('signature: rejects ATA creation for top-level recipient', async () => {
 // ── Replay prevention (type="signature") ──
 
 test('signature: rejects already-consumed transaction signature', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1632,7 +1657,7 @@ test('signature: rejects already-consumed transaction signature', async () => {
 });
 
 test('signature: concurrent requests with the same signature settle at most once', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1667,7 +1692,7 @@ test('signature: concurrent requests with the same signature settle at most once
 // ── RPC error handling (type="signature") ──
 
 test('signature: throws when transaction is not found', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1685,7 +1710,7 @@ test('signature: throws when transaction is not found', async () => {
 });
 
 test('signature: throws when transaction failed on-chain', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1708,7 +1733,7 @@ test('signature: throws when transaction failed on-chain', async () => {
 });
 
 test('signature: throws on RPC error response', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1728,7 +1753,7 @@ test('signature: throws on RPC error response', async () => {
 // ── Reported transaction version (type="signature") ──
 
 test('signature: rejects a legacy transaction reported by the RPC', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1747,7 +1772,7 @@ test('signature: rejects a legacy transaction reported by the RPC', async () => 
 });
 
 test('signature: rejects a version 1 transaction the challenge does not advertise', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1764,7 +1789,7 @@ test('signature: rejects a version 1 transaction the challenge does not advertis
 });
 
 test('signature: rejects when the RPC does not report the transaction version', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1783,7 +1808,7 @@ test('signature: rejects when the RPC does not report the transaction version', 
 });
 
 test('signature: rejects a transaction version outside the accepted set', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1801,7 +1826,7 @@ test('signature: rejects a transaction version outside the accepted set', async 
 });
 
 test.each([0, 1])('signature: accepts a version %i transaction reported by the RPC', async version => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1820,7 +1845,7 @@ test.each([0, 1])('signature: accepts a version %i transaction reported by the R
 });
 
 test('signature: throws when no transfer instruction found (SOL)', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -1843,7 +1868,7 @@ test('signature: throws when no transfer instruction found (SOL)', async () => {
 });
 
 test('signature: throws when no TransferChecked instruction found (SPL)', async () => {
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -2080,7 +2105,7 @@ test('pull: recovers an accepted send with a lost response exactly once without 
 });
 
 test('push cannot overwrite a pull reservation after passing its initial replay check', async () => {
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
     const transaction = await buildSolPaymentTxBase64(RECIPIENT, 1000000);
     const signature = transactionSignatureFromBase64(transaction);
     const key = consumedSignatureKey(signature);
@@ -3055,7 +3080,7 @@ test('request() defaults Token-2022 stablecoins to Token-2022', async () => {
 
 test('splits: SOL verification passes with valid primary + split transfers', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000' }];
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
 
     globalThis.fetch = async () =>
         rpcSuccess({
@@ -3087,7 +3112,7 @@ test('splits: SOL verification passes with valid primary + split transfers', asy
 
 test('splits: SOL verification fails when split transfer missing', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000' }];
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
 
     globalThis.fetch = async () =>
         rpcSuccess({
@@ -3115,7 +3140,7 @@ test('splits: SOL verification fails when split transfer missing', async () => {
 
 test('splits: SOL verification fails when split amount is wrong', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000' }];
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
 
     globalThis.fetch = async () =>
         rpcSuccess({
@@ -3148,7 +3173,7 @@ test('splits: SOL verification fails when split amount is wrong', async () => {
 test('splits: SOL verification matches distinct same-recipient transfers by amount', async () => {
     const duplicateRecipient = PLATFORM;
     const splits = [{ recipient: duplicateRecipient, amount: '50000' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: duplicateRecipient,
         network: 'devnet',
         rpcUrl: 'https://mock-rpc',
@@ -3186,7 +3211,7 @@ test('splits: SOL verification matches distinct same-recipient transfers by amou
 
 test('splits: rejects splits that consume entire amount', async () => {
     const splits = [{ recipient: PLATFORM, amount: '1000000' }];
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
 
     globalThis.fetch = async () =>
         rpcSuccess({ meta: { err: null }, version: 0, transaction: { message: { instructions: [] } } });
@@ -3201,7 +3226,7 @@ test('splits: rejects splits that consume entire amount', async () => {
 
 test('splits: rejects splits that exceed total amount', async () => {
     const splits = [{ recipient: PLATFORM, amount: '2000000' }];
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
 
     globalThis.fetch = async () =>
         rpcSuccess({ meta: { err: null }, version: 0, transaction: { message: { instructions: [] } } });
@@ -3216,7 +3241,7 @@ test('splits: rejects splits that exceed total amount', async () => {
 
 test('splits: SPL verification passes with valid primary + split transfers', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -3273,7 +3298,7 @@ test('splits: SPL verification passes with valid primary + split transfers', asy
 
 test('splits: SPL verification fails when split transfer is missing', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -3318,7 +3343,7 @@ test('splits: SPL verification fails when split transfer is missing', async () =
 
 test('splits: SPL verification fails when primary amount is wrong', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -3379,7 +3404,7 @@ test('splits: SPL verification fails when primary amount is wrong', async () => 
 
 test('splits: SPL verification fails when split amount is wrong', async () => {
     const splits = [{ recipient: PLATFORM, amount: '50000' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -3437,7 +3462,7 @@ test('splits: SPL verification fails when split amount is wrong', async () => {
 test('splits: SPL verification matches distinct same-recipient transfers by amount', async () => {
     const duplicateRecipient = PLATFORM;
     const splits = [{ recipient: duplicateRecipient, amount: '50000' }];
-    const method = charge({
+    const method = pushCharge({
         recipient: duplicateRecipient,
         currency: USDC_MINT,
         decimals: 6,
@@ -3499,7 +3524,7 @@ test('splits: multiple splits with SPL', async () => {
         { recipient: PLATFORM, amount: '30000' },
         { recipient: REFERRER, amount: '20000' },
     ];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -3571,7 +3596,7 @@ test('splits: duplicate SOL recipients require distinct transfer instructions', 
         { recipient: PLATFORM, amount: '30000' },
         { recipient: PLATFORM, amount: '20000' },
     ];
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
 
     globalThis.fetch = async () =>
         rpcSuccess({
@@ -3606,7 +3631,7 @@ test('splits: duplicate SPL recipients require distinct transfer instructions', 
         { recipient: PLATFORM, amount: '30000' },
         { recipient: PLATFORM, amount: '20000' },
     ];
-    const method = charge({
+    const method = pushCharge({
         recipient: RECIPIENT,
         currency: USDC_MINT,
         decimals: 6,
@@ -3667,7 +3692,7 @@ test('splits: multiple splits with SOL', async () => {
         { recipient: PLATFORM, amount: '30000' },
         { recipient: REFERRER, amount: '20000' },
     ];
-    const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
+    const method = pushCharge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store, splits });
 
     globalThis.fetch = async () =>
         rpcSuccess({

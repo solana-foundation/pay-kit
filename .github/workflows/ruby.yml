@@ -25,6 +25,7 @@ jobs:
           filters: |
             code:
               - 'ruby/**'
+              - 'harness/test/fixtures/**'
               - '.github/**'
 
   test-ruby:

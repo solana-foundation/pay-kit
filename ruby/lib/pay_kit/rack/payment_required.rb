@@ -260,12 +260,13 @@ module PayKit
         rpc = @config.effective_rpc_url
         realm = @config.mpp.realm
         expires_in = @config.mpp.expires_in
+        accept_push_mode = @config.mpp.accept_push_mode
         fee_payer_account = if @config.operator.fee_payer? && @config.operator.signer.respond_to?(:to_pay_core_account)
           @config.operator.signer.to_pay_core_account
         end
         fee_payer_pubkey = fee_payer_account&.public_key&.to_s
 
-        key = [recipient, currency, network, rpc, secret, realm, expires_in, fee_payer_pubkey].freeze
+        key = [recipient, currency, network, rpc, secret, realm, expires_in, fee_payer_pubkey, accept_push_mode].freeze
 
         @mpp_method_cache.fetch(key) do
           method = ::PayKit::Protocols::Mpp::Protocol::Solana.charge(
@@ -274,6 +275,7 @@ module PayKit
             network: network,
             rpc: rpc,
             fee_payer: fee_payer_account,
+            accept_push_mode: accept_push_mode,
             # The MPP adapter scales every price to 6-decimal base units
             # (PayKit::Protocols::Mpp#to_smallest_units), so the wire
             # `decimals` must say the same, including for a raw mint.
