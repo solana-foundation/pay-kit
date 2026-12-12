@@ -166,6 +166,23 @@ func TestPriceRejectsMalformed(t *testing.T) {
 	}
 }
 
+func TestPriceRejectsSubBaseUnitPrecision(t *testing.T) {
+	// 0.0000009 USD used to be advertised as an x402 amount of "0".
+	for _, amount := range []string{"0.0000009", "1.0000005"} {
+		if _, err := paykit.ParseUSD(amount); err == nil {
+			t.Errorf("ParseUSD(%q): expected error for more than 6 decimal places", amount)
+		}
+	}
+	if _, err := paykit.ParseEUR("0.0000001"); err == nil {
+		t.Error("ParseEUR: expected error for more than 6 decimal places")
+	}
+	for _, amount := range []string{"0.000001", "0.1000000"} {
+		if _, err := paykit.ParseUSD(amount); err != nil {
+			t.Errorf("ParseUSD(%q): %v", amount, err)
+		}
+	}
+}
+
 func TestGateValidateMixedDenoms(t *testing.T) {
 	g := paykit.Gate{
 		Amount: paykit.MustParseUSD("10.00"),
