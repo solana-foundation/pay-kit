@@ -629,6 +629,8 @@ export declare namespace charge {
          * the signed transaction bytes as a `type="transaction"` credential and the
          * server broadcasts it.
          *
+         * Confirm the server accepts push mode before enabling this option.
+         * The payment can settle even if the server rejects the credential.
          * Cannot be used with server fee sponsorship (feePayer mode).
          */
         broadcast?: boolean;

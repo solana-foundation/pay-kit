@@ -134,6 +134,29 @@ class PayKitDispatcherTest < Minitest::Test
     end
   end
 
+  def test_mpp_accept_push_mode_reaches_the_verifier_only_when_configured
+    gate = make_gate(name: :report, pay_to: "AyNAa2VPe2t5pgg8M61iE6kqMudkV98zsT4rkAZuU6tj")
+    credential = Struct.new(:payload).new({"signature" => ::PayCore::Solana::Base58.encode("a" * 64)})
+
+    {false => false, true => true}.each do |configured, accepted|
+      PayKitTestHelpers.with_config(fee_payer: false, accept_push_mode: configured) do
+        with_dispatcher do |_middleware, dispatcher|
+          verifier = dispatcher.send(:mpp_server_for, gate).method.verifier
+          result = verifier.verify(credential, nil, expected_request: Struct.new(:method_details).new({}))
+          assert_equal accepted, result.ok?, "accept_push_mode=#{configured}"
+          assert_equal accepted, !result.reason.to_s.match?(/push-mode credentials are not accepted/i), "accept_push_mode=#{configured}"
+        end
+      end
+    end
+  end
+
+  def test_accept_push_mode_with_a_fee_payer_is_a_configuration_error
+    error = assert_raises(::PayKit::ConfigurationError) do
+      PayKitTestHelpers.with_config(accept_push_mode: true) {}
+    end
+    assert_match(/fee_payer = false/, error.message)
+  end
+
   def test_mpp_method_cache_threads_expires_in_into_challenge_store
     PayKitTestHelpers.with_config(mpp_expires_in: 42) do
       with_dispatcher do |_middleware, dispatcher|

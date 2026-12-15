@@ -121,6 +121,7 @@ module PayKit
     # is silently in use).
     def freeze!
       enforce_demo_signer_on_mainnet
+      enforce_push_mode_without_fee_payer
       warn_about_public_mainnet_rpc
       run_preflight
       @x402.freeze!
@@ -188,13 +189,14 @@ module PayKit
     end
 
     class MppConfig
-      attr_accessor :realm, :expires_in
+      attr_accessor :realm, :expires_in, :accept_push_mode
       attr_reader :challenge_binding_secret
 
       def initialize
         @realm = "App"
         @challenge_binding_secret = nil
         @expires_in = 300
+        @accept_push_mode = false
       end
 
       # Server-side HMAC secret used for stateless challenge binding
@@ -216,6 +218,14 @@ module PayKit
       return unless @operator.signer.demo?
 
       raise ::PayKit::DemoSignerOnMainnetError, @operator.signer.pubkey
+    end
+
+    # Routes with a server fee payer always reject push-mode credentials, so
+    # this pair would look enabled and refuse every client-broadcast payment.
+    def enforce_push_mode_without_fee_payer
+      return unless @mpp.accept_push_mode == true && @operator.fee_payer?
+
+      raise ::PayKit::ConfigurationError, "c.mpp.accept_push_mode requires c.operator.fee_payer = false"
     end
 
     def run_preflight

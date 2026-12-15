@@ -67,6 +67,17 @@ accepts. Vectors: `charge-build-compute-budget-order`,
 `charge-build-compute-budget-order-sol`. Upstream: the charge spec could
 state the order.
 
+**C7. Push mode is opt-in on Pay Kit servers.** “Push mode does not require
+the on-chain transaction to carry a challenge-specific marker.” A signature
+can therefore match more than one challenge. Pay Kit rejects signature
+credentials by default, before fetching the transaction. This is an SDK
+policy. Opting in still cannot override the fee sponsorship restriction.
+The TypeScript and Ruby server tests share `test/fixtures/charge-push-policy.json`
+because the offline transaction verifier does not receive server settings.
+The `charge-push` interop scenario pairs the TypeScript client with the Rust
+server. The same `MPP_HARNESS_PAYMENT_MODE` setting enables broadcast and
+server opt-in, so this scenario does not cover rejection by a default server.
+
 ## MPP core
 
 **P1. An unterminated quoted-string is a grammar error.** The challenge uses

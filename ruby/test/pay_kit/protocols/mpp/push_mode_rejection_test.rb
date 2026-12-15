@@ -9,36 +9,36 @@ require_relative "../../../test_helper"
 class PushModeRejectionTest < Minitest::Test
   include RubyMppTestHelpers
 
-  def setup
-    @verifier = PayKit::Protocols::Mpp::Protocol::Solana::Verifier.new
-  end
-
   def test_rejects_signature_credential_when_fee_payer_true
     request = charge_request(method_details: {"network" => "localnet", "feePayer" => true, "feePayerKey" => pubkey(7)})
     credential = stub_credential(payload: {"type" => "signature", "signature" => "x" * 88})
     challenge = stub_challenge(request)
 
-    result = @verifier.verify(credential, challenge, expected_request: request)
+    verifier = PayKit::Protocols::Mpp::Protocol::Solana::Verifier.new(accept_push_mode: true)
+    result = verifier.verify(credential, challenge, expected_request: request)
 
     refute result.ok?
     assert_match(/push-mode credentials are not allowed/i, result.reason)
     assert_equal ::PayCore::ErrorCodes::CODE_CHARGE_REQUEST_MISMATCH, result.code
   end
 
-  def test_accepts_signature_credential_when_fee_payer_absent
-    # B34 must only fire when feePayer is true. Without it, the verifier
-    # falls through to validate_signature and any rejection there is the
-    # downstream concern; the B34 path itself must not surface.
-    request = charge_request(method_details: {"network" => "localnet"})
-    credential = stub_credential(payload: {"type" => "signature", "signature" => "x" * 88})
+  def test_only_explicit_opt_in_accepts_a_signature
+    request = charge_request
+    signature = ::PayCore::Solana::Base58.encode("a" * 64)
+    credential = stub_credential(payload: {"type" => "signature", "signature" => signature})
     challenge = stub_challenge(request)
+    options = {recipient: request.recipient, currency: "SOL", rpc: Object.new}
 
-    result = @verifier.verify(credential, challenge, expected_request: request)
+    path = File.expand_path("../../../../../harness/test/fixtures/charge-push-policy.json", __dir__)
+    JSON.parse(File.read(path)).each do |policy|
+      flags = policy.key?("acceptPushMode") ? {accept_push_mode: policy["acceptPushMode"]} : {}
+      method = PayKit::Protocols::Mpp::Protocol::Solana.charge(**options, **flags)
+      result = method.verifier.verify(credential, challenge)
+      assert_equal policy.fetch("allowed"), result.ok?, policy.fetch("name")
+      next if result.ok?
 
-    if result.ok?
-      assert true
-    else
-      refute_match(/push-mode credentials are not allowed/i, result.reason)
+      assert_equal ::PayCore::ErrorCodes::CODE_PAYMENT_INVALID, result.code
+      assert_match(/push-mode credentials are not accepted/i, result.reason)
     end
   end
 

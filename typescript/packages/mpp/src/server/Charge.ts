@@ -64,9 +64,9 @@ import {
  *   it, and verifies the transfer on-chain. When `signer` is provided,
  *   the server co-signs as fee payer before broadcasting.
  *
- * - **Push mode** (`type="signature"`): The client has already broadcast
- *   and confirmed the transaction. The server verifies the transfer
- *   on-chain using the signature.
+ * - **Push mode** (`type="signature"`, opt-in via `acceptPushMode: true`):
+ *   The client has already broadcast and confirmed the transaction.
+ *   The server verifies the transfer on-chain using the signature.
  *
  * @example
  * ```ts
@@ -90,6 +90,7 @@ import {
  */
 export function charge(parameters: charge.Parameters) {
     const {
+        acceptPushMode = false,
         recipient,
         currency,
         decimals,
@@ -120,6 +121,12 @@ export function charge(parameters: charge.Parameters) {
         throw new Error(
             'signer must implement signTransactions() for fee payer mode (e.g. KeyPairSigner, SolanaSigner)',
         );
+    }
+
+    // A fee-sponsored route always rejects push-mode credentials, so opting in
+    // alongside a fee payer would look enabled and refuse every payment.
+    if (acceptPushMode === true && signer) {
+        throw new Error('acceptPushMode cannot be combined with a fee payer signer');
     }
 
     // Validate splits at issuance (audit #21): count cap, parseable recipient,
@@ -235,13 +242,16 @@ export function charge(parameters: charge.Parameters) {
             const challenge = cred.challenge.request;
             const payloadType = resolvePayloadType(cred.payload);
 
-            // Spec: type="signature" MUST NOT be used with feePayer: true
-            if (payloadType === 'signature' && challenge.methodDetails.feePayer) {
-                throw new Error('type="signature" credentials cannot be used with fee sponsorship (feePayer: true)');
-            }
-
             if (payloadType === 'transaction') {
                 return await verifyTransaction(cred, challenge, rpcUrl, recipient, store, signer, network);
+            }
+
+            if (acceptPushMode !== true) {
+                throw new Error('Push-mode credentials are not accepted by this server');
+            }
+            // Spec: type="signature" MUST NOT be used with feePayer: true
+            if (challenge.methodDetails.feePayer) {
+                throw new Error('type="signature" credentials cannot be used with fee sponsorship (feePayer: true)');
             }
 
             return await verifySignature(cred, challenge, rpcUrl, recipient, store);
@@ -1663,6 +1673,11 @@ async function fetchPostTimeoutStatus(rpcUrl: string, signature: string): Promis
 
 export declare namespace charge {
     type Parameters = {
+        /**
+         * Accept client-broadcast payments without fee sponsorship. Defaults to false.
+         * A public signature may match multiple challenges, so another caller can claim it first.
+         */
+        acceptPushMode?: boolean;
         /**
          * Currency identifier. "sol" (lowercase) for native SOL, or a
          * base58-encoded SPL token mint address. Defaults to "sol".

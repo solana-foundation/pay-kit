@@ -41,6 +41,7 @@ module PayKitTestHelpers
       c.mpp.realm = overrides[:realm] || "Test"
       c.mpp.challenge_binding_secret = overrides[:mpp_secret] || ("test-secret-" + ("0" * 32))
       c.mpp.expires_in = overrides[:mpp_expires_in] if overrides.key?(:mpp_expires_in)
+      c.mpp.accept_push_mode = overrides[:accept_push_mode] if overrides.key?(:accept_push_mode)
     end
 
     yield

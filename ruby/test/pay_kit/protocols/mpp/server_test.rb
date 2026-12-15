@@ -72,7 +72,7 @@ class ChargeServerTest < Minitest::Test
       challenge: challenge.to_echo,
       payload: {"signature" => valid_signature}
     )
-    verifier = PayKit::Protocols::Mpp::Protocol::Solana::Verifier.new
+    verifier = PayKit::Protocols::Mpp::Protocol::Solana::Verifier.new(accept_push_mode: true)
 
     result = @server.verify_authorization_header(
       credential.to_authorization_header,
@@ -849,6 +849,20 @@ class ChargeHandlerTest < Minitest::Test
     assert_match(/missing transaction or signature/, response.body["message"])
   end
 
+  def test_rejects_a_signature_before_rpc_by_default
+    request = charge_request
+    challenge = handler_challenges.create_challenge(request)
+    credential = PayKit::Protocols::Mpp::Protocol::Core::Credential.new(challenge: challenge.to_echo, payload: {"signature" => valid_signature})
+
+    handler = PayKit::Protocols::Mpp::Server::Charge::Handler.new(
+      challenges: handler_challenges, rpc: Object.new, replay_store: PayKit::Protocols::Mpp::MemoryStore.new
+    )
+    response = handler.handle(credential.to_authorization_header, request)
+
+    assert_equal 402, response.status
+    assert_match(/push-mode credentials are not accepted/i, response.body["message"])
+  end
+
   def test_settles_push_signature_by_fetching_transaction
     request = charge_request
     transaction = Base64.strict_encode64(v0_transaction(
@@ -857,7 +871,7 @@ class ChargeHandlerTest < Minitest::Test
       instructions: [compiled_instruction(2, [0, 1], u32(2) + u64(1000))]
     ))
     rpc = FakeRpc.new(transaction_response: {"meta" => {"err" => nil}, "transaction" => [transaction, "base64"]})
-    handler = handler_with(rpc)
+    handler = handler_with(rpc, accept_push_mode: true)
     challenge = handler_challenges.create_challenge(request)
     credential = PayKit::Protocols::Mpp::Protocol::Core::Credential.new(challenge: challenge.to_echo, payload: {"signature" => valid_signature})
 
@@ -870,7 +884,7 @@ class ChargeHandlerTest < Minitest::Test
   def test_rejects_replayed_signature
     store = PayKit::Protocols::Mpp::MemoryStore.new
     store.put_if_absent(::PayCore::ConsumedSignatures.key(valid_signature), true)
-    handler = handler_with(FakeRpc.new(transaction_response: transaction_response), store: store)
+    handler = handler_with(FakeRpc.new(transaction_response: transaction_response), store: store, accept_push_mode: true)
     request = charge_request
     credential = PayKit::Protocols::Mpp::Protocol::Core::Credential.new(challenge: handler_challenges.create_challenge(request).to_echo, payload: {"signature" => valid_signature})
 
@@ -885,19 +899,19 @@ class ChargeHandlerTest < Minitest::Test
     challenge = handler_challenges.create_challenge(request)
     credential = PayKit::Protocols::Mpp::Protocol::Core::Credential.new(challenge: challenge.to_echo, payload: {"signature" => valid_signature})
 
-    response = handler_with(SequenceRpc.new(responses: [nil]), attempts: 1).handle(credential.to_authorization_header, request)
+    response = handler_with(SequenceRpc.new(responses: [nil]), attempts: 1, accept_push_mode: true).handle(credential.to_authorization_header, request)
     assert_equal 402, response.status
     assert_match(/Timed out fetching transaction/, response.body["message"])
 
-    response = handler_with(SequenceRpc.new(responses: [{"transaction" => ["tx", "base64"]}]), attempts: 1).handle(credential.to_authorization_header, request)
+    response = handler_with(SequenceRpc.new(responses: [{"transaction" => ["tx", "base64"]}]), attempts: 1, accept_push_mode: true).handle(credential.to_authorization_header, request)
     assert_equal 402, response.status
     assert_match(/missing transaction metadata/, response.body["message"])
 
-    response = handler_with(SequenceRpc.new(responses: [{"meta" => {"err" => "boom"}, "transaction" => ["tx", "base64"]}]), attempts: 1).handle(credential.to_authorization_header, request)
+    response = handler_with(SequenceRpc.new(responses: [{"meta" => {"err" => "boom"}, "transaction" => ["tx", "base64"]}]), attempts: 1, accept_push_mode: true).handle(credential.to_authorization_header, request)
     assert_equal 402, response.status
     assert_match(/failed/, response.body["message"])
 
-    response = handler_with(SequenceRpc.new(responses: [{"meta" => {"err" => nil}, "transaction" => []}]), attempts: 1).handle(credential.to_authorization_header, request)
+    response = handler_with(SequenceRpc.new(responses: [{"meta" => {"err" => nil}, "transaction" => []}]), attempts: 1, accept_push_mode: true).handle(credential.to_authorization_header, request)
     assert_equal 402, response.status
     assert_match(/missing base64 transaction/, response.body["message"])
   end
@@ -995,7 +1009,7 @@ class ChargeHandlerTest < Minitest::Test
       challenge: handler_challenges.create_challenge(request, expires: (Time.now.utc + 300).iso8601).to_echo,
       payload: {"signature" => valid_signature}
     ).to_authorization_header
-    response = handler_with(FakeRpc.new, store: store).handle(push, request, now: Time.now.utc + 3600)
+    response = handler_with(FakeRpc.new, store: store, accept_push_mode: true).handle(push, request, now: Time.now.utc + 3600)
     assert_equal 402, response.status
     assert_equal ::PayCore::ErrorCodes::CODE_CHALLENGE_EXPIRED, response.body["code"]
   end
@@ -1178,7 +1192,7 @@ class ChargeHandlerTest < Minitest::Test
       Thread.new do
         # Each thread drives its own handler + RPC but shares the one replay
         # store, so the only serialization point is the store reserve.
-        handler = handler_with(FakeRpc.new(transaction_response: transaction_response), store: shared_store)
+        handler = handler_with(FakeRpc.new(transaction_response: transaction_response), store: shared_store, accept_push_mode: true)
         gate.pop
         results[index] = handler.handle(authorization, request)
       end
@@ -1206,8 +1220,9 @@ class ChargeHandlerTest < Minitest::Test
     @handler_challenges ||= PayKit::Protocols::Mpp::Protocol::Core::ChallengeStore.new(secret_key: "secret", realm: "api")
   end
 
-  def handler_with(rpc, store: PayKit::Protocols::Mpp::MemoryStore.new, attempts: 40)
+  def handler_with(rpc, store: PayKit::Protocols::Mpp::MemoryStore.new, attempts: 40, accept_push_mode: false)
     PayKit::Protocols::Mpp::Server::Charge::Handler.new(
+      verifier: PayKit::Protocols::Mpp::Protocol::Solana::Verifier.new(accept_push_mode: accept_push_mode),
       challenges: handler_challenges,
       rpc: rpc,
       replay_store: store,
