@@ -20,7 +20,7 @@ import {
     serializeSubscriptionAccessCredential,
     solana,
 } from '@solana/mpp/client';
-import { x402Client, x402HTTPClient } from '@x402/core/client';
+import { type BeforePaymentCreationHook, x402Client, x402HTTPClient } from '@x402/core/client';
 import type {
     Network,
     PaymentRequired,
@@ -63,6 +63,8 @@ export type PayKitClientOptions = {
     readonly maxTransactionVersion?: 0 | 1;
     /** Solana cluster used to pin default permissions. Defaults to `mainnet`. */
     readonly network?: SolanaNetwork;
+    /** Called before x402 creates or signs a payment. Return `{ abort: true, reason }` to refuse. */
+    readonly onBeforeX402PaymentCreation?: BeforePaymentCreationHook;
     /** Progress callback, forwarded to the MPP charge/subscription methods. */
     readonly onProgress?: (event: unknown) => void;
     /** Payment permissions. Pass `false` to allow every supported payment. */
@@ -244,6 +246,9 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
         const exactV1 = new ExactSvmSchemeV1(options.signer, svm);
         for (const v1Network of X402_V1_NETWORKS) client.registerV1(v1Network as Network, exactV1);
         client.registerExtension(paymentIdentifierExtension);
+        if (options.onBeforeX402PaymentCreation) {
+            client.onBeforePaymentCreation(options.onBeforeX402PaymentCreation);
+        }
         http = new x402HTTPClient(client);
     }
 
