@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
   # Path filter: a PR that touches none of these skips the jobs below
   # (skipped jobs satisfy required checks); pushes and calls run them all.

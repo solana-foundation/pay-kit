@@ -14,6 +14,9 @@ on:
       - '.github/workflows/ios-demo.yml'
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
   build-ios-demo:
     name: demo
