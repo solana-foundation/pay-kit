@@ -314,8 +314,11 @@ def _usage_challenge(
 PAYMENT_HEADERS: tuple[str, ...] = (
     "www-authenticate",
     "payment-receipt",
+    "payment-required",
+    "payment-response",
     "x-payment-required",
     "x-payment-response",
+    "x-payment-settlement-signature",
 )
 
 
