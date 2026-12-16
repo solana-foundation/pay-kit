@@ -26,6 +26,8 @@ class PayKitGateTest < Minitest::Test
     PayKitTestHelpers.with_config do
       gate = build(:report, amount: usd("0.10"))
       assert_equal "0.10", gate.total.amount
+      assert_empty gate.fee_within
+      assert_empty gate.fee_on_top
     end
   end
 
@@ -34,11 +36,14 @@ class PayKitGateTest < Minitest::Test
       gate = build(:sale,
         amount: usd("10.00"),
         pay_to: SELLER,
-        fee_within: {PLATFORM => usd("0.30")})
+        fee_within: {PLATFORM => usd("0.30"), GATEWAY => usd("0.20")})
 
+      assert_equal [PLATFORM, GATEWAY], gate.fee_within.map(&:recipient)
+      assert_predicate gate.fee_within, :frozen?
       assert_equal "10.00", gate.total.amount
-      assert_equal "9.7", gate.payout(to: SELLER).amount
+      assert_equal "9.5", gate.payout(to: SELLER).amount
       assert_equal "0.30", gate.payout(to: PLATFORM).amount
+      assert_equal "0.20", gate.payout(to: GATEWAY).amount
     end
   end
 
@@ -47,11 +52,14 @@ class PayKitGateTest < Minitest::Test
       gate = build(:ticket,
         amount: usd("10.00"),
         pay_to: SELLER,
-        fee_on_top: {PLATFORM => usd("0.50")})
+        fee_on_top: {GATEWAY => usd("0.10"), PLATFORM => usd("0.50")})
 
-      assert_equal "10.5", gate.total.amount
+      assert_equal [GATEWAY, PLATFORM], gate.fee_on_top.map(&:recipient)
+      assert_predicate gate.fee_on_top, :frozen?
+      assert_equal "10.6", gate.total.amount
       assert_equal "10.00", gate.payout(to: SELLER).amount
       assert_equal "0.50", gate.payout(to: PLATFORM).amount
+      assert_equal "0.10", gate.payout(to: GATEWAY).amount
     end
   end
 
@@ -63,6 +71,8 @@ class PayKitGateTest < Minitest::Test
         fee_within: {PLATFORM => usd("3.00")},
         fee_on_top: {GATEWAY => usd("0.50")})
 
+      assert_equal [PLATFORM], gate.fee_within.map(&:recipient)
+      assert_equal [GATEWAY], gate.fee_on_top.map(&:recipient)
       assert_equal "100.5", gate.total.amount
       assert_equal "97", gate.payout(to: SELLER).amount
       assert_equal "3.00", gate.payout(to: PLATFORM).amount

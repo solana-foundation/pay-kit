@@ -273,7 +273,9 @@ end
 ## Gate DSL
 
 Each gate is a frozen value object with an amount, an ordered list of
-accepted protocols, and zero or more named fees.
+accepted protocols, and zero or more named fees. `gate.fee_within` and
+`gate.fee_on_top` return the `PayKit::Fee` entries of each kind in
+declaration order. Each entry has a `recipient` and a `price`.
 
 ```ruby
 class Pricing < PayKit::Pricing
