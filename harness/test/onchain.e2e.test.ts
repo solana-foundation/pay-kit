@@ -22,7 +22,7 @@ import { ClientPermissions, createPayKitClient } from "@solana/pay-kit/client";
 import express, { type Request, type Response } from "express";
 import type { Server } from "node:http";
 import crypto from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
   startOnchainSurfnet,
@@ -31,6 +31,7 @@ import {
   USDC_MINT,
   type OnchainSurfnet,
 } from "../src/onchain/surfnet.js";
+import { withSimulationDiagnostics } from "../src/onchain/simulation-diagnostics.js";
 
 const RUN = process.env.HARNESS_ONCHAIN === "1";
 const PRICE_PER_TOKEN = 100n;
@@ -147,10 +148,14 @@ describe.skipIf(!RUN)("on-chain settlement (mainnet fork, real program)", () => 
     operator = await generateKeyPairSigner();
     net.fundSol(operator.address, 5_000_000_000); // fees + ATA rent
     net.fundUsdc(operator.address, 0); // pre-create payee ATA
+    vi.stubGlobal("fetch", withSimulationDiagnostics(net.rpcUrl, fetch, failure => {
+      console.error("[surfnet] simulateTransaction failed", JSON.stringify(failure));
+    }));
     await startServer();
   }, 60_000);
 
   afterAll(() => {
+    vi.unstubAllGlobals();
     server?.close();
     net?.stop();
   });
