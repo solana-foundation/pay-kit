@@ -27,6 +27,7 @@ import {
     resolveChannelDeployment,
     sameChannelHooks,
 } from '../shared/channel-hooks.js';
+import { parseRfc3339 } from '../shared/rfc3339.js';
 import type {
     CommitReceipt,
     MeteringDirective,
@@ -484,7 +485,7 @@ function resolveSessionConfig(parameters: session.Parameters): ResolvedSessionCo
 
 function assertChallengeOpenNotExpired(expires: string | undefined): void {
     if (expires === undefined) return;
-    const expiresAt = Date.parse(expires);
+    const expiresAt = parseRfc3339(expires);
     if (Number.isNaN(expiresAt)) throw new Error('challenge expires must be an RFC3339 timestamp');
     if (expiresAt <= Date.now()) throw new Error(`challenge expired at ${expires}`);
 }
