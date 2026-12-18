@@ -1,9 +1,6 @@
 import { getBase58Decoder } from '@solana/kit';
 
-import {
-    selectSolanaSessionChallengeFromResponse,
-    type SelectSolanaSessionChallengeOptions,
-} from './ChallengeSelection.js';
+import { findOfferedSolanaSessionChallenge, type SelectSolanaSessionChallengeOptions } from './ChallengeSelection.js';
 import {
     ActiveSession,
     type AmountLike,
@@ -186,6 +183,11 @@ export class SessionFetchClient {
     /**
      * Fetches a resource, automatically opening a session when a Solana session
      * 402 challenge is returned.
+     *
+     * A 402 that offers no Solana session (no `Payment` challenge, or only
+     * other methods and intents) is returned as is, body unread, so the caller
+     * can handle it like any other fetch response. A malformed `Payment`
+     * challenge or malformed Solana session terms throw.
      */
     async fetchWithSession(input: FetchInput, init?: FetchInit): Promise<Response> {
         this.throwCommitFailure();
@@ -195,7 +197,7 @@ export class SessionFetchClient {
             return response;
         }
 
-        const challenge = selectSolanaSessionChallengeFromResponse(response, this.#selectChallengeOptions);
+        const challenge = findOfferedSolanaSessionChallenge(response, this.#selectChallengeOptions);
         if (!challenge) {
             return response;
         }
