@@ -20,6 +20,7 @@ import {
     type SignedVoucher,
     USDC,
 } from '../client/index.js';
+import { splitPaymentChallenges } from '../client/ChallengeSelection.js';
 
 type FetchInit = Parameters<typeof globalThis.fetch>[1];
 
@@ -273,6 +274,119 @@ describe('SessionFetchClient watermark isolation', () => {
         await expect(client.commitCumulative(75)).rejects.toThrow('session commit returned 500');
         await expect(client.commitCumulative(75)).resolves.toMatchObject({ amount: '75', cumulative: '75' });
         expect(sessions[0]!.cumulative).toBe(75n);
+    });
+});
+
+describe('SessionFetchClient 402 responses without a Solana session offer', () => {
+    /** A client whose fetch always answers with a 402 carrying `headers`. */
+    function clientAnswering(headers: Record<string, string>) {
+        const responses: Response[] = [];
+        const sessions: ActiveSession[] = [];
+        const client = createSessionFetch({
+            fetch: async () => {
+                const response = new Response('payment required', { headers, status: 402 });
+                responses.push(response);
+                return response;
+            },
+            opener: makeOpener(sessions),
+        });
+        return { client, responses, sessions };
+    }
+
+    test.each([
+        ['no WWW-Authenticate header', {}],
+        ['an x402-only Payment-Required header', { 'Payment-Required': 'eyJ4NDAyVmVyc2lvbiI6Mn0=' }],
+        ['another authentication scheme', { 'WWW-Authenticate': 'Bearer realm="api"' }],
+        ['the word Payment inside a quoted realm', { 'WWW-Authenticate': 'Basic realm="a, Payment api"' }],
+        ['an auth-param named payment', { 'WWW-Authenticate': 'Bearer realm="api", payment = "none"' }],
+        [
+            'a Payment challenge for another method',
+            {
+                'WWW-Authenticate': Challenge.serialize({
+                    ...sessionChallenge(),
+                    intent: 'charge',
+                    method: 'tempo',
+                }),
+            },
+        ],
+    ])('returns the original response for %s', async (_name, headers) => {
+        const { client, responses, sessions } = clientAnswering(headers);
+
+        const response = await client.fetch('https://api.test/v1/work');
+
+        expect(responses).toHaveLength(1);
+        expect(response).toBe(responses[0]);
+        expect(response.bodyUsed).toBe(false);
+        expect(sessions).toHaveLength(0);
+        expect(client.open).toBeUndefined();
+    });
+
+    test.each([
+        ['after a Bearer challenge', 'Bearer realm="api", '],
+        ['after a realm that quotes the word Payment', 'Basic realm="a, Payment api", '],
+    ])('still opens a Solana session offered %s', async (_name, prefix) => {
+        const sessions: ActiveSession[] = [];
+        const client = createSessionFetch({
+            fetch: async (_input, init) => {
+                if (new Headers(init?.headers).has('authorization')) {
+                    return new Response('ok', { status: 200 });
+                }
+                return new Response(null, {
+                    headers: { 'WWW-Authenticate': prefix + Challenge.serialize(sessionChallenge()) },
+                    status: 402,
+                });
+            },
+            opener: makeOpener(sessions),
+        });
+
+        const response = await client.fetch('https://api.test/v1/work');
+
+        expect(response.status).toBe(200);
+        expect(sessions).toHaveLength(1);
+        expect(client.open?.challenge.id).toBe('session-fetch-test');
+    });
+
+    test('throws on a malformed Payment challenge', async () => {
+        const { client, sessions } = clientAnswering({ 'WWW-Authenticate': 'Payment id="broken", realm="test"' });
+
+        await expect(client.fetch('https://api.test/v1/work')).rejects.toThrow('Missing request parameter.');
+        expect(sessions).toHaveLength(0);
+    });
+
+    test('throws on a bare Payment scheme with no parameters', async () => {
+        const { client } = clientAnswering({ 'WWW-Authenticate': 'Bearer realm="api", Payment' });
+
+        await expect(client.fetch('https://api.test/v1/work')).rejects.toThrow('Missing Payment scheme.');
+    });
+
+    test('throws on malformed Solana session terms', async () => {
+        const challenge = sessionChallenge();
+        const { client, sessions } = clientAnswering({
+            'WWW-Authenticate': Challenge.serialize({
+                ...challenge,
+                request: { ...challenge.request, recipient: 42 },
+            }),
+        });
+
+        await expect(client.fetch('https://api.test/v1/work')).rejects.toThrow(
+            'Invalid Solana session challenge request',
+        );
+        expect(sessions).toHaveLength(0);
+    });
+});
+
+describe('splitPaymentChallenges', () => {
+    test('returns one segment per Payment challenge, whatever the scheme case', () => {
+        const first = Challenge.serialize(sessionChallenge());
+        const second = first.replace(/^Payment/, 'payment');
+
+        expect(splitPaymentChallenges(`Bearer realm="api", ${first}, ${second}`)).toEqual([first, second]);
+    });
+
+    test('ignores quoted text, escaped quotes and longer tokens', () => {
+        expect(splitPaymentChallenges('Basic realm="a \\", Payment api"')).toEqual([]);
+        expect(splitPaymentChallenges('PaymentRequired realm="api"')).toEqual([]);
+        expect(splitPaymentChallenges('')).toEqual([]);
     });
 });
 
