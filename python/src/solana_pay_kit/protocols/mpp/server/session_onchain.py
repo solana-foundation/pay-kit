@@ -77,6 +77,7 @@ __all__ = [
     "verify_open_tx",
     "new_open_tx_verifier",
     "new_top_up_tx_verifier",
+    "top_up_replay_key",
     "confirm_transaction_signature",
     "is_placeholder_signature",
 ]
@@ -246,6 +247,26 @@ def top_up_transaction_signature(transaction_b64: str) -> str | None:
     if not signatures:
         return None
     return str(signatures[0])
+
+
+async def top_up_replay_key(payload: TopUpPayload, state: ChannelState, config: OpenVerifierConfig) -> str | None:
+    """The exactly-once crediting key of a top-up: the id of the transaction
+    that is broadcast.
+
+    A sponsored top-up arrives with the sponsor's slot 0 empty, so its id
+    exists only after the server verifies and co-signs it; keying on the
+    client's empty slot would make every later sponsored top-up look like a
+    replay of the first. ``None`` for an undecodable payload, which the
+    mandatory verifier refuses before any state changes.
+    """
+    client_signature = top_up_transaction_signature(payload.transaction)
+    if client_signature is None or client_signature != str(Signature.default()):
+        return client_signature
+    prepared = await prepare_topup_transaction(payload, state, config)
+    landed = str(prepared.signatures[0])
+    if landed == str(Signature.default()):
+        raise PaymentError("top-up transaction id is missing after co-signing", code="invalid-payload")
+    return landed
 
 
 def _verify_signers(raw: bytes, what: str, *, unsigned: Pubkey | None = None) -> None:

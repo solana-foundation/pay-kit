@@ -35,6 +35,7 @@ from solana_pay_kit._paycore.channel_hooks import (
     ChannelVersion,
     resolve_channel_deployment,
 )
+from solana_pay_kit._paycore.errors import PaymentError
 from solana_pay_kit._paycore.mints import resolve_stablecoin_mint
 from solana_pay_kit._paycore.paymentchannels import (
     OPEN_SLOT_WINDOW,
@@ -1080,14 +1081,17 @@ class SessionServer:
         """Verify and apply a top-up while holding its channel lock."""
         # Refuse before anything is broadcast: a top-up to a closing channel
         # would lock funds the close no longer accounts for.
-        await self.topup_channel(payload)
+        state = await self.topup_channel(payload)
         additional_amount = _parse_additional_amount(payload.additional_amount)
 
         channel_id = payload.channel_id
 
-        from solana_pay_kit.protocols.mpp.server.session_onchain import top_up_transaction_signature
+        from solana_pay_kit.protocols.mpp.server.session_onchain import top_up_replay_key
 
-        topup_signature = top_up_transaction_signature(payload.transaction)
+        try:
+            topup_signature = await top_up_replay_key(payload, state, self._config)
+        except PaymentError as exc:
+            raise _wrap("top-up tx verification failed", exc) from exc
         if topup_signature is not None:
             existing = await self._store.get_channel(channel_id)
             if existing is not None and topup_signature in existing.processed_topup_signatures:
