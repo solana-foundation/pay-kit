@@ -717,9 +717,10 @@ record this gap. Rust, Python and the refreshed TypeScript dependency pass.
 `scheme_exact_svm.md` §5.1 says, "Every split shares the top-level asset;
 a split MUST NOT name a different mint." Canonical `@x402/svm` 2.32.0,
 `exact/splits.ts:parsePaymentLegs`, ignores an entry's `asset` field. The
-shared `x402-split-build-other-mint-reject` case accepts in TypeScript and
-rejects in Rust and Python. The actual TypeScript transaction still uses the
-top-level asset, but it signs terms it should refuse.
+shared `x402-split-build-other-mint-reject` case rejects in Rust, Python and
+TypeScript. pay-kit's TypeScript client no longer relies on the package for
+this check: its own exact scheme (`src/client/x402-exact-svm.ts`) refuses a
+split naming another asset before any RPC work or signing.
 
 
 ## exact-split-sdk-gaps
@@ -746,15 +747,18 @@ Section 5.4 requires creation for a marked recipient unless the client has
 confirmed its ATA exists. A prefunded System Program account at the derived
 address is not an initialized token account. Rust and Python inspect the
 account program, base state, mint and recipient before omitting creation.
-The shared initialized-account control passes in TypeScript, Go and Swift,
-but their prefunded-account case omits the required creation. Canonical
-`@x402/svm` 2.32.0 checks only non-null account existence; Go and Swift ignore
-the primary creation flag. Their exact failing case remains explicit.
+TypeScript does the same in pay-kit's own exact scheme, since canonical
+`@x402/svm` 2.33.0 (`exact/client/scheme.ts`, `accountExists`) checks only
+non-null account existence. The shared initialized-account control passes in
+Go and Swift, but their prefunded-account case omits the required creation:
+they ignore the primary creation flag. Their exact failing case remains
+explicit.
 
 Cross-verification also records the static-adapter boundary. A failed build
 judgment expects rejection, but the prefunded account's missing creation
 is caught by token-program execution, not static transfer matching. All
 offline verifiers accept those otherwise matching transfers. These cells
 record missing simulation coverage, not an extra static-check requirement
-on sponsors. Go, Ruby, PHP and Lua additionally reject valid Rust/Python
-builds because they do not support the authorized creation instruction.
+on sponsors. Go, Ruby, PHP and Lua additionally reject valid Rust, Python
+and TypeScript builds because they do not support the authorized creation
+instruction.
