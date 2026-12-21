@@ -30,9 +30,22 @@ type openedSession struct {
 	payer     solana.PrivateKey
 	params    paymentchannels.OpenChannelParams
 	fake      *testutil.FakeRPC
+	action    intents.SessionAction
 }
 
 func newOpenedSession(t *testing.T) openedSession {
+	t.Helper()
+	opened := newPendingOpen(t)
+	if _, err := opened.session.VerifyCredential(context.Background(), credentialFor(t, opened.challenge, opened.action), ""); err != nil {
+		t.Fatalf("verify open: %v", err)
+	}
+	return opened
+}
+
+// newPendingOpen is newOpenedSession before the open credential is
+// verified: the client built and signed it and the fake cluster holds the
+// channel account it creates.
+func newPendingOpen(t *testing.T) openedSession {
 	t.Helper()
 	ctx := context.Background()
 	fake := testutil.NewFakeRPC()
@@ -61,12 +74,9 @@ func newOpenedSession(t *testing.T) openedSession {
 		Salt: uint64(open.Salt), OpenSlot: uint64(open.OpenSlot), Deposit: 1000, GracePeriod: open.GracePeriodSeconds,
 	}
 	fake.Accounts[open.ChannelID] = channelAccount(t, params)
-	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, opened.Action), ""); err != nil {
-		t.Fatalf("verify open: %v", err)
-	}
 	return openedSession{
 		session: session, challenge: challenge, client: opened.Session, channelID: open.ChannelID,
-		open: opened.Open, payer: payer, params: params, fake: fake,
+		open: opened.Open, payer: payer, params: params, fake: fake, action: opened.Action,
 	}
 }
 
