@@ -75,7 +75,7 @@ type Vector struct {
 	// it is opaque to this runner and passed through unread.
 	Expect json.RawMessage `json:"expect"`
 	// RawInput is the input object as received, for intents whose inputs
-	// are read by their own runner (x402-batch-settlement).
+	// are read by their own runner (x402-batch-settlement, x402-upto).
 	RawInput json.RawMessage `json:"-"`
 }
 
@@ -480,7 +480,7 @@ func main() {
 
 // claimedIntents are the intents this runner implements; pkc checks them against
 // harness/expectations/go.toml.
-var claimedIntents = []string{"charge", "x402-exact", "session", "subscription", batchIntent}
+var claimedIntents = []string{"charge", "x402-exact", "session", "subscription", batchIntent, "x402-upto"}
 
 // serve speaks testee ABI v2 (harness/README.md): newline JSON
 // {id, op, input} in, {id, ok, result | error} out, one long-lived process.
@@ -560,6 +560,9 @@ func runVector(vector Vector) RunnerResult {
 	}
 	if vector.Intent == "subscription" {
 		return runSubscription(vector)
+	}
+	if vector.Intent == "x402-upto" {
+		return runX402Upto(vector)
 	}
 	if vector.Intent == "session" && vector.Mode == "verify-transaction" {
 		if vector.Input.SessionVoucherVerify == nil {

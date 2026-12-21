@@ -255,34 +255,6 @@ TypeScript through the vendored `@x402/svm` 2.28.0 upto facilitator's
 read-only `verify` (pay-kit's `X402Upto.verifyOpen` calls `settle`, which
 broadcasts).
 
-## go-upto-client-expires-beyond-timeout
-
-**Cases:** `interop/x402-upto-basic/go/rust`, `interop/x402-upto-zero-actual/go/rust`
-**SDKs:** go
-
-scheme_upto_svm.md Phase 3 step 7: “Reject when maxTimeoutSeconds or remaining
-expiresAt - now exceeds the facilitator's maxChannelLifetimeSecs, or when
-expiresAt is later than now + maxTimeoutSeconds (plus clock skew).” The Go
-upto client adapter passes `time.Now().Add(time.Hour)` as `expiresAt`
-(`harness/go-client/main.go:168`) whatever the challenge's
-`maxTimeoutSeconds` (300 in the scenario), so the Rust server refuses it
-with `invalid_upto_svm_payload_expires_at_mismatch`. The Python, Swift and
-Kotlin adapters use `now + maxTimeoutSeconds`.
-
-## go-upto-server-memo-suffix-refused
-
-**Case:** `interop/x402-upto-basic/rust/go`
-**SDKs:** go
-
-The acceptance policy allows “An optional suffix of at most four
-instructions, each invoking either Lighthouse ... or SPL Memo”, and “Clients
-MUST include a Memo instruction containing either the value of extra.memo
-(when present) or a random nonce”. `validateUptoOpenInstruction`
-(`go/protocols/x402/upto.go:795`) requires the open to be the only
-instruction, so a spec-conforming client open on an unbound route (the Rust
-client's random-nonce Memo) is refused.
-
-
 **SDKs:** typescript
 
 ## txv1-go
