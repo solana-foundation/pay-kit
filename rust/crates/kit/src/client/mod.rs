@@ -6,6 +6,12 @@
 //! the first permitted option, and retries the request once. Permission checks
 //! happen before transaction construction and wallet invocation.
 //!
+//! When a server offers both protocols, offers are tried in the order given to
+//! [`PayKitClientBuilder::accept`](crate::client::PayKitClientBuilder::accept),
+//! x402 first by default: an MPP offer is signed only when no x402 offer is
+//! permitted. Nothing is paid over a second protocol once a credential was
+//! sent.
+//!
 //! # Defaults
 //!
 //! Unless replaced on [`PayKitClientBuilder`](crate::client::PayKitClientBuilder), permissions allow known PayKit
@@ -44,7 +50,7 @@
 //!         .signer(signer)
 //!         .rpc_url("https://api.mainnet-beta.solana.com")
 //!         .network(SolanaNetwork::Mainnet)
-//!         .accept([ClientProtocol::Mpp, ClientProtocol::X402])
+//!         .accept([ClientProtocol::X402, ClientProtocol::Mpp])
 //!         .permissions(permissions)
 //!         .build()?;
 //!
@@ -59,7 +65,7 @@
 
 mod permissions;
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 use reqwest::{header::HeaderValue, Method, Request, Response, Url};
 use serde::Serialize;
@@ -87,6 +93,9 @@ pub use permissions::{
 };
 
 /// Payment protocols the high-level client can answer automatically.
+///
+/// The client's preference between them is the order passed to
+/// [`PayKitClientBuilder::accept`], not the order of this enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ClientProtocol {
     /// Machine Payments Protocol `charge` challenges.
@@ -106,8 +115,14 @@ struct PayKitClientInner {
     signer: Arc<dyn TransactionSigner>,
     rpc_url: String,
     permissions: ClientPermissions,
-    protocols: BTreeSet<ClientProtocol>,
+    /// Accepted protocols in preference order, each at most once.
+    protocols: Vec<ClientProtocol>,
 }
+
+/// The protocols a client answers when [`PayKitClientBuilder::accept`] is not
+/// called, in preference order (docs/paykit-interface.md: "order is the
+/// advertised preference order").
+const DEFAULT_ACCEPT: [ClientProtocol; 2] = [ClientProtocol::X402, ClientProtocol::Mpp];
 
 impl PayKitClient {
     /// Start a client builder.
@@ -220,30 +235,36 @@ impl PayKitClient {
         body: Option<&str>,
         origin: &str,
     ) -> (Vec<PaymentOffer>, Vec<PermissionRejection>) {
+        // Offers are collected in preference order, so the first permitted
+        // one belongs to the most preferred protocol that can be paid.
         let mut offers = Vec::new();
         let mut rejections = Vec::new();
-        if self.inner.protocols.contains(&ClientProtocol::Mpp) {
-            let values = headers
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case(WWW_AUTHENTICATE_HEADER))
-                .map(|(_, value)| value.as_str());
-            for challenge in parse_www_authenticate_all(values)
-                .into_iter()
-                .filter_map(Result::ok)
-            {
-                match PaymentOffer::from_mpp(challenge, origin) {
-                    Ok(Some(offer)) => offers.push(offer),
-                    Ok(None) => {}
-                    Err(rejection) => rejections.push(rejection),
+        for protocol in &self.inner.protocols {
+            match protocol {
+                ClientProtocol::Mpp => {
+                    let values = headers
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case(WWW_AUTHENTICATE_HEADER))
+                        .map(|(_, value)| value.as_str());
+                    for challenge in parse_www_authenticate_all(values)
+                        .into_iter()
+                        .filter_map(Result::ok)
+                    {
+                        match PaymentOffer::from_mpp(challenge, origin) {
+                            Ok(Some(offer)) => offers.push(offer),
+                            Ok(None) => {}
+                            Err(rejection) => rejections.push(rejection),
+                        }
+                    }
                 }
-            }
-        }
-        if self.inner.protocols.contains(&ClientProtocol::X402) {
-            for requirement in parse_x402_accepts(headers, body) {
-                match PaymentOffer::from_x402(requirement, origin) {
-                    Ok(Some(offer)) => offers.push(offer),
-                    Ok(None) => {}
-                    Err(rejection) => rejections.push(rejection),
+                ClientProtocol::X402 => {
+                    for requirement in parse_x402_accepts(headers, body) {
+                        match PaymentOffer::from_x402(requirement, origin) {
+                            Ok(Some(offer)) => offers.push(offer),
+                            Ok(None) => {}
+                            Err(rejection) => rejections.push(rejection),
+                        }
+                    }
                 }
             }
         }
@@ -321,7 +342,7 @@ pub struct PayKitClientBuilder {
     rpc_url: Option<String>,
     permissions: Option<ClientPermissions>,
     network: Option<SolanaNetwork>,
-    protocols: Option<BTreeSet<ClientProtocol>>,
+    protocols: Option<Vec<ClientProtocol>>,
 }
 
 impl PayKitClientBuilder {
@@ -358,7 +379,13 @@ impl PayKitClientBuilder {
         self
     }
 
-    /// Restrict which payment protocols this client may answer.
+    /// Set the payment protocols this client may answer, in preference order.
+    ///
+    /// When a server offers more than one, the client pays the first protocol
+    /// whose offer is permitted and tries the next only when none of the
+    /// earlier one's offers is. Defaults to `[X402, Mpp]`; pass
+    /// `[ClientProtocol::Mpp, ClientProtocol::X402]` to prefer MPP. Each
+    /// protocol may appear once; [`Self::build`] rejects a repeat.
     pub fn accept(mut self, protocols: impl IntoIterator<Item = ClientProtocol>) -> Self {
         self.protocols = Some(protocols.into_iter().collect());
         self
@@ -387,12 +414,16 @@ impl PayKitClientBuilder {
                 .build()
                 .expect("default client permissions are valid")
         });
-        let protocols = self
-            .protocols
-            .unwrap_or_else(|| BTreeSet::from([ClientProtocol::Mpp, ClientProtocol::X402]));
+        let protocols = self.protocols.unwrap_or_else(|| DEFAULT_ACCEPT.to_vec());
         if protocols.is_empty() {
             return Err(ClientBuildError::NoAcceptedProtocols);
         }
+        for (index, protocol) in protocols.iter().enumerate() {
+            if protocols[..index].contains(protocol) {
+                return Err(ClientBuildError::RepeatedProtocol(*protocol));
+            }
+        }
+        debug_assert!(protocols.len() <= DEFAULT_ACCEPT.len());
         // The redirect policy is not caller-configurable: it is applied last
         // so it overrides whatever the supplied builder set.
         let http = self
@@ -757,6 +788,9 @@ pub enum ClientBuildError {
     /// The accepted-protocol set was explicitly configured as empty.
     #[error("PayKitClient must accept at least one payment protocol")]
     NoAcceptedProtocols,
+    /// A protocol was listed more than once in the accepted preference order.
+    #[error("PayKitClient accepts {0:?} more than once")]
+    RepeatedProtocol(ClientProtocol),
     /// The underlying HTTP client could not be built.
     #[error("PayKitClient HTTP client is invalid: {0}")]
     HttpClient(#[source] reqwest::Error),
@@ -852,6 +886,16 @@ mod tests {
         mpp: String,
         x402: String,
         saw_x402_payment: Arc<AtomicBool>,
+        saw_mpp_payment: Arc<AtomicBool>,
+    }
+
+    /// A server offering an MPP charge and an x402 `exact` payment for one
+    /// resource, recording which rail paid.
+    struct DualServer {
+        url: String,
+        saw_x402_payment: Arc<AtomicBool>,
+        saw_mpp_payment: Arc<AtomicBool>,
+        task: tokio::task::JoinHandle<()>,
     }
 
     async fn paid_resource(
@@ -1107,8 +1151,18 @@ mod tests {
         State(state): State<DualChallengeState>,
         headers: HeaderMap,
     ) -> impl IntoResponse {
-        if headers.contains_key("payment-signature") {
+        let x402_paid = headers.contains_key("payment-signature");
+        let mpp_paid = headers.contains_key(reqwest::header::AUTHORIZATION);
+        assert!(
+            !(x402_paid && mpp_paid),
+            "a paid retry carries one credential"
+        );
+        if x402_paid {
             state.saw_x402_payment.store(true, Ordering::SeqCst);
+            return (StatusCode::OK, "paid").into_response();
+        }
+        if mpp_paid {
+            state.saw_mpp_payment.store(true, Ordering::SeqCst);
             return (StatusCode::OK, "paid").into_response();
         }
         (
@@ -1122,11 +1176,17 @@ mod tests {
             .into_response()
     }
 
+    /// MPP over the default USD 1.00 cap (denied), x402 under it.
     async fn dual_challenge_server(
         recipient: Pubkey,
     ) -> (String, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let server = dual_server(2_000_000, 500_000, recipient).await;
+        (server.url, server.saw_x402_payment, server.task)
+    }
+
+    async fn dual_server(mpp_amount: u64, x402_amount: u64, recipient: Pubkey) -> DualServer {
         let mpp_request = ChargeRequest {
-            amount: "2000000".to_string(),
+            amount: mpp_amount.to_string(),
             currency: "USDC".to_string(),
             recipient: Some(recipient.to_string()),
             method_details: Some(
@@ -1155,7 +1215,7 @@ mod tests {
             "accepts": [{
                 "scheme": "exact",
                 "network": SOLANA_MAINNET,
-                "amount": "500000",
+                "amount": x402_amount.to_string(),
                 "asset": USDC_MAINNET,
                 "payTo": recipient.to_string(),
                 "maxTimeoutSeconds": 300,
@@ -1169,19 +1229,26 @@ mod tests {
         let x402 = base64::engine::general_purpose::STANDARD
             .encode(serde_json::to_vec(&envelope).unwrap());
         let saw_x402_payment = Arc::new(AtomicBool::new(false));
+        let saw_mpp_payment = Arc::new(AtomicBool::new(false));
         let app = Router::new()
             .route("/report", get(dual_paid_resource))
             .with_state(DualChallengeState {
                 mpp,
                 x402,
                 saw_x402_payment: saw_x402_payment.clone(),
+                saw_mpp_payment: saw_mpp_payment.clone(),
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{address}/report"), saw_x402_payment, task)
+        DualServer {
+            url: format!("http://{address}/report"),
+            saw_x402_payment,
+            saw_mpp_payment,
+            task,
+        }
     }
 
     fn test_signer() -> MemorySigner {
@@ -1450,6 +1517,7 @@ mod tests {
         let client = PayKitClient::builder()
             .signer(signer)
             .rpc_url(live_rpc().await)
+            .accept([ClientProtocol::Mpp, ClientProtocol::X402])
             .build()
             .unwrap();
 
@@ -1457,6 +1525,108 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert!(saw_x402_payment.load(Ordering::SeqCst));
         task.abort();
+    }
+
+    /// Which rail paid a [`DualServer`] request; panics unless exactly one did.
+    fn paid_rail(server: &DualServer) -> ClientProtocol {
+        let x402 = server.saw_x402_payment.load(Ordering::SeqCst);
+        let mpp = server.saw_mpp_payment.load(Ordering::SeqCst);
+        assert!(x402 != mpp, "exactly one rail pays: x402={x402} mpp={mpp}");
+        if x402 {
+            ClientProtocol::X402
+        } else {
+            ClientProtocol::Mpp
+        }
+    }
+
+    #[tokio::test]
+    async fn default_client_pays_over_x402_when_both_are_permitted() {
+        let server = dual_server(500_000, 500_000, Pubkey::new_unique()).await;
+        let client = PayKitClient::builder()
+            .signer(test_signer())
+            .rpc_url(live_rpc().await)
+            .build()
+            .unwrap();
+
+        let response = client.get(&server.url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(paid_rail(&server), ClientProtocol::X402);
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn denied_x402_offer_falls_back_to_permitted_mpp_offer() {
+        // x402 over the default USD 1.00 cap, MPP under it.
+        let server = dual_server(500_000, 2_000_000, Pubkey::new_unique()).await;
+        let client = PayKitClient::builder()
+            .signer(test_signer())
+            .rpc_url(live_rpc().await)
+            .build()
+            .unwrap();
+
+        let response = client.get(&server.url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(paid_rail(&server), ClientProtocol::Mpp);
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn accept_order_puts_mpp_first() {
+        let server = dual_server(500_000, 500_000, Pubkey::new_unique()).await;
+        let client = PayKitClient::builder()
+            .signer(test_signer())
+            .rpc_url(live_rpc().await)
+            .accept([ClientProtocol::Mpp, ClientProtocol::X402])
+            .build()
+            .unwrap();
+
+        let response = client.get(&server.url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(paid_rail(&server), ClientProtocol::Mpp);
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn default_client_pays_the_only_offered_protocol() {
+        let rpc_url = live_rpc().await;
+        let client = PayKitClient::builder()
+            .signer(test_signer())
+            .rpc_url(rpc_url)
+            .build()
+            .unwrap();
+
+        let (url, saw_mpp_payment, task) =
+            mpp_challenge_server(500_000, Pubkey::new_unique()).await;
+        assert_eq!(
+            client.get(url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(saw_mpp_payment.load(Ordering::SeqCst));
+        task.abort();
+
+        let (url, saw_x402_payment, task) = challenge_server(500_000, Pubkey::new_unique()).await;
+        assert_eq!(
+            client.get(url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(saw_x402_payment.load(Ordering::SeqCst));
+        task.abort();
+    }
+
+    #[test]
+    fn client_builder_rejects_a_repeated_protocol() {
+        assert!(matches!(
+            PayKitClient::builder()
+                .signer(test_signer())
+                .rpc_url("http://localhost:8899")
+                .accept([
+                    ClientProtocol::X402,
+                    ClientProtocol::Mpp,
+                    ClientProtocol::X402
+                ])
+                .build(),
+            Err(ClientBuildError::RepeatedProtocol(ClientProtocol::X402))
+        ));
     }
 
     #[tokio::test]
@@ -2174,6 +2344,7 @@ mod tests {
                     mpp,
                     x402,
                     saw_x402_payment: saw_x402_payment.clone(),
+                    saw_mpp_payment: Arc::new(AtomicBool::new(false)),
                 }),
         )
         .await;
