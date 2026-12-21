@@ -418,3 +418,72 @@ func TestRequestClosePolicy(t *testing.T) {
 		t.Errorf("unadvertised version keeps its own code: %v", err)
 	}
 }
+
+func (k *setupKit) signV1(t *testing.T, instructions []solana.Instruction, config txv1.Config) string {
+	t.Helper()
+	tx, err := txv1.BuildPartiallySigned(txv1.V1, k.terms.FeePayer, instructions, solana.Hash{}, config, k.w.payer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(tx.Bytes())
+}
+
+func TestSetupPolicyBoundsVersionOneHeaders(t *testing.T) {
+	k := newSetupKit(t)
+	expected := k.expectations()
+	expected.AcceptedVersions = []txv1.Version{txv1.V0, txv1.V1}
+	limit, loaded := uint32(200_000), uint32(txv1.MaxLoadedAccountsDataSizeBytes)
+	valid := txv1.Config{ComputeUnitLimit: &limit, LoadedAccountsDataSizeLimit: &loaded}
+	if _, err := ValidateSetupTransaction(k.signV1(t, k.openSet(t), valid), SetupOpen, expected, setupDeposit, &k.slot); err != nil {
+		t.Fatalf("version-1 open: %v", err)
+	}
+	over := OpenMaxComputeUnitLimit + 1
+	heap := uint32(64 * 1024)
+	for name, config := range map[string]txv1.Config{
+		"limit over cap": {ComputeUnitLimit: &over, LoadedAccountsDataSizeLimit: &loaded},
+		"heap request":   {ComputeUnitLimit: &limit, LoadedAccountsDataSizeLimit: &loaded, HeapSize: &heap},
+	} {
+		_, err := ValidateSetupTransaction(k.signV1(t, k.openSet(t), config), SetupOpen, expected, setupDeposit, &k.slot)
+		requireSetupRefusal(t, name, err, CodeSetupTransaction, "open transaction")
+	}
+}
+
+func TestSetupPolicyRefusesMoreSuffixAndAccountDrift(t *testing.T) {
+	k := newSetupKit(t)
+	feePayerMemo := solana.NewInstruction(memoProgram, solana.AccountMetaSlice{{PublicKey: k.terms.FeePayer}}, []byte(k.terms.Memo))
+	err := k.validateOpen(t, []solana.Instruction{k.open(t, nil), feePayerMemo, memoIx(k.terms.BindingMemo)}, nil)
+	requireSetupRefusal(t, "memo names the sponsor", err, CodeSetupTransaction, "must not reference the fee payer")
+
+	highPrice := budgetIx(txv1.SetUnitPriceTag, x402.MaxComputeUnitPriceMicroLamports, 9)
+	maxLimit := budgetIx(txv1.SetUnitLimitTag, uint64(OpenMaxComputeUnitLimit), 5)
+	err = k.validateOpen(t, append([]solana.Instruction{maxLimit, highPrice}, k.openSet(t)...), nil)
+	requireSetupRefusal(t, "sponsored fee over the maximum", err, CodeSetupTransaction, "sponsored fee maximum")
+
+	open := k.open(t, nil)
+	data := mustData(t, open)
+	extraAccount := solana.NewInstruction(open.ProgramID(), append(open.Accounts(), &solana.AccountMeta{PublicKey: newKeySigner(9).PublicKey()}), data)
+	err = k.validateOpen(t, []solana.Instruction{extraAccount, memoIx(k.terms.Memo), memoIx(k.terms.BindingMemo)}, nil)
+	requireSetupRefusal(t, "remaining accounts", err, CodeSetupTransaction, "exactly 14 accounts")
+
+	accounts := open.Accounts()
+	accounts[5] = &solana.AccountMeta{PublicKey: accounts[5].PublicKey}
+	readOnly := solana.NewInstruction(open.ProgramID(), accounts, data)
+	err = k.validateOpen(t, []solana.Instruction{readOnly, memoIx(k.terms.Memo), memoIx(k.terms.BindingMemo)}, nil)
+	requireSetupRefusal(t, "read-only channel", err, CodeSetupTransaction, "writable")
+
+	twoRecipients := withData(t, k.open(t, nil), func(d []byte) []byte { d[openArgsPrefixBytes] = 2; return d })
+	err = k.validateOpen(t, []solana.Instruction{twoRecipients, memoIx(k.terms.Memo), memoIx(k.terms.BindingMemo)}, nil)
+	requireSetupRefusal(t, "recipient count", err, CodeSetupTransaction, "exactly one recipient")
+
+	validate := func(instructions []solana.Instruction) error {
+		_, err := ValidateSetupTransaction(k.sign(t, k.terms.FeePayer, instructions), SetupTopUp, k.expectations(), 700, &k.slot)
+		return err
+	}
+	err = validate([]solana.Instruction{k.topUp(t, 700), memoIx(k.terms.Memo), memoIx(k.terms.Memo)})
+	requireSetupRefusal(t, "two memos on a top_up", err, CodeSetupTransaction, "at most one Memo")
+	topUp := k.topUp(t, 700)
+	topUpAccounts := topUp.Accounts()
+	topUpAccounts[4] = &solana.AccountMeta{PublicKey: newKeySigner(9).PublicKey()}
+	err = validate([]solana.Instruction{solana.NewInstruction(topUp.ProgramID(), topUpAccounts, mustData(t, topUp)), memoIx(k.terms.Memo)})
+	requireSetupRefusal(t, "top_up mint", err, CodeSetupTransaction, "mint mismatch")
+}
