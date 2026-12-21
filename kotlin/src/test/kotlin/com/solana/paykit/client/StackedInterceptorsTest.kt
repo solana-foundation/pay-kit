@@ -2,6 +2,7 @@ package com.solana.paykit.client
 
 import com.solana.paykit.paycore.Base64Url
 import com.solana.paykit.paycore.MemorySigner
+import com.solana.paykit.paycore.MppException
 import com.solana.paykit.paycore.Network
 import com.solana.paykit.protocols.mpp.client.BlockhashProvider
 import com.solana.paykit.protocols.x402.client.exact.ChallengeSelection
@@ -44,7 +45,7 @@ class StackedInterceptorsTest {
 
     private enum class Order { CHARGE_THEN_X402, X402_THEN_CHARGE }
 
-    private fun client(order: Order): PayKitClient {
+    private fun client(order: Order, preference: ProtocolPreference? = null): PayKitClient {
         val builder = PayKitClient.Builder()
             .signer(signer)
             // No transport-level replay, so the request count is exactly what
@@ -61,64 +62,160 @@ class StackedInterceptorsTest {
             Order.CHARGE_THEN_X402 -> { charge(); x402() }
             Order.X402_THEN_CHARGE -> { x402(); charge() }
         }
+        if (preference != null) builder.preference(preference)
         return builder.build()
     }
 
-    /** A 402 offering both an MPP charge and an x402 `exact` payment. */
-    private fun dualOffer(): MockResponse {
+    /**
+     * A 402 offering an MPP charge and/or an x402 `exact` payment, the x402
+     * one on [x402Network].
+     */
+    private fun dualOffer(
+        mpp: Boolean = true,
+        x402: Boolean = true,
+        x402Network: String = Network.SOLANA_DEVNET,
+    ): MockResponse {
         val request = Base64Url.encode(
             """{"amount":"1000","currency":"SOL","recipient":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY","methodDetails":{"network":"localnet","recentBlockhash":"11111111111111111111111111111111"}}""".encodeToByteArray(),
         )
         val accepts = """{"accepts":[{
             "scheme":"exact",
-            "network":"${Network.SOLANA_DEVNET}",
+            "network":"$x402Network",
             "asset":"SOL",
             "amount":"1000",
             "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
         }]}"""
-        return MockResponse()
-            .setResponseCode(402)
-            .addHeader(
+        val response = MockResponse().setResponseCode(402)
+        if (mpp) {
+            response.addHeader(
                 "WWW-Authenticate",
                 """Payment id="abc", realm="api", method="solana", intent="charge", request="$request"""",
             )
-            .addHeader("payment-required", Base64.getEncoder().encodeToString(accepts.toByteArray()))
+        }
+        if (x402) {
+            response.addHeader("payment-required", Base64.getEncoder().encodeToString(accepts.toByteArray()))
+        }
+        return response
     }
 
-    private fun assertOneCredential(order: Order) {
+    private enum class Rail { MPP, X402 }
+
+    /** Asserts one probe and one paid retry, and returns the rail the retry paid over. */
+    private fun paidRail(): Rail {
         assertEquals(2, server.requestCount, "one probe and one paid retry, never a second payment")
         val probe = server.takeRequest()
         assertNull(probe.getHeader("Authorization"))
         assertNull(probe.getHeader("Payment-Signature"))
         val paid = server.takeRequest()
-        // OkHttp hands the response to the last registered interceptor first.
-        when (order) {
-            Order.CHARGE_THEN_X402 -> {
-                assertNotNull(paid.getHeader("Payment-Signature"))
-                assertNull(paid.getHeader("Authorization"))
-            }
-            Order.X402_THEN_CHARGE -> {
-                assertTrue(paid.getHeader("Authorization")!!.startsWith("Payment "))
-                assertNull(paid.getHeader("Payment-Signature"))
+        val authorization = paid.getHeader("Authorization")
+        val signature = paid.getHeader("Payment-Signature")
+        assertTrue((authorization == null) != (signature == null), "the paid retry carries one credential")
+        return if (authorization != null) {
+            assertTrue(authorization.startsWith("Payment "))
+            Rail.MPP
+        } else {
+            assertNotNull(signature)
+            Rail.X402
+        }
+    }
+
+    /** The preferred rail paid, whatever the registration order. */
+    private fun assertOneCredential(order: Order, preference: ProtocolPreference) {
+        val expected = when (preference) {
+            ProtocolPreference.X402_FIRST -> Rail.X402
+            ProtocolPreference.MPP_FIRST -> Rail.MPP
+        }
+        assertEquals(expected, paidRail(), "$order $preference")
+    }
+
+    /** Every registration order under every preference. */
+    private val cases = Order.values().flatMap { order -> ProtocolPreference.values().map { order to it } }
+
+    private fun restartServer() {
+        server.shutdown()
+        server = MockWebServer().apply { start() }
+    }
+
+    /** Pays one 402 [offer] that the server then settles, and returns the rail used. */
+    private fun payOnce(client: PayKitClient, offer: MockResponse): Rail = runBlocking {
+        server.enqueue(offer)
+        server.enqueue(MockResponse().setResponseCode(200))
+        val result = client.get(server.url("/paid").toString())
+        try {
+            assertEquals(200, result.status)
+            assertTrue(result.paymentSent)
+        } finally {
+            result.response.close()
+        }
+        val rail = paidRail()
+        restartServer()
+        rail
+    }
+
+    @Test
+    fun bothOfferedPaysOverX402WhateverTheRegistrationOrder() {
+        for (order in Order.values()) {
+            assertEquals(Rail.X402, payOnce(client(order), dualOffer()), "$order")
+        }
+    }
+
+    @Test
+    fun anX402OfferTheClientCannotUseFallsBackToMpp() {
+        // The x402 offer is on an EVM chain, which no Solana client can pay.
+        for (order in Order.values()) {
+            val offer = dualOffer(x402Network = "eip155:8453")
+            assertEquals(Rail.MPP, payOnce(client(order), offer), "$order")
+        }
+    }
+
+    @Test
+    fun mppFirstPaysOverMppWhateverTheRegistrationOrder() {
+        for (order in Order.values()) {
+            val client = client(order, ProtocolPreference.MPP_FIRST)
+            assertEquals(Rail.MPP, payOnce(client, dualOffer()), "$order")
+        }
+    }
+
+    @Test
+    fun theOnlyOfferedProtocolIsPaidUnderEitherPreference() {
+        for (order in Order.values()) {
+            for (preference in ProtocolPreference.values()) {
+                val label = "$order $preference"
+                assertEquals(Rail.MPP, payOnce(client(order, preference), dualOffer(x402 = false)), label)
+                assertEquals(Rail.X402, payOnce(client(order, preference), dualOffer(mpp = false)), label)
             }
         }
     }
 
     @Test
+    fun aChargeOnlyClientStillRejectsA402WithoutAChargeChallenge() {
+        val client = PayKitClient.Builder()
+            .signer(signer)
+            .charge(blockhashProvider = BlockhashProvider { ByteArray(32) })
+            .preference(ProtocolPreference.MPP_FIRST)
+            .build()
+        server.enqueue(dualOffer(mpp = false))
+        assertFailsWith<MppException.InvalidPaymentScheme> {
+            runBlocking { client.get(server.url("/paid").toString()) }
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun a402AnswerToThePaidRetryIsReturnedWithoutPayingOverTheOtherRail() = runBlocking {
-        for (order in Order.values()) {
+        for ((order, preference) in cases) {
             server.enqueue(dualOffer())
             server.enqueue(dualOffer())
             server.enqueue(MockResponse().setResponseCode(200))
 
-            val result = client(order).get(server.url("/paid").toString())
+            val result = client(order, preference).get(server.url("/paid").toString())
             try {
                 assertEquals(402, result.status, "$order")
                 assertTrue(result.paymentSent, "$order")
             } finally {
                 result.response.close()
             }
-            assertOneCredential(order)
+            assertOneCredential(order, preference)
             server.shutdown()
             server = MockWebServer().apply { start() }
         }
@@ -126,15 +223,15 @@ class StackedInterceptorsTest {
 
     @Test
     fun aLostResponseToThePaidRetryPropagatesWithoutPayingOverTheOtherRail() {
-        for (order in Order.values()) {
+        for ((order, preference) in cases) {
             server.enqueue(dualOffer())
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
             server.enqueue(MockResponse().setResponseCode(200))
 
             assertFailsWith<IOException>("$order") {
-                runBlocking { client(order).get(server.url("/paid").toString()) }
+                runBlocking { client(order, preference).get(server.url("/paid").toString()) }
             }
-            assertOneCredential(order)
+            assertOneCredential(order, preference)
             server.shutdown()
             server = MockWebServer().apply { start() }
         }
@@ -142,18 +239,18 @@ class StackedInterceptorsTest {
 
     @Test
     fun aSettledPaidRetryIsReturnedToTheCaller() = runBlocking {
-        for (order in Order.values()) {
+        for ((order, preference) in cases) {
             server.enqueue(dualOffer())
             server.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
 
-            val result = client(order).get(server.url("/paid").toString())
+            val result = client(order, preference).get(server.url("/paid").toString())
             try {
                 assertEquals(200, result.status, "$order")
                 assertTrue(result.paymentSent, "$order")
             } finally {
                 result.response.close()
             }
-            assertOneCredential(order)
+            assertOneCredential(order, preference)
             server.shutdown()
             server = MockWebServer().apply { start() }
         }

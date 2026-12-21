@@ -45,10 +45,11 @@ import okhttp3.Response
  *
  * Both protocols ride the same client and call surface; only the configured
  * interceptor differs. A client may carry both interceptors (call both
- * [Builder.charge] and [Builder.x402]). OkHttp hands a response to the last
- * registered interceptor first, so on a 402 the last registered one that
- * recognises the challenge pays; once it has sent a credential the others
- * never pay that call, whatever it gets back.
+ * [Builder.charge] and [Builder.x402], in any order). On a 402 offering both,
+ * it pays over x402 unless [Builder.preference] says
+ * [ProtocolPreference.MPP_FIRST]; the other protocol answers only a 402 the
+ * preferred one finds no supported offer in. Once a credential was sent, no
+ * other interceptor pays that call, whatever it gets back.
  */
 class PayKitClient internal constructor(
     private val okHttp: OkHttpClient,
@@ -124,7 +125,9 @@ class PayKitClient internal constructor(
     class Builder {
         private var signer: SolanaSigner? = null
         private var baseOkHttp: OkHttpClient = OkHttpClient()
-        private val interceptors = mutableListOf<PaymentInterceptor>()
+        private val chargeInterceptors = mutableListOf<(ChargeInterceptor.MissingChallenge) -> ChargeInterceptor>()
+        private val x402Interceptors = mutableListOf<X402Interceptor>()
+        private var preference = ProtocolPreference.X402_FIRST
 
         /** Sets the Solana signer used to sign payment transactions. Required. */
         fun signer(signer: SolanaSigner): Builder = apply { this.signer = signer }
@@ -158,16 +161,18 @@ class PayKitClient internal constructor(
             mintOwnerResolver: MintOwnerResolver? = null,
             policy: ChargePolicy = ChargePolicy.NONE,
         ): Builder = apply {
-            interceptors.add(
+            val signer = requireSigner()
+            chargeInterceptors.add { missingChallenge ->
                 ChargeInterceptor(
-                    signer = requireSigner(),
+                    signer = signer,
                     blockhashProvider = blockhashProvider,
                     computeUnitLimit = computeUnitLimit,
                     computeUnitPrice = computeUnitPrice,
                     mintOwnerResolver = mintOwnerResolver,
                     policy = policy,
-                ),
-            )
+                    missingChallenge = missingChallenge,
+                )
+            }
         }
 
         /**
@@ -181,7 +186,7 @@ class PayKitClient internal constructor(
             rpcBlockhashProvider: () -> ByteArray,
             selection: ChallengeSelection = ChallengeSelection(),
         ): Builder = apply {
-            interceptors.add(
+            x402Interceptors.add(
                 X402Interceptor(
                     signer = requireSigner(),
                     rpcBlockhashProvider = rpcBlockhashProvider,
@@ -212,14 +217,36 @@ class PayKitClient internal constructor(
             )
         }
 
+        /**
+         * Sets which protocol pays when a 402 offers both and both [charge]
+         * and [x402] are configured. Defaults to [ProtocolPreference.X402_FIRST];
+         * registration order never decides.
+         */
+        fun preference(preference: ProtocolPreference): Builder = apply { this.preference = preference }
+
         /** Builds the configured [PayKitClient]. */
         fun build(): PayKitClient {
             requireSigner()
-            require(interceptors.isNotEmpty()) {
+            require(chargeInterceptors.isNotEmpty() || x402Interceptors.isNotEmpty()) {
                 "configure at least one protocol via charge(...) or x402(...)"
             }
+            // A preferred charge interceptor sits inside the x402 one, so it
+            // must hand on a 402 it has no challenge in rather than throw.
+            val missingChallenge = when {
+                preference == ProtocolPreference.MPP_FIRST && x402Interceptors.isNotEmpty() ->
+                    ChargeInterceptor.MissingChallenge.DECLINE
+                else -> ChargeInterceptor.MissingChallenge.REJECT
+            }
+            val charges = chargeInterceptors.map { it(missingChallenge) }
+            // OkHttp hands a response to the last added interceptor first, so
+            // the preferred protocol is added last.
+            val ordered: List<PaymentInterceptor> = when (preference) {
+                ProtocolPreference.X402_FIRST -> charges + x402Interceptors
+                ProtocolPreference.MPP_FIRST -> x402Interceptors + charges
+            }
+            check(ordered.size == chargeInterceptors.size + x402Interceptors.size)
             val builder = baseOkHttp.newBuilder()
-            for (interceptor in interceptors) {
+            for (interceptor in ordered) {
                 builder.addInterceptor(interceptor)
             }
             return PayKitClient(builder.build())

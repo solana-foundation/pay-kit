@@ -102,8 +102,11 @@ println(result.settlement) // x402 Payment-Response echo
 ```
 
 A client may carry both protocols (call `charge(...)` and `x402(...)` on the
-same builder); on a `402` the first interceptor to recognise the challenge
-pays. There is also a DSL form:
+same builder, in any order). On a `402` that offers both it pays over x402;
+MPP charge answers only when the `402` has no x402 offer the client can use,
+and nothing is paid over the other protocol once a credential was sent. Call
+`.preference(ProtocolPreference.MPP_FIRST)` to pay over MPP charge first.
+There is also a DSL form:
 
 ```kotlin
 val client = PayKitClient.httpClient {
