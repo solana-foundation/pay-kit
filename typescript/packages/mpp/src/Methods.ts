@@ -379,28 +379,22 @@ export const session = Method.from({
             methodDetails: z.object({
                 /** Immutable lifecycle-hook policy of a V2 channel (requires channelVersion 2). */
                 channelHooks: z.optional(channelHooks),
-                
-                
-channelId: z.optional(z.string()),
-                
-                
 
-channelProgram: z.string(),
+                channelId: z.optional(z.string()),
 
-                
+                channelProgram: z.string(),
 
-/** Channel ABI version: absent or 1 is V1, 2 selects the hooked instruction family. */
-channelVersion: z.optional(channelVersion),
-                
+                /** Channel ABI version: absent or 1 is V1, 2 selects the hooked instruction family. */
+                channelVersion: z.optional(channelVersion),
 
-/** Issuer that co-signs the separate `[Approve, authorize]` transaction. */
-creditIssuer: z.optional(z.string()),
-                
+                /** Issuer that co-signs the separate `[Approve, authorize]` transaction. */
+                creditIssuer: z.optional(z.string()),
+
                 /**
                  * Credit provider whose hooks fund the channel. `x402wtf` is
                  * the devnet SPL credit provider. Absent means no credit provider.
                  */
-creditProvider: z.optional(creditProvider),
+                creditProvider: z.optional(creditProvider),
                 decimals: z.optional(z.number()),
                 distributionSplits: z.optional(z.array(z.object({ recipient: z.string(), shareBps: z.number() }))),
                 feePayer: z.optional(z.boolean()),
