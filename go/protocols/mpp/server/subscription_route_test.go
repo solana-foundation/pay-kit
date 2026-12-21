@@ -3,6 +3,7 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	solana "github.com/gagliardetto/solana-go"
 
@@ -156,5 +157,33 @@ func TestVerifyActivationRefusesMalformedPayloads(t *testing.T) {
 	}
 	if _, err := sponsoredServer.VerifyActivation(credential, s.now); err == nil {
 		t.Error("an unsponsored activation was accepted on a sponsored route")
+	}
+}
+
+func TestVerifyActivationRefusesExpiredTermsAndForeignSources(t *testing.T) {
+	s := newSubscriptionScenario(t)
+	past := s.now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	expired := s.config()
+	expired.SubscriptionExpires = &past
+	srv := s.server(t, expired)
+	if _, err := srv.VerifyActivation(s.activate(t, srv), s.now); err == nil || !strings.Contains(err.Error(), "has expired") {
+		t.Errorf("activation of an expired subscription: %v", err)
+	}
+	live := s.server(t, s.config())
+	credential := s.activate(t, live)
+	for name, source := range map[string]string{
+		"web DID":     "did:web:example.com",
+		"other chain": "did:pkh:eip155:1:0xabc",
+	} {
+		forged := credential
+		forged.Source = source
+		if _, err := live.VerifyActivation(forged, s.now); err == nil || !strings.Contains(err.Error(), "did:pkh:solana") && !strings.Contains(err.Error(), "source") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	unsourced := credential
+	unsourced.Source = ""
+	if _, err := live.VerifyActivation(unsourced, s.now); err != nil {
+		t.Errorf("an activation without a source: %v", err)
 	}
 }
