@@ -28,7 +28,6 @@ import type {
     PaymentRequirements,
     PaymentRequirementsV1,
 } from '@x402/core/types';
-import { ExactSvmScheme } from '@x402/svm/exact/client';
 import { ExactSvmSchemeV1 } from '@x402/svm/exact/v1/client';
 import { UptoSvmScheme } from '@x402/svm/upto/client';
 import { NETWORKS as X402_V1_NETWORKS } from '@x402/svm/v1';
@@ -44,6 +43,7 @@ import {
     type PermissionRejection,
     type SolanaNetwork,
 } from './permissions.js';
+import { PayKitExactSvmScheme } from './x402-exact-svm.js';
 
 export * from './permissions.js';
 
@@ -273,7 +273,9 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
         // applying @x402/core's separate defaults after they have authorized a
         // challenge (including when callers explicitly choose unrestricted).
         client.setSpendControls(false);
-        client.register('solana:*' as Network, new ExactSvmScheme(options.signer, svm));
+        // pay-kit's own exact builder: it enforces the split asset (§5.1) and
+        // confirms ATA token state before omitting a creation (§5.4).
+        client.register('solana:*' as Network, new PayKitExactSvmScheme(options.signer, svm));
         client.register('solana:*' as Network, new UptoSvmScheme(options.signer, svm));
         // Legacy x402 v1 (x402-specification-v1.md): `exact` only, on the
         // plain network names (`solana`, `solana-devnet`, `solana-testnet`).
