@@ -45,8 +45,10 @@ import okhttp3.Response
  *
  * Both protocols ride the same client and call surface; only the configured
  * interceptor differs. A client may carry both interceptors (call both
- * [Builder.charge] and [Builder.x402]); on a 402 they run in registration
- * order and the first to recognise the challenge pays.
+ * [Builder.charge] and [Builder.x402]). OkHttp hands a response to the last
+ * registered interceptor first, so on a 402 the last registered one that
+ * recognises the challenge pays; once it has sent a credential the others
+ * never pay that call, whatever it gets back.
  */
 class PayKitClient internal constructor(
     private val okHttp: OkHttpClient,

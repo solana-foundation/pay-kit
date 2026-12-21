@@ -40,6 +40,13 @@ internal data class PaymentCredentialHeader(
  *
  * The retry is single-shot and 402-only: 5xx, network errors, and other 4xx
  * are never retried.
+ *
+ * A client may stack one interceptor per protocol. Once any of them has sent
+ * a credential the call is paid: the paid request carries a [PaidRetry] tag,
+ * every interceptor passes a tagged request through and returns a response
+ * to one untouched, 402 included. The server may already have settled the
+ * credential, so letting another interceptor answer that 402 over its own
+ * rail could pay twice.
  */
 internal abstract class PaymentInterceptor : Interceptor {
 
@@ -58,8 +65,14 @@ internal abstract class PaymentInterceptor : Interceptor {
 
     final override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
+        if (request.isPaidRetry()) {
+            // An outer interceptor's paid retry: never pay it again.
+            return chain.proceed(request)
+        }
         val initial = chain.proceed(request)
-        if (initial.code != 402) {
+        if (initial.code != 402 || initial.request.isPaidRetry()) {
+            // Not a challenge, or an inner interceptor already paid this
+            // call and its answer, even a 402, is final.
             return initial
         }
 
@@ -84,6 +97,7 @@ internal abstract class PaymentInterceptor : Interceptor {
         initial.close()
         val paidRequest: Request = request.newBuilder()
             .header(credential.headerName, credential.headerValue)
+            .tag(PaidRetry::class.java, PaidRetry)
             .build()
         return chain.proceed(paidRequest).newBuilder()
             .header(PAYMENT_SENT_HEADER, "true")
@@ -107,3 +121,11 @@ internal abstract class PaymentInterceptor : Interceptor {
         const val PAYMENT_HEADER_VALUE = "X-PayKit-Payment-Header"
     }
 }
+
+/**
+ * Request tag marking the single paid retry of a call. A tag, not a header,
+ * so neither the server nor the caller can set or strip it.
+ */
+internal object PaidRetry
+
+private fun Request.isPaidRetry(): Boolean = tag(PaidRetry::class.java) != null
