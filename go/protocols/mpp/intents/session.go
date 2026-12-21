@@ -22,6 +22,7 @@ import (
 
 	"github.com/gagliardetto/solana-go"
 
+	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/wire"
 )
@@ -323,41 +324,6 @@ func (s *SessionSplit) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// TransactionVersion is a Solana transaction message version a server
-// accepts for client-submitted transactions (mpp-specs-txv1): 0 or 1.
-type TransactionVersion uint8
-
-const (
-	// TransactionVersionV0 is the version 0 message format.
-	TransactionVersionV0 TransactionVersion = 0
-	// TransactionVersionV1 is the version 1 message format (SIMD-0385).
-	TransactionVersionV1 TransactionVersion = 1
-)
-
-// MarshalJSON encodes the version as a JSON integer (a []uint8-kinded slice
-// would otherwise encode as base64).
-func (v TransactionVersion) MarshalJSON() ([]byte, error) {
-	return []byte(strconv.FormatUint(uint64(v), 10)), nil
-}
-
-// UnmarshalJSON accepts the JSON integers 0 and 1 only; "legacy", strings and
-// other numbers are refused.
-func (v *TransactionVersion) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] < '0' || trimmed[0] > '9' {
-		return fmt.Errorf("invalid transactionVersions: entries must be the integers 0 or 1, got %s", trimmed)
-	}
-	var n uint8
-	if err := json.Unmarshal(trimmed, &n); err != nil {
-		return fmt.Errorf("invalid transactionVersions: entries must be the integers 0 or 1: %w", err)
-	}
-	if n > uint8(TransactionVersionV1) {
-		return fmt.Errorf("invalid transactionVersions: unsupported transaction version %d", n)
-	}
-	*v = TransactionVersion(n)
-	return nil
-}
-
 // SessionMethodDetails is the Solana-specific policy nested under
 // methodDetails.
 type SessionMethodDetails struct {
@@ -382,7 +348,7 @@ type SessionMethodDetails struct {
 	// TransactionVersions lists the message versions the server accepts for
 	// client-submitted open and topUp transactions. Absent means [0]; an
 	// explicit list, even empty, is kept.
-	TransactionVersions       *[]TransactionVersion `json:"transactionVersions,omitempty"`
+	TransactionVersions       *[]paycore.TxVersion  `json:"transactionVersions,omitempty"`
 	VoucherSigner             *SessionVoucherSigner `json:"voucherSigner,omitempty"`
 	Operator                  *string               `json:"operator,omitempty"`
 	MinVoucherDelta           *string               `json:"minVoucherDelta,omitempty"`

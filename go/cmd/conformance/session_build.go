@@ -11,8 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
+	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/client"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
@@ -65,10 +65,7 @@ func sessionOpenBuild(in VectorInput) (string, error) {
 		salt := uint64(*params.Salt)
 		options.Open.Salt = &salt
 	}
-	if in.SignerMaxTransactionVersion != nil {
-		version := intents.TransactionVersion(*in.SignerMaxTransactionVersion)
-		options.Open.MaxTransactionVersion = &version
-	}
+	options.Open.MaxTransactionVersion = in.SignerMaxTransactionVersion
 	opened, err := client.CreatePaymentChannelSessionOpener(
 		request, payer, session, blockhash, client.ClientSignedOpen(uint64(params.Deposit)), options)
 	if err != nil {
@@ -82,15 +79,17 @@ func sessionOpenBuild(in VectorInput) (string, error) {
 }
 
 // sessionBuildCode is the shared code of an SDK client refusal (mirrors
-// build_code_for in the Rust runner): no buildable advertised version, else
-// the SDK's structured invalid-challenge code.
+// build_code_for in the Rust runner): the SDK's structured
+// unsupported-version or invalid-challenge code.
 func sessionBuildCode(err error) string {
-	message := strings.ToLower(err.Error())
-	if strings.Contains(message, "advertises no transaction version") || strings.Contains(message, "signs up to version") {
-		return "unsupported-version"
-	}
 	var sdkErr *core.Error
-	if errors.As(err, &sdkErr) && sdkErr.Code == core.ErrCodeInvalidChallenge {
+	if !errors.As(err, &sdkErr) {
+		return ""
+	}
+	switch sdkErr.Code {
+	case paycore.ErrCodeUnsupportedTxVersion:
+		return "unsupported-version"
+	case core.ErrCodeInvalidChallenge:
 		return "invalid-challenge"
 	}
 	return ""

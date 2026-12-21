@@ -1,14 +1,11 @@
 // Session challenge checks a client runs before it signs a channel open
-// (draft-solana-session-00 §Method Details), the challenged blockhash proof,
-// and the open transaction's message version (mpp-specs-txv1).
+// (draft-solana-session-00 §Method Details) and the challenged blockhash
+// proof. The open's message version is negotiated by txv1.NegotiateAdvertised.
 package client
 
 import (
 	"context"
 	"fmt"
-	"sort"
-	"strconv"
-	"strings"
 
 	solana "github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
@@ -145,43 +142,3 @@ func OpenBlockhashFromClientCluster(hash solana.Hash) OpenBlockhash {
 
 // Hash returns the proven blockhash.
 func (b OpenBlockhash) Hash() solana.Hash { return b.hash }
-
-// negotiateOpenVersion picks the message version of an open (mpp-specs-txv1
-// Transaction Versions): "Clients MUST build one of the advertised versions
-// and SHOULD build the highest one their signer can produce." An absent
-// advertisement is [0]; a present empty one is refused (RULINGS T2).
-func negotiateOpenVersion(
-	advertised *[]intents.TransactionVersion,
-	maxSignable *intents.TransactionVersion,
-) (intents.TransactionVersion, error) {
-	accepted := []intents.TransactionVersion{intents.TransactionVersionV0}
-	if advertised != nil {
-		accepted = append([]intents.TransactionVersion(nil), (*advertised)...)
-	}
-	if len(accepted) == 0 {
-		return 0, fmt.Errorf("the counterparty advertises no transaction version (transactionVersions is empty)")
-	}
-	sort.Slice(accepted, func(i, j int) bool { return accepted[i] > accepted[j] })
-	signable := accepted[:0:0]
-	for _, version := range accepted {
-		if maxSignable == nil || version <= *maxSignable {
-			signable = append(signable, version)
-		}
-	}
-	if len(signable) == 0 {
-		return 0, fmt.Errorf("the server accepts transaction versions [%s] but the signer signs up to version %d",
-			joinVersions(accepted), *maxSignable)
-	}
-	// The client builds every version the wire admits (0 and 1), so the
-	// highest signable one is the highest it can produce.
-	return signable[0], nil
-}
-
-// joinVersions renders versions for an error message.
-func joinVersions(versions []intents.TransactionVersion) string {
-	parts := make([]string, len(versions))
-	for i, version := range versions {
-		parts[i] = strconv.FormatUint(uint64(version), 10)
-	}
-	return strings.Join(parts, ", ")
-}

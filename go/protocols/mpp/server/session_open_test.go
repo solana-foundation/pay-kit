@@ -10,6 +10,7 @@ import (
 	solana "github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/programs/system"
 
+	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
@@ -320,7 +321,7 @@ func TestOpenAdmitsVersionOneOnlyWhenAdvertised(t *testing.T) {
 	fee := uint64(0)
 	valid := txv1.V1ConfigFor(limit, 0)
 	both := func(fx *sessionFixture) {
-		fx.config.TransactionVersions = []intents.TransactionVersion{intents.TransactionVersionV0, intents.TransactionVersionV1}
+		fx.config.TransactionVersions = []paycore.TxVersion{paycore.TxVersionV0, paycore.TxVersionV1}
 	}
 	fx := newSessionFixture(t, both)
 	payload, params := fx.validOpen(t)

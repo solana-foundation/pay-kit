@@ -111,7 +111,7 @@ type SessionConfig struct {
 	FeePayer solanatx.Signer
 	// TransactionVersions are the message versions accepted for open and
 	// top-up transactions; nil accepts version 0 only.
-	TransactionVersions []intents.TransactionVersion
+	TransactionVersions []paycore.TxVersion
 	// MinVoucherDelta is the minimum voucher increment; 0 = no minimum.
 	MinVoucherDelta uint64
 	// SettlementWindowSeconds is the window a voucher expiry must outlast;
@@ -241,13 +241,9 @@ func (s *SessionServer) deployment() (paymentchannels.Deployment, error) {
 // are configured, nothing when the configured list is empty.
 func (s *SessionServer) acceptedVersions() []txv1.Version {
 	if s.config.TransactionVersions == nil {
-		return txv1.AcceptedVersions(nil, false)
+		return txv1.Accepted(nil)
 	}
-	versions := make([]txv1.Version, len(s.config.TransactionVersions))
-	for i, version := range s.config.TransactionVersions {
-		versions[i] = txv1.Version(version)
-	}
-	return txv1.AcceptedVersions(versions, true)
+	return txv1.Accepted(&s.config.TransactionVersions)
 }
 
 // mint resolves the configured currency to its SPL mint.
@@ -351,7 +347,7 @@ func (s *SessionServer) methodDetails(blockhash string, slot uint64) (intents.Se
 		details.MinVoucherDelta = &delta
 	}
 	if s.config.TransactionVersions != nil {
-		versions := append([]intents.TransactionVersion(nil), s.config.TransactionVersions...)
+		versions := append([]paycore.TxVersion(nil), s.config.TransactionVersions...)
 		details.TransactionVersions = &versions
 	}
 	for _, split := range s.config.Splits {

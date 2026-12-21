@@ -102,7 +102,7 @@ type PaymentChannelOpenOptions struct {
 	// MaxTransactionVersion is the highest message version the payer's
 	// signer signs (a hardware wallet may sign version 0 only); nil is
 	// unrestricted.
-	MaxTransactionVersion *intents.TransactionVersion
+	MaxTransactionVersion *paycore.TxVersion
 	// GracePeriodSeconds replaces the challenge's gracePeriodSeconds; either
 	// is bounded by the authorization's maximum.
 	GracePeriodSeconds *uint32
@@ -232,7 +232,7 @@ type PaymentChannelOpenTransaction struct {
 	// OpenPayload.Transaction.
 	Transaction string
 	// Version is the message version built.
-	Version intents.TransactionVersion
+	Version txv1.Version
 }
 
 // DerivePaymentChannelOpen validates the challenge and resolves every open
@@ -381,7 +381,9 @@ func buildOpen(
 	authorization SessionOpenAuthorization,
 	options PaymentChannelOpenOptions,
 ) (PaymentChannelOpen, PaymentChannelOpenTransaction, error) {
-	version, err := negotiateOpenVersion(request.MethodDetails.TransactionVersions, options.MaxTransactionVersion)
+	// mpp-specs-txv1: "Clients MUST build one of the advertised versions
+	// and SHOULD build the highest one their signer can produce."
+	version, err := txv1.NegotiateAdvertised(request.MethodDetails.TransactionVersions, options.MaxTransactionVersion)
 	if err != nil {
 		return PaymentChannelOpen{}, PaymentChannelOpenTransaction{}, err
 	}
@@ -397,7 +399,7 @@ func buildOpen(
 	if err != nil {
 		return PaymentChannelOpen{}, PaymentChannelOpenTransaction{}, err
 	}
-	encoded, err := signPayerTransaction(txv1.Version(version), ix, payer, feePayer, blockhash)
+	encoded, err := signPayerTransaction(version, ix, payer, feePayer, blockhash)
 	if err != nil {
 		return PaymentChannelOpen{}, PaymentChannelOpenTransaction{}, fmt.Errorf("payment-channel open: %w", err)
 	}

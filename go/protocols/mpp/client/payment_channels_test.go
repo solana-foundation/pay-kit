@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 
 	solana "github.com/gagliardetto/solana-go"
@@ -101,33 +100,45 @@ func TestVerifyOpenBlockhash(t *testing.T) {
 	}
 }
 
-func TestNegotiateOpenVersion(t *testing.T) {
-	v0, v1 := intents.TransactionVersionV0, intents.TransactionVersionV1
+// TestOpenerNegotiatesTheOpenVersion: the opener builds the highest
+// advertised version the payer's signer signs, and refuses with
+// unsupported-version when there is none, before signing anything.
+func TestOpenerNegotiatesTheOpenVersion(t *testing.T) {
+	v0, v1 := paycore.TxVersionV0, paycore.TxVersionV1
 	cases := []struct {
 		name       string
-		advertised *[]intents.TransactionVersion
-		max        *intents.TransactionVersion
-		version    intents.TransactionVersion
-		want       string // "" is a build at version, else an error substring
+		advertised *[]paycore.TxVersion
+		max        *paycore.TxVersion
+		version    txv1.Version
+		refused    bool
 	}{
-		{"absent is version 0", nil, nil, v0, ""},
-		{"both builds version 1", &[]intents.TransactionVersion{v0, v1}, nil, v1, ""},
-		{"version 1 only", &[]intents.TransactionVersion{v1}, nil, v1, ""},
-		{"signer capped at 0", &[]intents.TransactionVersion{v0, v1}, &v0, v0, ""},
-		{"empty advertisement", &[]intents.TransactionVersion{}, nil, v0, "advertises no transaction version"},
-		{"signer cannot sign", &[]intents.TransactionVersion{v1}, &v0, v0, "signs up to version 0"},
+		{"absent is version 0", nil, nil, txv1.V0, false},
+		{"both builds version 1", &[]paycore.TxVersion{v0, v1}, nil, txv1.V1, false},
+		{"version 1 only", &[]paycore.TxVersion{v1}, nil, txv1.V1, false},
+		{"signer capped at 0", &[]paycore.TxVersion{v0, v1}, &v0, txv1.V0, false},
+		{"empty advertisement", &[]paycore.TxVersion{}, nil, 0, true},
+		{"signer cannot sign", &[]paycore.TxVersion{v1}, &v0, 0, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			version, err := negotiateOpenVersion(tc.advertised, tc.max)
-			if tc.want == "" {
-				if err != nil || version != tc.version {
-					t.Fatalf("version %d err %v", version, err)
+			request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+			request.MethodDetails.TransactionVersions = tc.advertised
+			options := PaymentChannelSessionOpenOptions{}
+			options.Open.MaxTransactionVersion = tc.max
+			opened, err := openFor(t, request, testutil.NewPrivateKey(), testutil.NewPrivateKey(), ClientSignedOpen(1000), options)
+			if tc.refused {
+				var sdkErr *paycore.Error
+				if !errors.As(err, &sdkErr) || sdkErr.Code != paycore.ErrCodeUnsupportedTxVersion {
+					t.Fatalf("err = %v, want %s", err, paycore.ErrCodeUnsupportedTxVersion)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("err = %v, want %q", err, tc.want)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			tx, err := txv1.DecodeBase64(opened.Action.Open.Transaction)
+			if err != nil || tx.Message.PolicyVersion() != tc.version {
+				t.Fatalf("built %v, want version %d", err, tc.version)
 			}
 		})
 	}
@@ -493,7 +504,7 @@ func TestNewEphemeralSessionSignerGeneratesDistinctKeys(t *testing.T) {
 
 func TestOpenerBuildsVersionOneWhenAdvertised(t *testing.T) {
 	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
-	request.MethodDetails.TransactionVersions = &[]intents.TransactionVersion{intents.TransactionVersionV0, intents.TransactionVersionV1}
+	request.MethodDetails.TransactionVersions = &[]paycore.TxVersion{paycore.TxVersionV0, paycore.TxVersionV1}
 	payer := testutil.NewPrivateKey()
 	opened, err := openFor(t, request, payer, testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
 	if err != nil {

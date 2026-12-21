@@ -16,6 +16,7 @@ import (
 
 	solana "github.com/gagliardetto/solana-go"
 
+	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/server"
@@ -41,7 +42,7 @@ type sessionServerJSON struct {
 	ChannelProgram            string                        `json:"channelProgram"`
 	ChannelVersion            *uint8                        `json:"channelVersion"`
 	ChannelHooks              *paymentchannels.ChannelHooks `json:"channelHooks"`
-	TransactionVersions       []intents.TransactionVersion  `json:"transactionVersions"`
+	TransactionVersions       []paycore.TxVersion           `json:"transactionVersions"`
 }
 
 // sessionServerVerifyJSON is input.sessionServerVerify.
