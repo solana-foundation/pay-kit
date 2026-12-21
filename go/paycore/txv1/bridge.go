@@ -1,10 +1,13 @@
 package txv1
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
 	bin "github.com/gagliardetto/binary"
 	solana "github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
 
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
@@ -95,6 +98,34 @@ func (t *Transaction) Sendable() (*solana.Transaction, error) {
 		return nil, fmt.Errorf("version-1 transactions cannot be sent through a solana-go transaction")
 	}
 	return solanatx.DecodeTransaction(t.wire)
+}
+
+// RawSender is the RPC surface that submits wire bytes. A version-1
+// transaction needs it: solana-go's typed transaction cannot encode one.
+type RawSender interface {
+	SendRawTransactionWithOpts(ctx context.Context, wire []byte, opts rpc.TransactionOpts) (solana.Signature, error)
+}
+
+// ErrNoRawSender refuses a version-1 broadcast over an RPC client that only
+// sends solana-go transactions.
+var ErrNoRawSender = errors.New("the RPC client cannot submit a version-1 transaction")
+
+// Send broadcasts a fully signed transaction with a confirmed-commitment
+// preflight, the way solanatx.SendTransaction does: legacy and version 0
+// through the typed send, version 1 as its wire bytes through RawSender.
+func Send(ctx context.Context, rpcClient solanatx.RPCClient, tx *Transaction) (solana.Signature, error) {
+	if tx.Message.Format != FormatV1 {
+		sendable, err := tx.Sendable()
+		if err != nil {
+			return solana.Signature{}, err
+		}
+		return solanatx.SendTransaction(ctx, rpcClient, sendable)
+	}
+	sender, ok := rpcClient.(RawSender)
+	if !ok {
+		return solana.Signature{}, ErrNoRawSender
+	}
+	return sender.SendRawTransactionWithOpts(ctx, tx.Bytes(), rpc.TransactionOpts{PreflightCommitment: rpc.CommitmentConfirmed})
 }
 
 // VerifyClientSignatures is solanatx.VerifyClientSignatures over the bytes

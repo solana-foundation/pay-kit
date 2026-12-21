@@ -514,25 +514,13 @@ func (u *X402Upto) VerifyOpen(ctx context.Context, header, maxAmount string) (*U
 	}, nil
 }
 
-// rawSender is the RPC surface that submits a version-1 wire transaction,
-// which solana-go's typed transaction cannot represent.
-type rawSender interface {
-	SendRawTransactionWithOpts(context.Context, []byte, rpc.TransactionOpts) (solana.Signature, error)
-}
-
+// broadcast submits the co-signed open in its own message version.
 func (u *X402Upto) broadcast(ctx context.Context, wire []byte) (solana.Signature, error) {
-	if len(wire) > 0 && wire[0] == 0x81 {
-		sender, ok := u.rpc.(rawSender)
-		if !ok {
-			return solana.Signature{}, errors.New("the RPC client cannot submit a version-1 transaction")
-		}
-		return sender.SendRawTransactionWithOpts(ctx, wire, rpc.TransactionOpts{PreflightCommitment: rpc.CommitmentConfirmed})
-	}
-	tx, err := solanatx.DecodeTransaction(wire)
+	tx, err := txv1.Decode(wire)
 	if err != nil {
 		return solana.Signature{}, err
 	}
-	return solanatx.SendTransaction(ctx, u.rpc, tx)
+	return txv1.Send(ctx, u.rpc, tx)
 }
 
 func (u *X402Upto) acceptedVersions() []txv1.Version {
