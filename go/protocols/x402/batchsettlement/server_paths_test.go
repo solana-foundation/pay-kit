@@ -11,8 +11,10 @@ import (
 
 	bin "github.com/gagliardetto/binary"
 	solana "github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
 
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	pcgen "github.com/solana-foundation/pay-kit/go/protocols/programs/paymentchannels"
 )
 
@@ -518,4 +520,106 @@ func (o opened) putChannel(t *testing.T, mutate func(*pcgen.Channel)) {
 		t.Fatal(err)
 	}
 	o.w.rpc.put(o.channel.ID, acc.owner, buf.Bytes())
+}
+
+func TestNewServerRefusesUnsafeConfigs(t *testing.T) {
+	w := newWorld(t, nil)
+	base := func() Config {
+		return Config{
+			PayTo: w.payTo.String(), Cluster: "devnet", FeePayerSigner: w.sponsor, Currency: w.mint.String(), Decimals: 6,
+			RPC: w.rpc, MaxTimeoutSeconds: 300, WithdrawDelay: testWithdrawDelay,
+		}
+	}
+	negative, huge := int64(-1), int64(testWithdrawDelay)
+	for name, mutate := range map[string]func(*Config){
+		"no signer":             func(c *Config) { c.FeePayerSigner = nil },
+		"bad payTo":             func(c *Config) { c.PayTo = "x" },
+		"bad receiver":          func(c *Config) { bad := "x"; c.ReceiverAuthorizer = &bad },
+		"bad program":           func(c *Config) { bad := "x"; c.ProgramID = &bad },
+		"native SOL":            func(c *Config) { c.Currency = "SOL" },
+		"bad currency":          func(c *Config) { c.Currency = "not-a-mint" },
+		"short delay":           func(c *Config) { c.WithdrawDelay = 10 },
+		"negative snapshot age": func(c *Config) { c.ChannelSnapshotMaxAgeSeconds = &negative },
+		"snapshot past delay":   func(c *Config) { c.ChannelSnapshotMaxAgeSeconds = &huge },
+		"no versions":           func(c *Config) { c.TransactionVersions = []txv1.Version{} },
+		"version two":           func(c *Config) { c.TransactionVersions = []txv1.Version{2} },
+	} {
+		config := base()
+		mutate(&config)
+		if _, err := NewServer(config, NewMemoryStore()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := NewServer(base(), nil); err == nil {
+		t.Error("a server without a store was built")
+	}
+	server, err := NewServer(base(), NewMemoryStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !server.FeePayer().Equals(w.sponsor.PublicKey()) {
+		t.Fatalf("fee payer %s", server.FeePayer())
+	}
+}
+
+func TestFinishCommitRefusesUnreservedOutcomes(t *testing.T) {
+	o := newOpened(t)
+	if _, err := o.w.server.FinishCommit(context.Background(), &Outcome{ChannelID: o.channel.ID.String()}); codeOf(t, err) != CodePayloadType {
+		t.Fatalf("an unreserved outcome committed: %v", err)
+	}
+}
+
+// The sponsor broadcasts a co-signed deposit only after a clean
+// simulation; a deposit that lands but fails onchain is reported as such.
+func TestDepositCommitRefusesFailingTransactions(t *testing.T) {
+	ctx := context.Background()
+	commit := func(w *world) error {
+		t.Helper()
+		requirements := w.requirements()
+		channel, payload, err := BuildDeposit(w.payer, requirements, w.terms(requirements), 5000, solana.Hash{}, w.openSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		access, err := w.server.VerifyAndReservePayment(ctx, w.header(requirements, payload), "0.001")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.rpc.onSend = func([]byte) { w.openOnChain(channel, 5000) }
+		if err := w.server.MarkHandlerSucceeded(ctx, access.Outcome); err != nil {
+			t.Fatal(err)
+		}
+		_, err = w.server.FinishCommit(ctx, access.Outcome)
+		return err
+	}
+	w := newWorld(t, nil)
+	w.rpc.simulation = &rpc.SimulateTransactionResult{Err: "InstructionError", Logs: []string{"insufficient funds"}}
+	if err := commit(w); codeOf(t, err) != CodeSettlementSimulation || len(w.rpc.sent) != 0 {
+		t.Fatalf("failed simulation: %v, sent %d", err, len(w.rpc.sent))
+	}
+	w = newWorld(t, nil)
+	w.rpc.failed = map[solana.Signature]bool{}
+	w.rpc.onSend = nil
+	sendHook := func(wire []byte) {
+		tx, err := txv1.Decode(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.rpc.failed[tx.Signatures[0]] = true
+	}
+	requirements := w.requirements()
+	channel, payload, err := BuildDeposit(w.payer, requirements, w.terms(requirements), 5000, solana.Hash{}, w.openSlot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := w.server.VerifyAndReservePayment(ctx, w.header(requirements, payload), "0.001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.rpc.onSend = func(wire []byte) { sendHook(wire); w.openOnChain(channel, 5000) }
+	if err := w.server.MarkHandlerSucceeded(ctx, access.Outcome); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.server.FinishCommit(ctx, access.Outcome); codeOf(t, err) != CodeSettlementSimulation {
+		t.Fatalf("a deposit that landed and failed: %v", err)
+	}
 }

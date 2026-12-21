@@ -43,6 +43,10 @@ type fakeRPC struct {
 	sent     [][]byte
 	landed   map[solana.Signature]bool
 	onSend   func(wire []byte)
+	// simulation, when set, is the simulation result every call returns.
+	simulation *rpc.SimulateTransactionResult
+	// failed marks landed signatures whose transaction failed onchain.
+	failed map[solana.Signature]bool
 }
 
 func (f *fakeRPC) GetAccountInfoWithOpts(_ context.Context, key solana.PublicKey, _ *rpc.GetAccountInfoOpts) (*rpc.GetAccountInfoResult, error) {
@@ -76,12 +80,18 @@ func (f *fakeRPC) GetSignatureStatuses(_ context.Context, _ bool, signatures ...
 	for i, signature := range signatures {
 		if f.landed[signature] {
 			out.Value[i] = &rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusConfirmed}
+			if f.failed[signature] {
+				out.Value[i].Err = map[string]any{"InstructionError": []any{0, "Custom"}}
+			}
 		}
 	}
 	return out, nil
 }
 
 func (f *fakeRPC) SimulateRawTransactionWithOpts(context.Context, []byte, *rpc.SimulateTransactionOpts) (*rpc.SimulateTransactionResponse, error) {
+	if f.simulation != nil {
+		return &rpc.SimulateTransactionResponse{Value: f.simulation}, nil
+	}
 	return &rpc.SimulateTransactionResponse{Value: &rpc.SimulateTransactionResult{}}, nil
 }
 
