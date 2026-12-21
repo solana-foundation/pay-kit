@@ -153,14 +153,19 @@ For `mpp/session`: both sides ship.
 Client side:
 
 - session challenge parsing and selection (`ParseSessionChallenge`,
-  `SelectSessionChallenge` with network/currency/mode filters; omitted
-  or empty `modes` means push-only),
-- payment-channel open builders driven by the challenge (deposit
-  defaults to the cap, grace period 900s, random salt, token program
-  resolved from the currency so Token-2022 mints work, operator as fee
-  payer with a payer partial-sign, challenge `recentBlockhash` echo,
-  `PendingServerSignature` placeholder) for push and pull/clientVoucher,
-- `ActiveSession` voucher signing with the prepare/record watermark
+  `SelectSessionChallenge` with network/currency filters),
+- the payment-channel opener (`CreatePaymentChannelSessionOpener`): it
+  refuses an out-of-spec challenge (`ValidateSessionChallenge`: network,
+  decimals, token program, grace period; unknown channel program, native
+  SOL, `feePayer` without `feePayerKey`, unauthorized operator vouchers),
+  signs over the challenge `recentBlockhash` only once the client's own
+  RPC confirms it (`VerifyOpenBlockhash`), opens at `recentSlot`, locks
+  the caller's deposit (`ClientSignedOpen`/`OperatorSignedOpen`, never the
+  challenge's `suggestedDeposit`) and leaves the `feePayerKey` slot empty
+  for the server when it sponsors fees; version 0 opens only,
+- `ActiveSession` voucher, `use`, `topUp` and close actions
+  (`PaymentChannelOpen.BuildTopUpTransaction` builds the top-up),
+  with the prepare/record watermark
   split, `SessionConsumer` for metered deliveries, and the metered SSE
   layer (`SseDecoder`, `MeteredSseSession`, `MeteredSseStream`,
   `HTTPCommitTransport`).
@@ -168,20 +173,22 @@ Client side:
 Server side (`NewSession`, mirroring the TypeScript `session()` method
 over the rust `SessionServer` core):
 
-- HMAC-bound 402 session challenges (`Session.Challenge`): cap clamped
-  to the server max, `minVoucherDelta` only when positive, `modes`
-  omitted when push-only, `pullVoucherStrategy` only when pull is
-  offered, optional `recentBlockhash` prefetch via the configured RPC
-  client,
+- HMAC-bound 402 session challenges (`Session.Challenge`) carrying the
+  price, deposit bounds, grace period, idle-timeout offer, voucher signer,
+  sponsor key and the `recentBlockhash`/`recentSlot` the open must use,
 - credential verification (`Session.VerifyCredential`) dispatching the
-  open / voucher / commit / topUp / close actions over an atomic
-  per-channel `ChannelStore` with the harness-tested voucher check
-  order, idempotent open replays that never reset the watermark, and a
-  re-drivable close until a settlement signature is recorded,
-- on-chain open handling: structural `VerifyOpenTx` for client-broadcast
-  opens (legacy and v0 encodings, payload signature binding, channel
-  PDA re-derivation) and `SubmitOpenTx` server broadcast that completes
-  the fee-payer signature and waits for confirmation,
+  open / voucher / use / topUp / close actions over an atomic
+  per-channel `ChannelStore`: idempotent open replays that never reset
+  the watermark, operator-signed `use` charged once per
+  Idempotency-Key, and a re-drivable close until a settlement signature
+  is recorded,
+- fail-closed funding verification: every open and top-up transaction
+  must be a version 0 message with static accounts over the challenged
+  blockhash, name the expected fee payer, contain exactly the declared
+  channel instruction (V1 or the hooked V2 profile) plus bounded
+  ComputeBudget instructions, grant no unused account privilege and carry
+  every client signature; the server co-signs a sponsored transaction,
+  broadcasts it, and compares the confirmed channel account,
 - the reserve/commit metering side channel (`Session.Routes`) hosts
   mount at `POST /__402/session/deliveries` and
   `POST /__402/session/commit` (a TypeScript-server extension, not in
@@ -191,15 +198,10 @@ over the rust `SessionServer` core):
   consumes,
 - an idle-close watchdog (`CloseDelay`) and close settlement
   (settle_and_seal + Ed25519 precompile + distribute in one
-  merchant-signed transaction), both of which settle on-chain only when
-  a merchant `Signer` and an `RPC` client are configured; without them
-  payload claims are trusted as provided, matching rust with `rpc_url`
-  unset.
+  merchant-signed transaction), settled on-chain when a merchant
+  `Signer` is configured.
 
-Out of scope: pull sessions on both sides, including the SPL `approve`
-delegation transaction for
-non-channel pull opens (the on-chain delegation happens out of band),
-and a `SessionFetch`-style drop-in fetch wrapper. The TypeScript
+Out of scope: version 1 transactions (SIMD-0385) and a `SessionFetch`-style drop-in fetch wrapper. The TypeScript
 `SessionFetchClient` semantics that wrapper would own (per-channel
 commit watermark reset on re-open, failed-commit retryability without
 latching) therefore have no Go counterpart; the `ActiveSession`

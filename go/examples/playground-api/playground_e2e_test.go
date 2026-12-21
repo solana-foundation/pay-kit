@@ -122,8 +122,9 @@ func TestPlaygroundSessionE2ESurfpool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseSessionChallenge: %v", err)
 	}
-	if request.RecentBlockhash == nil {
-		t.Fatal("challenge missing recentBlockhash")
+	blockhash, err := client.VerifyOpenBlockhash(ctx, rpcClient, request)
+	if err != nil {
+		t.Fatalf("VerifyOpenBlockhash: %v", err)
 	}
 
 	// 2. Open: the client derives the channel and partial-signs as the payer;
@@ -132,8 +133,8 @@ func TestPlaygroundSessionE2ESurfpool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEphemeralSessionSigner: %v", err)
 	}
-	opener, err := client.CreatePaymentChannelSessionOpener(request, payer, sessionSigner, "",
-		client.PaymentChannelSessionOpenOptions{})
+	opener, err := client.CreatePaymentChannelSessionOpener(request, payer, sessionSigner, blockhash,
+		client.ClientSignedOpen(1_000_000), client.PaymentChannelSessionOpenOptions{})
 	if err != nil {
 		t.Fatalf("CreatePaymentChannelSessionOpener: %v", err)
 	}

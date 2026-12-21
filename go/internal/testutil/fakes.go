@@ -32,7 +32,12 @@ func NewPrivateKey() solana.PrivateKey {
 type FakeRPC struct {
 	mu sync.Mutex
 
-	Blockhash  solana.Hash
+	Blockhash solana.Hash
+	// Slot is the context slot of GetLatestBlockhash responses.
+	Slot uint64
+	// Accounts are raw accounts served by GetAccountInfoWithOpts before
+	// the mint table.
+	Accounts   map[string]*rpc.Account
 	MintOwners map[string]solana.PublicKey
 	// MintDecimals, when set for a mint in MintOwners, makes the account
 	// carry a real 82-byte initialized mint layout with these decimals.
@@ -65,6 +70,7 @@ func NewFakeRPC() *FakeRPC {
 		AccountData:  map[string][]byte{},
 		Statuses:     map[string]*rpc.SignatureStatusesResult{},
 		BySig:        map[string]*solana.Transaction{},
+		Accounts:     map[string]*rpc.Account{},
 		TxVersion:    "0",
 	}
 }
@@ -75,6 +81,9 @@ func NewFakeRPC() *FakeRPC {
 func (f *FakeRPC) GetAccountInfoWithOpts(_ context.Context, account solana.PublicKey, _ *rpc.GetAccountInfoOpts) (*rpc.GetAccountInfoResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if raw, ok := f.Accounts[account.String()]; ok {
+		return &rpc.GetAccountInfoResult{Value: raw}, nil
+	}
 	owner, ok := f.MintOwners[account.String()]
 	if !ok {
 		return nil, rpc.ErrNotFound
@@ -96,7 +105,8 @@ func (f *FakeRPC) GetAccountInfoWithOpts(_ context.Context, account solana.Publi
 // GetLatestBlockhash returns the canned Blockhash on the fake RPC.
 func (f *FakeRPC) GetLatestBlockhash(_ context.Context, _ rpc.CommitmentType) (*rpc.GetLatestBlockhashResult, error) {
 	return &rpc.GetLatestBlockhashResult{
-		Value: &rpc.LatestBlockhashResult{Blockhash: f.Blockhash},
+		RPCContext: rpc.RPCContext{Context: rpc.Context{Slot: f.Slot}},
+		Value:      &rpc.LatestBlockhashResult{Blockhash: f.Blockhash},
 	}, nil
 }
 

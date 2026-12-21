@@ -1,665 +1,464 @@
 package client
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	solana "github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
 
 	"github.com/solana-foundation/pay-kit/go/internal/testutil"
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
-func u64ptr(v uint64) *uint64 { return &v }
+const (
+	testBlockhash  = "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N"
+	testRecentSlot = 250_000_000
+)
 
-func strptr(v string) *string { return &v }
+func ptr[T any](value T) *T { return &value }
 
-// testRecentSlot is the challenge recentSlot used across these tests (the
-// server pre-fetches it alongside recentBlockhash).
-const testRecentSlot = uint64(321_654_987)
-
-func testSessionRequest(operator, recipient solana.PublicKey) intents.SessionRequest {
-	network := "localnet"
-	strategy := intents.SessionPullVoucherStrategyClientVoucher
-	recentSlot := intents.U64String(testRecentSlot)
+// testSessionRequest is a valid client-signed devnet USDC challenge.
+func testSessionRequest(recipient solana.PublicKey) intents.SessionRequest {
+	slot := intents.DecimalU64(testRecentSlot)
+	signer := intents.SessionVoucherSignerClient
 	return intents.SessionRequest{
-		Cap:                 "1000",
-		Currency:            "USDC",
-		Network:             &network,
-		Operator:            operator.String(),
-		Recipient:           recipient.String(),
-		Modes:               []intents.SessionMode{intents.SessionModePull},
-		PullVoucherStrategy: &strategy,
-		RecentSlot:          &recentSlot,
-	}
-}
-
-func decodeOpenTransaction(t *testing.T, encoded string) *solana.Transaction {
-	t.Helper()
-	tx, err := solanatx.DecodeTransactionBase64(encoded)
-	if err != nil {
-		t.Fatalf("decode open transaction: %v", err)
-	}
-	if tx.Message.GetVersion() != solana.MessageVersionV0 {
-		t.Fatalf("open transaction version = %v, want v0", tx.Message.GetVersion())
-	}
-	return tx
-}
-
-func TestDerivePaymentChannelOpenUsesChallengeDefaultsAndSplits(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	splitRecipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	request.Splits = []intents.SessionSplit{{Recipient: splitRecipient.String(), BPS: 10}}
-
-	payer := testutil.NewPrivateKey().PublicKey()
-	authorizedSigner := testutil.NewPrivateKey().PublicKey()
-	open, err := DerivePaymentChannelOpen(request, payer, authorizedSigner, PaymentChannelOpenOptions{
-		Salt: u64ptr(42),
-	})
-	if err != nil {
-		t.Fatalf("DerivePaymentChannelOpen: %v", err)
-	}
-
-	if !open.Payer.Equals(payer) {
-		t.Fatalf("payer = %s, want %s", open.Payer, payer)
-	}
-	if !open.Payee.Equals(recipient) {
-		t.Fatalf("payee = %s, want challenge recipient", open.Payee)
-	}
-	if !open.AuthorizedSigner.Equals(authorizedSigner) {
-		t.Fatalf("authorizedSigner = %s", open.AuthorizedSigner)
-	}
-	// RentPayer is the challenge operator (the gasless fee payer) and must not
-	// be conflated with the authorizedSigner.
-	if !open.RentPayer.Equals(operator) {
-		t.Fatalf("rentPayer = %s, want challenge operator %s", open.RentPayer, operator)
-	}
-	if !open.OpenChannelParams().RentPayer.Equals(operator) {
-		t.Fatalf("OpenChannelParams().RentPayer = %s, want operator %s", open.OpenChannelParams().RentPayer, operator)
-	}
-	if open.Deposit != 1000 {
-		t.Fatalf("deposit = %d, want challenge cap 1000", open.Deposit)
-	}
-	if open.GracePeriod != DefaultGracePeriodSeconds {
-		t.Fatalf("gracePeriod = %d, want %d", open.GracePeriod, DefaultGracePeriodSeconds)
-	}
-	if open.Salt != 42 {
-		t.Fatalf("salt = %d, want 42", open.Salt)
-	}
-	if open.OpenSlot != testRecentSlot {
-		t.Fatalf("openSlot = %d, want challenge recentSlot %d", open.OpenSlot, testRecentSlot)
-	}
-	if len(open.Recipients) != 1 || !open.Recipients[0].Recipient.Equals(splitRecipient) || open.Recipients[0].Bps != 10 {
-		t.Fatalf("recipients = %+v, want challenge split", open.Recipients)
-	}
-	// Localnet resolves to the mainnet USDC mint (Surfpool clones mainnet state).
-	if open.Mint.String() != paycore.USDCMainnetMint {
-		t.Fatalf("mint = %s, want mainnet USDC", open.Mint)
-	}
-	if open.TokenProgram.String() != paycore.TokenProgram {
-		t.Fatalf("tokenProgram = %s, want SPL Token", open.TokenProgram)
-	}
-	if !open.ProgramID.Equals(paymentchannels.ProgramPubkey()) {
-		t.Fatalf("programID = %s, want canonical", open.ProgramID)
-	}
-	expectedChannel, _, err := paymentchannels.FindChannelPDAForProgram(
-		payer, recipient, open.Mint, authorizedSigner, 42, testRecentSlot, open.ProgramID)
-	if err != nil {
-		t.Fatalf("FindChannelPDAForProgram: %v", err)
-	}
-	if !open.ChannelID.Equals(expectedChannel) {
-		t.Fatalf("channelID = %s, want %s", open.ChannelID, expectedChannel)
-	}
-}
-
-func TestDerivePaymentChannelOpenHonorsExplicitOptions(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	splitRecipient := testutil.NewPrivateKey().PublicKey()
-	programID := testutil.NewPrivateKey().PublicKey()
-	tokenProgram := solana.MustPublicKeyFromBase58(paycore.Token2022Program)
-	request := testSessionRequest(operator, recipient)
-	request.Cap = "not-a-number"
-	request.Splits = []intents.SessionSplit{{Recipient: "not-a-pubkey", BPS: 999}}
-
-	gracePeriod := uint32(12)
-	open, err := DerivePaymentChannelOpen(
-		request,
-		testutil.NewPrivateKey().PublicKey(),
-		testutil.NewPrivateKey().PublicKey(),
-		PaymentChannelOpenOptions{
-			Deposit:      u64ptr(55),
-			GracePeriod:  &gracePeriod,
-			ProgramID:    &programID,
-			Recipients:   []paymentchannels.Distribution{{Recipient: splitRecipient, Bps: 25}},
-			Salt:         u64ptr(7),
-			TokenProgram: &tokenProgram,
+		Amount:           "25",
+		Currency:         "USDC",
+		Recipient:        recipient.String(),
+		MinimumDeposit:   ptr("100"),
+		SuggestedDeposit: ptr("1000"),
+		MethodDetails: intents.SessionMethodDetails{
+			Network:            "devnet",
+			ChannelProgram:     paymentchannels.ProgramID,
+			RecentBlockhash:    ptr(testBlockhash),
+			RecentSlot:         &slot,
+			Decimals:           ptr(uint8(6)),
+			TokenProgram:       ptr(paycore.TokenProgram),
+			VoucherSigner:      &signer,
+			GracePeriodSeconds: ptr(uint32(900)),
 		},
-	)
-	if err != nil {
-		t.Fatalf("DerivePaymentChannelOpen: %v", err)
-	}
-
-	if open.Deposit != 55 {
-		t.Fatalf("deposit = %d, want explicit 55", open.Deposit)
-	}
-	if open.GracePeriod != 12 {
-		t.Fatalf("gracePeriod = %d, want explicit 12", open.GracePeriod)
-	}
-	if !open.ProgramID.Equals(programID) {
-		t.Fatalf("programID = %s, want explicit", open.ProgramID)
-	}
-	if !open.TokenProgram.Equals(tokenProgram) {
-		t.Fatalf("tokenProgram = %s, want explicit Token-2022", open.TokenProgram)
-	}
-	if len(open.Recipients) != 1 || !open.Recipients[0].Recipient.Equals(splitRecipient) || open.Recipients[0].Bps != 25 {
-		t.Fatalf("recipients = %+v, want explicit", open.Recipients)
 	}
 }
 
-func TestDerivePaymentChannelOpenResolvesToken2022FromCurrency(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	request.Currency = "PYUSD"
+// blockhashRPC answers isBlockhashValid with live, or fails with err.
+type blockhashRPC struct {
+	live bool
+	err  error
+}
 
-	open, err := DerivePaymentChannelOpen(
-		request,
-		testutil.NewPrivateKey().PublicKey(),
-		testutil.NewPrivateKey().PublicKey(),
-		PaymentChannelOpenOptions{Salt: u64ptr(1)},
-	)
-	if err != nil {
-		t.Fatalf("DerivePaymentChannelOpen: %v", err)
+func (r blockhashRPC) IsBlockhashValid(context.Context, solana.Hash, rpc.CommitmentType) (*rpc.IsValidBlockhashResult, error) {
+	if r.err != nil {
+		return nil, r.err
 	}
-	if open.TokenProgram.String() != paycore.Token2022Program {
-		t.Fatalf("tokenProgram = %s, want Token-2022 for PYUSD", open.TokenProgram)
+	return &rpc.IsValidBlockhashResult{Value: r.live}, nil
+}
+
+func provenBlockhash() OpenBlockhash {
+	return OpenBlockhashFromClientCluster(solana.MustHashFromBase58(testBlockhash))
+}
+
+func isInvalidChallenge(err error) bool {
+	var sdkErr *core.Error
+	return errors.As(err, &sdkErr) && sdkErr.Code == core.ErrCodeInvalidChallenge
+}
+
+func openFor(t *testing.T, request intents.SessionRequest, payer, session solana.PrivateKey, authorization SessionOpenAuthorization, options PaymentChannelSessionOpenOptions) (PaymentChannelSessionOpen, error) {
+	t.Helper()
+	return CreatePaymentChannelSessionOpener(request, payer, session, provenBlockhash(), authorization, options)
+}
+
+func TestVerifyOpenBlockhash(t *testing.T) {
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	got, err := VerifyOpenBlockhash(context.Background(), blockhashRPC{live: true}, request)
+	if err != nil || got.Hash().String() != testBlockhash {
+		t.Fatalf("live blockhash: %v %v", got.Hash(), err)
 	}
-	if open.Mint.String() != paycore.PYUSDMainnetMint {
-		t.Fatalf("mint = %s, want mainnet PYUSD", open.Mint)
+	if _, err := VerifyOpenBlockhash(context.Background(), blockhashRPC{live: false}, request); !isInvalidChallenge(err) {
+		t.Fatalf("a blockhash the cluster does not know must be an invalid challenge: %v", err)
+	}
+	if _, err := VerifyOpenBlockhash(context.Background(), blockhashRPC{err: errors.New("down")}, request); err == nil {
+		t.Fatal("an unreachable RPC must not prove the blockhash")
+	}
+	missing := request
+	missing.MethodDetails.RecentBlockhash = nil
+	if _, err := VerifyOpenBlockhash(context.Background(), blockhashRPC{live: true}, missing); !isInvalidChallenge(err) {
+		t.Fatalf("a missing recentBlockhash must be an invalid challenge: %v", err)
+	}
+	malformed := request
+	malformed.MethodDetails.RecentBlockhash = ptr("not-a-hash")
+	if _, err := VerifyOpenBlockhash(context.Background(), blockhashRPC{live: true}, malformed); !isInvalidChallenge(err) {
+		t.Fatalf("a malformed recentBlockhash must be an invalid challenge: %v", err)
 	}
 }
 
-func TestDerivePaymentChannelOpenDefaultsToRandomSalt(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	payer := testutil.NewPrivateKey().PublicKey()
-	authorizedSigner := testutil.NewPrivateKey().PublicKey()
-
-	first, err := DerivePaymentChannelOpen(request, payer, authorizedSigner, PaymentChannelOpenOptions{})
-	if err != nil {
-		t.Fatalf("DerivePaymentChannelOpen: %v", err)
-	}
-	second, err := DerivePaymentChannelOpen(request, payer, authorizedSigner, PaymentChannelOpenOptions{})
-	if err != nil {
-		t.Fatalf("DerivePaymentChannelOpen: %v", err)
-	}
-	if first.Salt == second.Salt {
-		t.Fatalf("two derived opens reused salt %d; want random default", first.Salt)
-	}
-	if first.ChannelID.Equals(second.ChannelID) {
-		t.Fatal("two derived opens reused the channel PDA; want salt-unique channels")
-	}
-}
-
-func TestDerivePaymentChannelOpenRejectsInvalidChallengeValues(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	payer := testutil.NewPrivateKey().PublicKey()
-	authorizedSigner := testutil.NewPrivateKey().PublicKey()
-
+func TestNegotiateOpenVersion(t *testing.T) {
+	v0, v1 := intents.TransactionVersionV0, intents.TransactionVersionV1
 	cases := []struct {
-		name    string
-		mutate  func(*intents.SessionRequest)
-		wantErr string
+		name       string
+		advertised *[]intents.TransactionVersion
+		max        *intents.TransactionVersion
+		want       string // "" is a version 0 build, else an error substring
 	}{
-		{"native SOL", func(r *intents.SessionRequest) { r.Currency = "SOL" }, "SPL token"},
-		{"bad cap", func(r *intents.SessionRequest) { r.Cap = "not-a-number" }, "session cap"},
-		{"bad recipient", func(r *intents.SessionRequest) { r.Recipient = "not-a-pubkey" }, "recipient"},
-		{"bad programId", func(r *intents.SessionRequest) { r.ProgramID = strptr("not-a-program") }, "programId"},
-		{"bad split", func(r *intents.SessionRequest) {
-			r.Splits = []intents.SessionSplit{{Recipient: "not-a-pubkey", BPS: 10}}
-		}, "split recipient"},
+		{"absent is version 0", nil, nil, ""},
+		{"both builds version 0", &[]intents.TransactionVersion{v0, v1}, nil, ""},
+		{"signer capped at 0", &[]intents.TransactionVersion{v0, v1}, &v0, ""},
+		{"empty advertisement", &[]intents.TransactionVersion{}, nil, "advertises no transaction version"},
+		{"signer cannot sign", &[]intents.TransactionVersion{v1}, &v0, "signs up to version 0"},
+		{"client cannot build", &[]intents.TransactionVersion{v1}, nil, "this client builds up to version 0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			request := testSessionRequest(operator, recipient)
-			tc.mutate(&request)
-			_, err := DerivePaymentChannelOpen(request, payer, authorizedSigner, PaymentChannelOpenOptions{})
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
+			version, err := negotiateOpenVersion(tc.advertised, tc.max)
+			if tc.want == "" {
+				if err != nil || version != v0 {
+					t.Fatalf("version %d err %v", version, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
 	}
 }
 
-func TestDerivePaymentChannelOpenRequiresChallengeRecentSlot(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	request.RecentSlot = nil
-
-	_, err := DerivePaymentChannelOpen(
-		request,
-		testutil.NewPrivateKey().PublicKey(),
-		testutil.NewPrivateKey().PublicKey(),
-		PaymentChannelOpenOptions{Salt: u64ptr(1)},
-	)
-	if err == nil || !strings.Contains(err.Error(), "recentSlot") {
-		t.Fatalf("error = %v, want missing-recentSlot rejection", err)
+// TestOpenerRefusesOutOfSpecChallenges: each challenge edit is refused as an
+// invalid challenge before anything is signed; the unedited challenge (the
+// positive control) opens.
+func TestOpenerRefusesOutOfSpecChallenges(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
+	operator := ptr(testutil.NewPrivateKey().PublicKey().String())
+	operatorSigner := intents.SessionVoucherSignerOperator
+	proof := &intents.SessionAuthentication{Type: intents.SessionAuthenticationProof}
+	edits := map[string]func(*intents.SessionRequest){
+		"unknown network":         func(r *intents.SessionRequest) { r.MethodDetails.Network = "testnet" },
+		"missing decimals":        func(r *intents.SessionRequest) { r.MethodDetails.Decimals = nil },
+		"decimals over 9":         func(r *intents.SessionRequest) { r.MethodDetails.Decimals = ptr(uint8(10)) },
+		"system token program":    func(r *intents.SessionRequest) { r.MethodDetails.TokenProgram = ptr(paycore.SystemProgram) },
+		"zero grace period":       func(r *intents.SessionRequest) { r.MethodDetails.GracePeriodSeconds = ptr(uint32(0)) },
+		"missing grace period":    func(r *intents.SessionRequest) { r.MethodDetails.GracePeriodSeconds = nil },
+		"unknown channel program": func(r *intents.SessionRequest) { r.MethodDetails.ChannelProgram = paycore.SystemProgram },
+		"unknown ABI version":     func(r *intents.SessionRequest) { r.MethodDetails.ChannelVersion = ptr(uint8(3)) },
+		"hooks without version":   func(r *intents.SessionRequest) { r.MethodDetails.ChannelHooks = &paymentchannels.ChannelHooks{} },
+		"V2 on mainnet": func(r *intents.SessionRequest) {
+			r.MethodDetails.Network = "mainnet"
+			r.MethodDetails.ChannelVersion = ptr(paymentchannels.ChannelVersion2)
+		},
+		"native SOL":           func(r *intents.SessionRequest) { r.Currency = "sol" },
+		"missing recentSlot":   func(r *intents.SessionRequest) { r.MethodDetails.RecentSlot = nil },
+		"feePayer without key": func(r *intents.SessionRequest) { r.MethodDetails.FeePayer = ptr(true) },
+		"operator without key": func(r *intents.SessionRequest) { r.MethodDetails.VoucherSigner = &operatorSigner },
+		"unauthorized operator": func(r *intents.SessionRequest) {
+			r.MethodDetails.VoucherSigner, r.MethodDetails.Operator = &operatorSigner, operator
+		},
+		"malformed recipient": func(r *intents.SessionRequest) { r.Recipient = "nope" },
 	}
-
-	// An explicit options override satisfies the requirement without a
-	// challenge openSlot, and wins over the challenge when both are set.
-	open, err := DerivePaymentChannelOpen(
-		request,
-		testutil.NewPrivateKey().PublicKey(),
-		testutil.NewPrivateKey().PublicKey(),
-		PaymentChannelOpenOptions{Salt: u64ptr(1), OpenSlot: u64ptr(777)},
-	)
-	if err != nil {
-		t.Fatalf("DerivePaymentChannelOpen with override: %v", err)
+	base := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	options := PaymentChannelSessionOpenOptions{Authentication: proof}
+	if _, err := openFor(t, base, payer, session, ClientSignedOpen(1000), options); err != nil {
+		t.Fatalf("positive control: %v", err)
 	}
-	if open.OpenSlot != 777 {
-		t.Fatalf("openSlot = %d, want override 777", open.OpenSlot)
+	for name, edit := range edits {
+		t.Run(name, func(t *testing.T) {
+			request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+			edit(&request)
+			if _, err := openFor(t, request, payer, session, ClientSignedOpen(1000), options); !isInvalidChallenge(err) {
+				t.Fatalf("err = %v, want an invalid challenge", err)
+			}
+		})
 	}
 }
 
-func TestBuildOpenPaymentChannelTransactionPartiallySignsForOperatorBroadcast(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	payerSigner := testutil.NewPrivateKey()
-	authorizedSigner := testutil.NewPrivateKey().PublicKey()
-	blockhash := solana.HashFromBytes(testutil.NewPrivateKey().PublicKey().Bytes())
+func TestOpenerDoesNotBuildV2Channels(t *testing.T) {
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	request.MethodDetails.ChannelVersion = ptr(paymentchannels.ChannelVersion2)
+	_, err := openFor(t, request, testutil.NewPrivateKey(), testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
+	if !errors.Is(err, ErrChannelVersionNotBuildable) || isInvalidChallenge(err) {
+		t.Fatalf("err = %v, want ErrChannelVersionNotBuildable", err)
+	}
+}
 
-	built, err := BuildOpenPaymentChannelTransaction(BuildOpenPaymentChannelTransactionParams{
-		Request:          request,
-		Signer:           payerSigner,
-		AuthorizedSigner: authorizedSigner,
-		RecentBlockhash:  blockhash.String(),
-		Options:          PaymentChannelOpenOptions{Salt: u64ptr(99)},
-	})
+// decodeOpen decodes the open action's transaction and its single
+// instruction.
+func decodeOpen(t *testing.T, action intents.SessionAction) (*solana.Transaction, solana.CompiledInstruction) {
+	t.Helper()
+	if action.Open == nil {
+		t.Fatal("not an open action")
+	}
+	tx, err := solanatx.DecodeTransactionBase64(action.Open.Transaction)
 	if err != nil {
-		t.Fatalf("BuildOpenPaymentChannelTransaction: %v", err)
-	}
-
-	expected, err := DerivePaymentChannelOpen(request, payerSigner.PublicKey(), authorizedSigner, PaymentChannelOpenOptions{
-		Salt: u64ptr(99),
-	})
-	if err != nil {
-		t.Fatalf("DerivePaymentChannelOpen: %v", err)
-	}
-	if !built.ChannelID.Equals(expected.ChannelID) {
-		t.Fatalf("channelID = %s, want %s", built.ChannelID, expected.ChannelID)
-	}
-
-	tx := decodeOpenTransaction(t, built.Transaction)
-	if !tx.Message.AccountKeys[0].Equals(operator) {
-		t.Fatalf("fee payer = %s, want challenge operator", tx.Message.AccountKeys[0])
+		t.Fatal(err)
 	}
 	if len(tx.Message.Instructions) != 1 {
-		t.Fatalf("instructions = %d, want 1", len(tx.Message.Instructions))
+		t.Fatalf("open carries %d instructions, want the bare open", len(tx.Message.Instructions))
 	}
-	if tx.Message.RecentBlockhash != blockhash {
-		t.Fatalf("recentBlockhash = %s, want explicit %s", tx.Message.RecentBlockhash, blockhash)
-	}
+	return tx, tx.Message.Instructions[0]
+}
 
-	// Fee-payer (operator) slot left zeroed for the server to complete.
-	if !tx.Signatures[0].IsZero() {
-		t.Fatalf("operator signature slot should be zeroed, got %s", tx.Signatures[0])
+func TestOpenerBuildsTheClientPaidOpen(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
+	recipient, coRecipient := testutil.NewPrivateKey().PublicKey(), testutil.NewPrivateKey().PublicKey()
+	request := testSessionRequest(recipient)
+	request.MethodDetails.DistributionSplits = []intents.SessionSplit{{Recipient: coRecipient.String(), ShareBps: 250}}
+	opened, err := openFor(t, request, payer, session, ClientSignedOpen(1000),
+		PaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{Salt: ptr(uint64(7))}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	payerIndex := -1
-	for i, key := range tx.Message.Signers() {
-		if key.Equals(payerSigner.PublicKey()) {
-			payerIndex = i
-			break
+	payload := opened.Action.Open
+	mint := solana.MustPublicKeyFromBase58(paycore.USDCDevnetMint)
+	channel, _, err := paymentchannels.FindChannelPDA(payer.PublicKey(), recipient, mint, session.PublicKey(), 7, testRecentSlot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.ChannelID != channel.String() || opened.Session.ChannelID() != channel {
+		t.Fatalf("channel %s, want %s", payload.ChannelID, channel)
+	}
+	if payload.Payer != payer.PublicKey().String() || payload.Payee != recipient.String() ||
+		payload.Mint != mint.String() || payload.AuthorizedSigner != session.PublicKey().String() ||
+		payload.DepositAmount != "1000" || payload.Salt != 7 || payload.OpenSlot != testRecentSlot ||
+		payload.GracePeriodSeconds != 900 || len(payload.DistributionSplits) != 1 ||
+		payload.DistributionSplits[0].ShareBps != 250 {
+		t.Fatalf("open payload = %+v", payload)
+	}
+	tx, ix := decodeOpen(t, opened.Action)
+	if tx.Message.AccountKeys[0] != payer.PublicKey() || tx.Message.RecentBlockhash.String() != testBlockhash {
+		t.Fatalf("fee payer %s blockhash %s", tx.Message.AccountKeys[0], tx.Message.RecentBlockhash)
+	}
+	if tx.Message.AccountKeys[ix.ProgramIDIndex].String() != paymentchannels.ProgramID || ix.Data[0] != paymentchannels.OpenDiscriminator {
+		t.Fatal("the instruction is not the payment-channels open")
+	}
+	if err := solanatx.VerifyClientSignatures(tx, nil); err != nil {
+		t.Fatalf("the payer's signature does not verify: %v", err)
+	}
+	// The open action survives the strict wire decoder.
+	raw, err := json.Marshal(opened.Action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded intents.SessionAction
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.Open == nil {
+		t.Fatalf("open action does not decode: %v", err)
+	}
+}
+
+// TestSponsoredOpenLeavesTheFeePayerSlot: feePayer=true makes feePayerKey
+// the fee payer and rent payer, its slot left empty for the server.
+func TestSponsoredOpenLeavesTheFeePayerSlot(t *testing.T) {
+	payer, session, sponsor := testutil.NewPrivateKey(), testutil.NewPrivateKey(), testutil.NewPrivateKey().PublicKey()
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	request.MethodDetails.FeePayer = ptr(true)
+	request.MethodDetails.FeePayerKey = ptr(sponsor.String())
+	opened, err := openFor(t, request, payer, session, ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, ix := decodeOpen(t, opened.Action)
+	if tx.Message.AccountKeys[0] != sponsor {
+		t.Fatalf("fee payer = %s, want the sponsor", tx.Message.AccountKeys[0])
+	}
+	if !tx.Signatures[0].IsZero() {
+		t.Fatal("the sponsor's slot must be left empty")
+	}
+	if err := solanatx.VerifyClientSignatures(tx, &sponsor); err != nil {
+		t.Fatalf("payer signature: %v", err)
+	}
+	// Accounts: payer, rentPayer, ...
+	if tx.Message.AccountKeys[ix.Accounts[1]] != sponsor {
+		t.Fatalf("rent payer = %s, want the sponsor", tx.Message.AccountKeys[ix.Accounts[1]])
+	}
+}
+
+func TestOpenerUsesTheChallengeTokenProgram(t *testing.T) {
+	payer := testutil.NewPrivateKey()
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	request.MethodDetails.TokenProgram = ptr(paycore.Token2022Program)
+	opened, err := openFor(t, request, payer, testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened.Open.TokenProgram.String() != paycore.Token2022Program {
+		t.Fatalf("token program = %s", opened.Open.TokenProgram)
+	}
+	payerToken, err := solanatx.FindAssociatedTokenAddressWithProgram(payer.PublicKey(), opened.Open.Mint, opened.Open.TokenProgram)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, _ := decodeOpen(t, opened.Action)
+	found := false
+	for _, key := range tx.Message.AccountKeys {
+		found = found || key == payerToken
+	}
+	if !found {
+		t.Fatal("the open does not use the Token-2022 payer account")
+	}
+}
+
+// TestTheDepositIsTheCallers: the challenge's suggestedDeposit is never
+// used; the authorized deposit must be positive and meet minimumDeposit.
+func TestTheDepositIsTheCallers(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	opened, err := openFor(t, request, payer, session, ClientSignedOpen(250), PaymentChannelSessionOpenOptions{})
+	if err != nil || opened.Action.Open.DepositAmount != "250" {
+		t.Fatalf("deposit: %v", err)
+	}
+	for name, authorization := range map[string]SessionOpenAuthorization{
+		"below minimum": ClientSignedOpen(99),
+		"zero":          ClientSignedOpen(0),
+		"zero value":    {},
+	} {
+		if _, err := openFor(t, request, payer, session, authorization, PaymentChannelSessionOpenOptions{}); err == nil {
+			t.Fatalf("%s deposit must be refused", name)
 		}
 	}
-	if payerIndex < 0 {
-		t.Fatal("payer signer is not a required transaction signer")
-	}
-	if tx.Signatures[payerIndex].IsZero() {
-		t.Fatal("payer signature missing; want partial sign")
-	}
 }
 
-func TestBuildOpenPaymentChannelTransactionUsesOperatorFeePayerAndChallengeBlockhash(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	challengeBlockhash := solana.HashFromBytes(testutil.NewPrivateKey().PublicKey().Bytes())
-	request.RecentBlockhash = strptr(challengeBlockhash.String())
-	payerSigner := testutil.NewPrivateKey()
-
-	// FeePayer explicitly set to the operator must succeed (gasless: the server
-	// records rentPayer == operator).
-	built, err := BuildOpenPaymentChannelTransaction(BuildOpenPaymentChannelTransactionParams{
-		Request:          request,
-		Signer:           payerSigner,
-		AuthorizedSigner: testutil.NewPrivateKey().PublicKey(),
-		FeePayer:         &operator,
-		Options:          PaymentChannelOpenOptions{Salt: u64ptr(123)},
-	})
+func TestGracePeriodIsBoundedByTheAuthorization(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	bounded, err := ClientSignedOpen(1000).WithMaxGracePeriod(899)
 	if err != nil {
-		t.Fatalf("BuildOpenPaymentChannelTransaction: %v", err)
+		t.Fatal(err)
 	}
-	tx := decodeOpenTransaction(t, built.Transaction)
-	if !tx.Message.AccountKeys[0].Equals(operator) {
-		t.Fatalf("fee payer = %s, want operator", tx.Message.AccountKeys[0])
+	if _, err := openFor(t, request, payer, session, bounded, PaymentChannelSessionOpenOptions{}); err == nil {
+		t.Fatal("a grace period over the authorized maximum must be refused")
 	}
-	if tx.Message.RecentBlockhash != challengeBlockhash {
-		t.Fatalf("recentBlockhash = %s, want challenge echo %s", tx.Message.RecentBlockhash, challengeBlockhash)
+	shorter := PaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{GracePeriodSeconds: ptr(uint32(600))}}
+	opened, err := openFor(t, request, payer, session, bounded, shorter)
+	if err != nil || opened.Action.Open.GracePeriodSeconds != 600 {
+		t.Fatalf("override: %v", err)
 	}
-}
-
-func TestBuildOpenPaymentChannelTransactionRejectsNonOperatorFeePayer(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	nonOperatorFeePayer := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	challengeBlockhash := solana.HashFromBytes(testutil.NewPrivateKey().PublicKey().Bytes())
-	request.RecentBlockhash = strptr(challengeBlockhash.String())
-
-	_, err := BuildOpenPaymentChannelTransaction(BuildOpenPaymentChannelTransactionParams{
-		Request:          request,
-		Signer:           testutil.NewPrivateKey(),
-		AuthorizedSigner: testutil.NewPrivateKey().PublicKey(),
-		FeePayer:         &nonOperatorFeePayer,
-		Options:          PaymentChannelOpenOptions{Salt: u64ptr(123)},
-	})
-	if err == nil || !strings.Contains(err.Error(), "FeePayer must equal the challenge operator") {
-		t.Fatalf("error = %v, want non-operator fee payer rejection", err)
+	if _, err := ClientSignedOpen(1).WithMaxGracePeriod(0); err == nil {
+		t.Fatal("a zero ceiling must be refused")
 	}
 }
 
-func TestBuildOpenPaymentChannelTransactionRequiresABlockhash(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-
-	_, err := BuildOpenPaymentChannelTransaction(BuildOpenPaymentChannelTransactionParams{
-		Request:          request,
-		Signer:           testutil.NewPrivateKey(),
-		AuthorizedSigner: testutil.NewPrivateKey().PublicKey(),
-		Options:          PaymentChannelOpenOptions{Salt: u64ptr(1)},
-	})
-	if err == nil || !strings.Contains(err.Error(), "recent blockhash") {
-		t.Fatalf("error = %v, want recent blockhash requirement", err)
+func TestOpenSlotOverrideMayOnlyBeEarlier(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	earlier := PaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{OpenSlot: ptr(uint64(testRecentSlot - 10))}}
+	opened, err := openFor(t, request, payer, session, ClientSignedOpen(1000), earlier)
+	if err != nil || opened.Action.Open.OpenSlot != testRecentSlot-10 {
+		t.Fatalf("earlier openSlot: %v", err)
+	}
+	later := PaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{OpenSlot: ptr(uint64(testRecentSlot + 1))}}
+	if _, err := openFor(t, request, payer, session, ClientSignedOpen(1000), later); err == nil {
+		t.Fatal("an openSlot ahead of recentSlot must be refused")
 	}
 }
 
-func TestCreatePaymentChannelSessionOpenerBuildsPullClientVoucherAction(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	payerSigner := testutil.NewPrivateKey()
-	sessionSigner := testutil.NewPrivateKey()
-	blockhash := solana.HashFromBytes(testutil.NewPrivateKey().PublicKey().Bytes())
-
-	opened, err := CreatePaymentChannelSessionOpener(
-		request, payerSigner, sessionSigner, blockhash.String(),
-		PaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{Salt: u64ptr(11)}},
-	)
+func TestApprovedPayoutMustMatch(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	approved, err := SessionPayoutFromRequest(request)
 	if err != nil {
-		t.Fatalf("CreatePaymentChannelSessionOpener: %v", err)
+		t.Fatal(err)
 	}
-
-	if !opened.Session.ChannelID().Equals(opened.Open.ChannelID) {
-		t.Fatalf("session channel = %s, want %s", opened.Session.ChannelID(), opened.Open.ChannelID)
+	options := PaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{ApprovedPayout: &approved}}
+	if _, err := openFor(t, request, payer, session, ClientSignedOpen(1000), options); err != nil {
+		t.Fatalf("approved payout: %v", err)
 	}
-	if opened.Action.Open == nil {
-		t.Fatal("expected open action")
-	}
-	payload := opened.Action.Open
-	if payload.Mode != intents.SessionModePull {
-		t.Fatalf("mode = %s, want pull", payload.Mode)
-	}
-	if payload.ChannelID == nil || *payload.ChannelID != opened.Open.ChannelID.String() {
-		t.Fatalf("channelId = %v, want %s", payload.ChannelID, opened.Open.ChannelID)
-	}
-	if payload.Payer == nil || *payload.Payer != payerSigner.PublicKey().String() {
-		t.Fatalf("payer = %v, want payer signer", payload.Payer)
-	}
-	if payload.AuthorizedSigner != sessionSigner.PublicKey().String() {
-		t.Fatalf("authorizedSigner = %s, want session signer", payload.AuthorizedSigner)
-	}
-	if payload.Signature != PendingServerSignature {
-		t.Fatalf("signature = %s, want pending placeholder", payload.Signature)
-	}
-	if payload.Transaction == nil {
-		t.Fatal("transaction missing; want payer-signed open tx attached")
-	}
-	if payload.TokenAccount != nil || payload.ApprovedAmount != nil {
-		t.Fatal("pull SPL-delegation fields must be unset for payment-channel opens")
-	}
-	tx := decodeOpenTransaction(t, *payload.Transaction)
-	if !tx.Message.AccountKeys[0].Equals(operator) {
-		t.Fatalf("fee payer = %s, want operator", tx.Message.AccountKeys[0])
+	request.MethodDetails.DistributionSplits = []intents.SessionSplit{{Recipient: testutil.NewPrivateKey().PublicKey().String(), ShareBps: 1}}
+	if _, err := openFor(t, request, payer, session, ClientSignedOpen(1000), options); err == nil {
+		t.Fatal("a split nobody approved must be refused")
 	}
 }
 
-func TestCreatePaymentChannelSessionOpenerAppliesSessionOptions(t *testing.T) {
+func TestOperatorSignedOpen(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
 	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	blockhash := solana.HashFromBytes(testutil.NewPrivateKey().PublicKey().Bytes())
+	signer := intents.SessionVoucherSignerOperator
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	request.MethodDetails.VoucherSigner = &signer
+	request.MethodDetails.Operator = ptr(operator.String())
+	proof := intents.SessionAuthentication{Type: intents.SessionAuthenticationProof, ChallengeID: "c", Payer: payer.PublicKey().String()}
 
-	expiresAt := int64(1234)
-	opened, err := CreatePaymentChannelSessionOpener(
-		request, testutil.NewPrivateKey(), testutil.NewPrivateKey(), blockhash.String(),
-		PaymentChannelSessionOpenOptions{
-			Open:       PaymentChannelOpenOptions{Salt: u64ptr(19)},
-			Signature:  strptr("operator-will-fill"),
-			Cumulative: u64ptr(20),
-			ExpiresAt:  &expiresAt,
-		},
-	)
+	if _, err := openFor(t, request, payer, session, OperatorSignedOpen(1000, operator), PaymentChannelSessionOpenOptions{}); err == nil {
+		t.Fatal("an operator open without the payer's proof must be refused")
+	}
+	other := OperatorSignedOpen(1000, testutil.NewPrivateKey().PublicKey())
+	if _, err := openFor(t, request, payer, session, other, PaymentChannelSessionOpenOptions{Authentication: &proof}); !isInvalidChallenge(err) {
+		t.Fatalf("another operator must be refused: %v", err)
+	}
+	opened, err := openFor(t, request, payer, session, OperatorSignedOpen(1000, operator), PaymentChannelSessionOpenOptions{Authentication: &proof})
 	if err != nil {
-		t.Fatalf("CreatePaymentChannelSessionOpener: %v", err)
+		t.Fatal(err)
 	}
-	if opened.Action.Open.Signature != "operator-will-fill" {
-		t.Fatalf("signature = %s, want explicit", opened.Action.Open.Signature)
+	if opened.Action.Open.AuthorizedSigner != operator.String() || opened.Action.Open.Authentication == nil {
+		t.Fatalf("operator open = %+v", opened.Action.Open)
 	}
-	voucher, err := opened.Session.PrepareIncrement(5)
+}
+
+func TestIdleTimeoutMustBeOffered(t *testing.T) {
+	payer, session := testutil.NewPrivateKey(), testutil.NewPrivateKey()
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	request.MethodDetails.IdleTimeoutOptionsSeconds = []uint32{60, 300}
+	opened, err := openFor(t, request, payer, session, ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{IdleTimeoutSeconds: ptr(uint32(300))})
+	if err != nil || *opened.Action.Open.IdleTimeoutSeconds != 300 {
+		t.Fatalf("offered timeout: %v", err)
+	}
+	if _, err := openFor(t, request, payer, session, ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{IdleTimeoutSeconds: ptr(uint32(120))}); err == nil {
+		t.Fatal("a timeout the server did not offer must be refused")
+	}
+}
+
+func TestOpenRefusesAnUnprovenBlockhash(t *testing.T) {
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	_, err := CreatePaymentChannelSessionOpener(request, testutil.NewPrivateKey(), testutil.NewPrivateKey(),
+		OpenBlockhash{}, ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
+	if err == nil {
+		t.Fatal("a zero blockhash must be refused")
+	}
+}
+
+func TestBuildTopUpTransaction(t *testing.T) {
+	payer := testutil.NewPrivateKey()
+	opened, err := openFor(t, testSessionRequest(testutil.NewPrivateKey().PublicKey()), payer, testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
 	if err != nil {
-		t.Fatalf("PrepareIncrement: %v", err)
+		t.Fatal(err)
 	}
-	if voucher.Data.Cumulative != "25" {
-		t.Fatalf("cumulative = %s, want resumed 20 + 5", voucher.Data.Cumulative)
-	}
-	if voucher.Data.ExpiresAt != 1234 {
-		t.Fatalf("expiresAt = %d, want explicit 1234", voucher.Data.ExpiresAt)
-	}
-}
-
-func TestCreateServerOpenedSessionOpenerUsesOperatorPayerWithoutTransaction(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	sessionSigner := testutil.NewPrivateKey()
-
-	opened, err := CreateServerOpenedPaymentChannelSessionOpener(
-		request, sessionSigner,
-		ServerOpenedPaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{Salt: u64ptr(13)}},
-	)
+	encoded, err := opened.Open.BuildTopUpTransaction(payer, payer.PublicKey(), provenBlockhash(), 500)
 	if err != nil {
-		t.Fatalf("CreateServerOpenedPaymentChannelSessionOpener: %v", err)
+		t.Fatal(err)
 	}
-	if !opened.Open.Payer.Equals(operator) {
-		t.Fatalf("payer = %s, want operator", opened.Open.Payer)
+	tx, err := solanatx.DecodeTransactionBase64(encoded)
+	if err != nil {
+		t.Fatal(err)
 	}
-	payload := opened.Action.Open
-	if payload == nil {
-		t.Fatal("expected open action")
+	ix := tx.Message.Instructions[0]
+	if len(tx.Message.Instructions) != 1 || ix.Data[0] != paymentchannels.TopUpDiscriminator {
+		t.Fatal("not a bare topUp")
 	}
-	if payload.Mode != intents.SessionModePull {
-		t.Fatalf("mode = %s, want pull", payload.Mode)
+	if err := solanatx.VerifyClientSignatures(tx, nil); err != nil {
+		t.Fatal(err)
 	}
-	if payload.Payer == nil || *payload.Payer != request.Operator {
-		t.Fatalf("payer = %v, want operator", payload.Payer)
+	if _, err := opened.Open.BuildTopUpTransaction(payer, payer.PublicKey(), provenBlockhash(), 0); err == nil {
+		t.Fatal("a zero top-up must be refused")
 	}
-	if payload.AuthorizedSigner != sessionSigner.PublicKey().String() {
-		t.Fatalf("authorizedSigner = %s", payload.AuthorizedSigner)
-	}
-	if payload.Signature != PendingServerSignature {
-		t.Fatalf("signature = %s, want pending placeholder", payload.Signature)
-	}
-	if payload.Transaction != nil {
-		t.Fatal("transaction must be unset for server-opened channels")
-	}
-	if payload.TokenAccount != nil || payload.ApprovedAmount != nil {
-		t.Fatal("pull SPL-delegation fields must be unset")
-	}
-}
-
-func TestSessionOpenerRejectsNonPullChallenge(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	request.Modes = []intents.SessionMode{intents.SessionModePush}
-	request.PullVoucherStrategy = nil
-
-	_, err := CreateServerOpenedPaymentChannelSessionOpener(
-		request, testutil.NewPrivateKey(), ServerOpenedPaymentChannelSessionOpenOptions{})
-	if err == nil || !strings.Contains(err.Error(), "pull mode") {
-		t.Fatalf("error = %v, want pull-mode rejection", err)
-	}
-}
-
-func TestSessionOpenerRejectsOperatedVoucherPullChallenge(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	operated := intents.SessionPullVoucherStrategyOperatedVoucher
-	request.PullVoucherStrategy = &operated
-
-	_, err := CreateServerOpenedPaymentChannelSessionOpener(
-		request, testutil.NewPrivateKey(), ServerOpenedPaymentChannelSessionOpenOptions{})
-	if err == nil || !strings.Contains(err.Error(), "does not advertise pull + clientVoucher") {
-		t.Fatalf("error = %v, want operated-voucher rejection", err)
+	if _, err := opened.Open.BuildTopUpTransaction(testutil.NewPrivateKey(), payer.PublicKey(), provenBlockhash(), 5); err == nil {
+		t.Fatal("a top-up signed by another key must be refused")
 	}
 }
 
 func TestNewEphemeralSessionSignerGeneratesDistinctKeys(t *testing.T) {
-	a, err := NewEphemeralSessionSigner()
+	first, err := NewEphemeralSessionSigner()
 	if err != nil {
-		t.Fatalf("NewEphemeralSessionSigner: %v", err)
+		t.Fatal(err)
 	}
-	b, err := NewEphemeralSessionSigner()
+	second, err := NewEphemeralSessionSigner()
 	if err != nil {
-		t.Fatalf("NewEphemeralSessionSigner: %v", err)
+		t.Fatal(err)
 	}
-	if a.PublicKey().Equals(b.PublicKey()) {
-		t.Fatal("two ephemeral session signers share a public key")
-	}
-	preimage := []byte("test-message")
-	sig, err := a.Sign(preimage)
-	if err != nil {
-		t.Fatalf("Sign: %v", err)
-	}
-	if sig.IsZero() {
-		t.Fatal("ephemeral signer produced a zero signature")
-	}
-}
-
-func TestSessionOpenerErrorPaths(t *testing.T) {
-	recipient := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	blockhash := solana.HashFromBytes(testutil.NewPrivateKey().PublicKey().Bytes())
-
-	badOperator := testSessionRequest(operator, recipient)
-	badOperator.Operator = "not-a-pubkey"
-	if _, err := CreatePaymentChannelSessionOpener(
-		badOperator, testutil.NewPrivateKey(), testutil.NewPrivateKey(), blockhash.String(),
-		PaymentChannelSessionOpenOptions{}); err == nil || !strings.Contains(err.Error(), "operator") {
-		t.Fatalf("error = %v, want invalid operator", err)
-	}
-	if _, err := CreateServerOpenedPaymentChannelSessionOpener(
-		badOperator, testutil.NewPrivateKey(),
-		ServerOpenedPaymentChannelSessionOpenOptions{}); err == nil || !strings.Contains(err.Error(), "operator") {
-		t.Fatalf("error = %v, want invalid operator", err)
-	}
-
-	solCurrency := testSessionRequest(operator, recipient)
-	solCurrency.Currency = "SOL"
-	if _, err := CreatePaymentChannelSessionOpener(
-		solCurrency, testutil.NewPrivateKey(), testutil.NewPrivateKey(), blockhash.String(),
-		PaymentChannelSessionOpenOptions{}); err == nil || !strings.Contains(err.Error(), "SPL token") {
-		t.Fatalf("error = %v, want SPL token requirement", err)
-	}
-	if _, err := CreateServerOpenedPaymentChannelSessionOpener(
-		solCurrency, testutil.NewPrivateKey(),
-		ServerOpenedPaymentChannelSessionOpenOptions{}); err == nil || !strings.Contains(err.Error(), "SPL token") {
-		t.Fatalf("error = %v, want SPL token requirement", err)
-	}
-
-	noBlockhash := testSessionRequest(operator, recipient)
-	if _, err := CreatePaymentChannelSessionOpener(
-		noBlockhash, testutil.NewPrivateKey(), testutil.NewPrivateKey(), "",
-		PaymentChannelSessionOpenOptions{}); err == nil || !strings.Contains(err.Error(), "recent blockhash") {
-		t.Fatalf("error = %v, want blockhash requirement", err)
-	}
-	if _, err := CreatePaymentChannelSessionOpener(
-		noBlockhash, testutil.NewPrivateKey(), testutil.NewPrivateKey(), "!!bad-base58!!",
-		PaymentChannelSessionOpenOptions{}); err == nil || !strings.Contains(err.Error(), "invalid recent blockhash") {
-		t.Fatalf("error = %v, want invalid blockhash", err)
-	}
-
-	badOperatorTx := testSessionRequest(operator, recipient)
-	badOperatorTx.Operator = "not-a-pubkey"
-	if _, err := BuildOpenPaymentChannelTransaction(BuildOpenPaymentChannelTransactionParams{
-		Request:          badOperatorTx,
-		Signer:           testutil.NewPrivateKey(),
-		AuthorizedSigner: testutil.NewPrivateKey().PublicKey(),
-		RecentBlockhash:  blockhash.String(),
-	}); err == nil || !strings.Contains(err.Error(), "operator") {
-		t.Fatalf("error = %v, want invalid operator", err)
-	}
-}
-
-func TestCreateServerOpenedSessionOpenerHonoursPayerAndSignature(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	payer := testutil.NewPrivateKey().PublicKey()
-	signature := "server-broadcast-signature"
-
-	opened, err := CreateServerOpenedPaymentChannelSessionOpener(
-		request, testutil.NewPrivateKey(),
-		ServerOpenedPaymentChannelSessionOpenOptions{
-			Open:      PaymentChannelOpenOptions{Salt: u64ptr(21)},
-			Payer:     &payer,
-			Signature: &signature,
-		},
-	)
-	if err != nil {
-		t.Fatalf("CreateServerOpenedPaymentChannelSessionOpener: %v", err)
-	}
-	if !opened.Open.Payer.Equals(payer) {
-		t.Fatalf("payer = %s, want the explicit payer", opened.Open.Payer)
-	}
-	if opened.Action.Open == nil || opened.Action.Open.Signature != signature {
-		t.Fatalf("open action signature = %v, want %q", opened.Action.Open, signature)
-	}
-}
-
-func TestCreatePaymentChannelSessionOpenerSigningErrorPropagates(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	recipient := testutil.NewPrivateKey().PublicKey()
-	request := testSessionRequest(operator, recipient)
-	blockhash := solana.HashFromBytes(testutil.NewPrivateKey().PublicKey().Bytes())
-
-	_, err := CreatePaymentChannelSessionOpener(
-		request, failingSigner{pub: testutil.NewPrivateKey().PublicKey()}, testutil.NewPrivateKey(), blockhash.String(),
-		PaymentChannelSessionOpenOptions{Open: PaymentChannelOpenOptions{Salt: u64ptr(22)}})
-	if err == nil || !strings.Contains(err.Error(), "signing failed") {
-		t.Fatalf("error = %v, want the payer signing error", err)
+	if first.PublicKey() == second.PublicKey() {
+		t.Fatal("ephemeral signers must differ")
 	}
 }

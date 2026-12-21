@@ -1,870 +1,640 @@
 package server
 
-// Server-side session intent: challenge issuance, voucher verification, and
-// channel lifecycle management.
+// Server-side session intent (draft-solana-session-00): challenge issuance,
+// open/voucher/use/topUp/close processing and channel lifecycle state.
 //
-// 1. The server calls SessionServer.BuildChallengeRequest to produce the
-//    SessionRequest embedded in a 402 challenge.
-// 2. The client responds with an open action; the server calls
-//    SessionServer.ProcessOpen to record the channel.
-// 3. For each subsequent API call the client attaches a voucher action; the
-//    server calls SessionServer.VerifyVoucher to validate and advance the
-//    settled watermark atomically.
-// 4. At session end the client (or server) triggers close via
-//    SessionServer.ProcessClose; on-chain settlement is driven by the host
-//    once the close-pending state is recorded.
+//  1. BuildChallengeRequest produces the SessionRequest embedded in a 402.
+//  2. The client opens a payment channel; ProcessOpen validates the
+//     credential against the challenge, verifies and broadcasts the open
+//     transaction (VerifyOpenTx) and records the channel.
+//  3. Per request, a client-signed channel presents a voucher
+//     (VerifyVoucher) and an operator-signed channel a use proof
+//     (ProcessUse, or AuthenticateUse then ChargeOperatorRequest).
+//  4. ProcessTopUp raises the deposit; ProcessClose records close-pending
+//     with the final voucher (or the operator proof) for settlement.
 //
-// On-chain verification is a seam in this layer: when
-// SessionConfig.VerifyOpenTx / VerifyTopUpTx are set, payment-channel ProcessOpen
-// and ProcessTopUp invoke them before persisting channel state, binding the
-// payload to the attached transaction and confirming the signature on-chain.
-// When nil, the transaction signature and
-// deposit amount are trusted as provided, which is suitable only for unit
-// tests or deployments that verify transactions out of band.
+// On-chain verification fails closed: ProcessOpen and ProcessTopUp refuse to
+// run without their verifiers (NewOpenTxVerifier, NewTopUpTxVerifier).
 
 import (
 	"context"
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"time"
 
 	solana "github.com/gagliardetto/solana-go"
 
+	"github.com/solana-foundation/pay-kit/go/paycore"
+	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
+	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
+// DefaultGracePeriodSeconds is the default forced-close grace period.
+const DefaultGracePeriodSeconds uint32 = 900
+
+// DefaultIdleTimeoutSeconds is the default inactivity threshold.
+const DefaultIdleTimeoutSeconds uint32 = 300
+
 // Split is a payment split committed at channel open; distributed at close.
 type Split struct {
-	// Recipient of this split.
 	Recipient solana.PublicKey
-
-	// BPS is the share in basis points.
-	BPS uint16
+	BPS       uint16
 }
 
-// SessionTxVerifier confirms an on-chain transaction referenced by a session
-// payload before channel state is persisted. Implementations typically decode
-// the attached transaction, bind the payload signature to it, and confirm the
-// signature on-chain. This is the seam the on-chain layer plugs into; nil
-// skips verification.
-//
-// It returns the channel payer recorded by the verified transaction (open
-// account 0, base58): the deposit funder and the distribute refund
-// destination, which the program pins to channel.payer. The returned payer is
-// empty when a custom verifier cannot establish it, or for a top-up; callers
-// then fall back to the payload's owner/payer fields. NewOpenTxVerifier also
-// fills an omitted payload RecentSlot with the confirmed channel's open slot.
-type SessionTxVerifier[P any] func(ctx context.Context, payload *P) (string, error)
+// SessionOpenContext carries the verified outer-challenge facts an open is
+// bound to: the challenged recentBlockhash and recentSlot flow from the 402
+// into open verification so the open is provably built for that challenge.
+type SessionOpenContext struct {
+	ChallengeID string
+	// Expires is the challenge's expires auth-param (RFC 3339), "" for none.
+	Expires string
+	// RecentBlockhash is the challenged blockhash the open transaction MUST
+	// use.
+	RecentBlockhash string
+	// RecentSlot is the challenged slot; openSlot must be no later and
+	// within paymentchannels.OpenSlotWindow of it.
+	RecentSlot uint64
+}
+
+// SessionOpenTxVerifier verifies, broadcasts and confirms an open
+// transaction before ProcessOpen persists the channel.
+type SessionOpenTxVerifier func(ctx context.Context, payload *intents.OpenPayload, open SessionOpenContext) error
+
+// SessionTopUpTxVerifier verifies, broadcasts and confirms a top-up
+// transaction before ProcessTopUp credits the deposit.
+type SessionTopUpTxVerifier func(ctx context.Context, payload *intents.TopUpPayload) error
+
+// CurrentSlotFunc returns the cluster's current slot.
+type CurrentSlotFunc func(ctx context.Context) (uint64, error)
 
 // SessionConfig is the server configuration for the session intent.
 type SessionConfig struct {
-	// Operator public key (base58). Shown to clients in the challenge.
+	// Operator is the operator public key (base58), advertised in the
+	// challenge; with VoucherSigner operator it is the voucher signer.
 	Operator string
-
-	// Recipient is the primary payment recipient (base58).
+	// Recipient is the channel payee (base58).
 	Recipient string
-
-	// Splits are optional splits routed to specific recipients at close.
-	Splits []Split
-
-	// MaxCap is the maximum cap the server will offer per session (base
-	// units). Clients may request a lower cap but not a higher one.
-	MaxCap uint64
-
-	// Currency identifier (e.g., "USDC", mint address).
+	// Amount is the price of one voucher or use, in base units.
+	Amount uint64
+	// Currency is the SPL mint (or a known stablecoin symbol).
 	Currency string
-
-	// Decimals is the token decimals. Required as given: NewSession
-	// resolves it from the asset; direct SessionConfig users must set it.
+	// Decimals is the token decimals advertised in the challenge.
 	Decimals uint8
-
-	// TokenProgram is the mint's owning token program (base58), used for
-	// settlement. Empty falls back to the known-stablecoin table, which is
-	// only correct for those mints; NewSession always sets it.
-	TokenProgram string
-
 	// Network is the Solana network: "mainnet", "devnet", "localnet".
 	Network string
-
-	// ProgramID is the payment-channel program ID. Nil defaults to the
-	// canonical program.
-	ProgramID *solana.PublicKey
-
-	// MinVoucherDelta is the minimum voucher increment (base units). 0 = no
-	// minimum.
+	// Splits are the distribution splits every open must commit.
+	Splits []Split
+	// ChannelProgram is the payment-channels program; nil is the default.
+	ChannelProgram *solana.PublicKey
+	// ChannelVersion selects the channel ABI: nil is V1, 2 the hooked V2
+	// profile, which requires ChannelHooks.
+	ChannelVersion *uint8
+	// ChannelHooks is the V2 hook policy every open must commit.
+	ChannelHooks *paymentchannels.ChannelHooks
+	// TokenProgram is the mint's token program (base58); "" resolves it
+	// from Currency.
+	TokenProgram string
+	// SuggestedDeposit and MinimumDeposit are advertised deposit bounds;
+	// an open below MinimumDeposit is refused.
+	SuggestedDeposit *uint64
+	MinimumDeposit   *uint64
+	// GracePeriodSeconds is the forced-close grace period every open must
+	// commit; zero means DefaultGracePeriodSeconds.
+	GracePeriodSeconds uint32
+	// FeePayer, when set, sponsors fees: it is the advertised feePayerKey,
+	// the open rent payer and the co-signer of opens and top-ups. Nil is a
+	// client-paid server.
+	FeePayer solanatx.Signer
+	// TransactionVersions are the message versions accepted for open and
+	// top-up transactions; nil accepts version 0 only.
+	TransactionVersions []intents.TransactionVersion
+	// MinVoucherDelta is the minimum voucher increment; 0 = no minimum.
 	MinVoucherDelta uint64
-
-	// SettlementWindowSeconds is the channel's forced-close grace period in
-	// seconds. When positive, a non-zero voucher expiry must outlast this
-	// window (expiresAt > now + settlementWindowSeconds) so the async settle
-	// transaction cannot be rejected on-chain after the server has served. 0
-	// disables the extra margin (plain `expiresAt > now` only). A voucher
-	// expiresAt of 0 never expires regardless of this setting. Should match the
-	// grace period the open transaction locks into the channel.
-	SettlementWindowSeconds int64
-
-	// Modes are the session modes this server accepts, advertised to clients
-	// in the 402 challenge. An empty list or [push] means only the
-	// payment-channel push mode is supported.
-	Modes []intents.SessionMode
-
-	// PullVoucherStrategy is the voucher authority used for pull sessions.
-	// Required when Modes includes pull.
-	PullVoucherStrategy *intents.SessionPullVoucherStrategy
-
-	// SettlementAuthority identifies who signs cumulative vouchers.
-	SettlementAuthority intents.SessionSettlementAuthority
-
-	// VerifyOpenTx, when set, verifies escrow-backed push and pull opens
-	// before ProcessOpen persists channel state. See SessionTxVerifier.
-	// It is a fresh-admission trust root, not per-request authorization. Hosts
-	// changing verifier policy (including its RPC capability) must use a separate
-	// store namespace. Core-verifier admission is distinct from public
-	// RPC-confirmed admission: a nonnil verifier may check only transaction structure.
-	VerifyOpenTx SessionTxVerifier[intents.OpenPayload]
-
-	// VerifyTopUpTx, when set, confirms the top-up transaction on-chain
-	// before ProcessTopUp raises the deposit. See SessionTxVerifier.
-	VerifyTopUpTx SessionTxVerifier[intents.TopUpPayload]
+	// SettlementWindowSeconds is the window a voucher expiry must outlast;
+	// nil uses the grace period.
+	SettlementWindowSeconds *int64
+	// VoucherSigner is who signs vouchers; "" means client.
+	VoucherSigner intents.SessionVoucherSigner
+	// OperatorSigner signs operator vouchers for use requests.
+	OperatorSigner solanatx.Signer
+	// IdleTimeoutOptionsSeconds are the inactivity thresholds offered.
+	IdleTimeoutOptionsSeconds []uint32
+	// IdleTimeoutSeconds is the server-selected threshold; zero means
+	// DefaultIdleTimeoutSeconds.
+	IdleTimeoutSeconds uint32
+	// VerifyOpenTx and VerifyTopUpTx are the on-chain verifiers; required by
+	// ProcessOpen and ProcessTopUp.
+	VerifyOpenTx  SessionOpenTxVerifier
+	VerifyTopUpTx SessionTopUpTxVerifier
+	// CurrentSlot rejects opens that aged out since the challenge was issued.
+	CurrentSlot CurrentSlotFunc
+	// OpenContext supplies the challenge's recentBlockhash and recentSlot.
+	OpenContext func(ctx context.Context) (blockhash string, slot uint64, err error)
 }
 
-// DeliveryRequest is a request to reserve a metered delivery for client-side
-// ack/commit. Zero values mean "absent" for the optional fields.
+// DeliveryRequest reserves a metered delivery for client-side ack/commit.
+// Zero values mean "absent" for the optional fields.
 type DeliveryRequest struct {
-	// SessionID is the channel/session ID that will pay for the delivery.
-	SessionID string
-
-	// Amount owed for this delivery in base units.
-	Amount uint64
-
-	// DeliveryID is an optional idempotency key. When empty the server
-	// derives "<sessionId>:<sequence>".
+	SessionID  string
+	Amount     uint64
 	DeliveryID string
-
-	// CommitURL is an optional commit endpoint hint surfaced to the client.
-	CommitURL string
-
-	// Proof is an optional opaque proof surfaced to the client.
-	Proof string
-
-	// ExpiresAt is an optional directive expiry (Unix seconds). Zero defaults
-	// to intents.DefaultSessionExpiresAt.
-	ExpiresAt int64
+	CommitURL  string
+	Proof      string
+	ExpiresAt  int64
 }
 
-// SessionServer is the server-side session manager. Pluggable over the
-// channel store to support in-memory testing and production persistence
-// backends.
+// SessionServer is the server-side session manager over a channel store.
 type SessionServer struct {
-	// config is the immutable server configuration captured at construction.
 	config SessionConfig
-
-	// store persists per-channel state; every mutation goes through its
-	// atomic UpdateChannel so voucher watermarks stay double-spend safe.
-	store ChannelStore
+	store  ChannelStore
+	// locks serializes the verify-and-persist sequence of opens and top-ups
+	// per channel: verification does network I/O and cannot run inside the
+	// store's mutator, so concurrent funding requests must not both
+	// broadcast and credit.
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex
 }
 
 // NewSessionServer creates a SessionServer over the given store.
 func NewSessionServer(config SessionConfig, store ChannelStore) *SessionServer {
-	return &SessionServer{config: config, store: store}
+	return &SessionServer{config: config, store: store, locks: map[string]*sync.Mutex{}}
 }
 
-// Store returns the channel store backing this server, so hosts can share it
-// with metering side channels.
-func (s *SessionServer) Store() ChannelStore {
-	return s.store
-}
+// Config returns the server configuration.
+func (s *SessionServer) Config() SessionConfig { return s.config }
 
-// BuildChallengeRequest builds the SessionRequest to embed in a 402
-// challenge. cap is the maximum this session will allow, clamped to
-// SessionConfig.MaxCap. MinVoucherDelta is included only when positive,
-// Modes is omitted when push-only, and PullVoucherStrategy is included only
-// when pull is offered.
-func (s *SessionServer) BuildChallengeRequest(cap uint64) intents.SessionRequest {
-	effectiveCap := min(cap, s.config.MaxCap)
-	decimals := s.config.Decimals
-	authority := s.config.SettlementAuthority
-	if authority == "" {
-		authority = intents.SessionSettlementAuthorityClientVoucher
+// Store returns the channel store backing this server.
+func (s *SessionServer) Store() ChannelStore { return s.store }
+
+func (s *SessionServer) channelLock(channelID string) *sync.Mutex {
+	s.locksMu.Lock()
+	defer s.locksMu.Unlock()
+	lock, ok := s.locks[channelID]
+	if !ok {
+		lock = &sync.Mutex{}
+		s.locks[channelID] = lock
 	}
+	return lock
+}
 
+func (s *SessionServer) voucherSigner() intents.SessionVoucherSigner {
+	if s.config.VoucherSigner == "" {
+		return intents.SessionVoucherSignerClient
+	}
+	return s.config.VoucherSigner
+}
+
+func (s *SessionServer) gracePeriodSeconds() uint32 {
+	if s.config.GracePeriodSeconds == 0 {
+		return DefaultGracePeriodSeconds
+	}
+	return s.config.GracePeriodSeconds
+}
+
+func (s *SessionServer) idleTimeoutSeconds() uint32 {
+	if s.config.IdleTimeoutSeconds == 0 {
+		return DefaultIdleTimeoutSeconds
+	}
+	return s.config.IdleTimeoutSeconds
+}
+
+// settlementWindow is the window a voucher expiry must outlast: the
+// configured window, else the channel grace period.
+func (s *SessionServer) settlementWindow() int64 {
+	if s.config.SettlementWindowSeconds != nil {
+		return *s.config.SettlementWindowSeconds
+	}
+	return int64(s.gracePeriodSeconds())
+}
+
+func (s *SessionServer) channelProgram() solana.PublicKey {
+	if s.config.ChannelProgram != nil {
+		return *s.config.ChannelProgram
+	}
+	return paymentchannels.ProgramPubkey()
+}
+
+// deployment resolves the configured program and ABI version; hooks are
+// required by, and only valid with, version 2.
+func (s *SessionServer) deployment() (paymentchannels.Deployment, error) {
+	deployment, err := paymentchannels.ResolveDeployment(s.channelProgram(), s.config.ChannelVersion)
+	if err != nil {
+		return paymentchannels.Deployment{}, err
+	}
+	hooked := deployment.Version() == paymentchannels.ChannelVersion2
+	if hooked != (s.config.ChannelHooks != nil) {
+		return paymentchannels.Deployment{}, fmt.Errorf("invalid session config: channelHooks requires channelVersion 2")
+	}
+	if hooked {
+		if err := s.config.ChannelHooks.ValidateForProgram(deployment.ProgramID()); err != nil {
+			return paymentchannels.Deployment{}, err
+		}
+	}
+	return deployment, nil
+}
+
+// acceptedVersions is the accepted transaction versions, ascending.
+func (s *SessionServer) acceptedVersions() []intents.TransactionVersion {
+	if s.config.TransactionVersions == nil {
+		return []intents.TransactionVersion{intents.TransactionVersionV0}
+	}
+	return s.config.TransactionVersions
+}
+
+// mint resolves the configured currency to its SPL mint.
+func (s *SessionServer) mint() (solana.PublicKey, error) {
+	return resolveSessionMint(s.config.Currency, s.config.Network)
+}
+
+func resolveSessionMint(currency, network string) (solana.PublicKey, error) {
+	address := paycore.ResolveMint(currency, network)
+	if address == "" {
+		return solana.PublicKey{}, fmt.Errorf("invalid session config: session currency must be an SPL token mint; use wrapped SOL instead of SOL")
+	}
+	return parseSessionPubkey(address, "currency")
+}
+
+func (s *SessionServer) tokenProgram() (solana.PublicKey, error) {
+	program := s.config.TokenProgram
+	if program == "" {
+		program = paycore.DefaultTokenProgramForCurrency(s.config.Currency, s.config.Network)
+	}
+	return parseSessionPubkey(program, "token program")
+}
+
+// BuildChallengeRequest builds the SessionRequest for a new-channel 402.
+// It fails rather than issue a challenge without recentBlockhash/recentSlot:
+// the client derives the channel from them.
+func (s *SessionServer) BuildChallengeRequest(ctx context.Context) (intents.SessionRequest, error) {
+	if s.config.OpenContext == nil {
+		return intents.SessionRequest{}, fmt.Errorf("session challenge requires recentBlockhash/recentSlot; configure OpenContext")
+	}
+	blockhash, slot, err := s.config.OpenContext(ctx)
+	if err != nil {
+		return intents.SessionRequest{}, fmt.Errorf("fetch recentBlockhash/recentSlot for session challenge: %w", err)
+	}
+	mint, err := s.mint()
+	if err != nil {
+		return intents.SessionRequest{}, err
+	}
+	details, err := s.methodDetails(blockhash, slot)
+	if err != nil {
+		return intents.SessionRequest{}, err
+	}
 	request := intents.SessionRequest{
-		Cap:                 strconv.FormatUint(effectiveCap, 10),
-		Currency:            s.config.Currency,
-		Decimals:            &decimals,
-		Operator:            s.config.Operator,
-		Recipient:           s.config.Recipient,
-		SettlementAuthority: authority,
+		Amount:        strconv.FormatUint(s.config.Amount, 10),
+		Currency:      mint.String(),
+		Recipient:     s.config.Recipient,
+		MethodDetails: details,
 	}
-	if s.config.Network != "" {
-		network := s.config.Network
-		request.Network = &network
+	if s.config.MinimumDeposit != nil {
+		value := strconv.FormatUint(*s.config.MinimumDeposit, 10)
+		request.MinimumDeposit = &value
 	}
-	for _, split := range s.config.Splits {
-		request.Splits = append(request.Splits, intents.SessionSplit{
-			Recipient: split.Recipient.String(),
-			BPS:       split.BPS,
-		})
+	if s.config.SuggestedDeposit != nil {
+		value := strconv.FormatUint(*s.config.SuggestedDeposit, 10)
+		request.SuggestedDeposit = &value
 	}
-	if s.config.ProgramID != nil {
-		programID := s.config.ProgramID.String()
-		request.ProgramID = &programID
+	return request, nil
+}
+
+func (s *SessionServer) methodDetails(blockhash string, slot uint64) (intents.SessionMethodDetails, error) {
+	deployment, err := s.deployment()
+	if err != nil {
+		return intents.SessionMethodDetails{}, err
+	}
+	tokenProgram, err := s.tokenProgram()
+	if err != nil {
+		return intents.SessionMethodDetails{}, err
+	}
+	recentSlot := intents.DecimalU64(slot)
+	decimals := s.config.Decimals
+	grace := s.gracePeriodSeconds()
+	signer := s.voucherSigner()
+	program := tokenProgram.String()
+	details := intents.SessionMethodDetails{
+		Network:                   s.config.Network,
+		ChannelProgram:            deployment.ProgramID().String(),
+		ChannelHooks:              s.config.ChannelHooks,
+		RecentBlockhash:           &blockhash,
+		RecentSlot:                &recentSlot,
+		Decimals:                  &decimals,
+		TokenProgram:              &program,
+		VoucherSigner:             &signer,
+		GracePeriodSeconds:        &grace,
+		IdleTimeoutOptionsSeconds: s.config.IdleTimeoutOptionsSeconds,
+	}
+	if deployment.Version() == paymentchannels.ChannelVersion2 {
+		version := deployment.Version()
+		details.ChannelVersion = &version
+	}
+	if s.config.Operator != "" {
+		operator := s.config.Operator
+		details.Operator = &operator
+	}
+	if s.config.FeePayer != nil {
+		sponsored := true
+		key := s.config.FeePayer.PublicKey().String()
+		details.FeePayer, details.FeePayerKey = &sponsored, &key
 	}
 	if s.config.MinVoucherDelta > 0 {
-		minDelta := strconv.FormatUint(s.config.MinVoucherDelta, 10)
-		request.MinVoucherDelta = &minDelta
+		delta := strconv.FormatUint(s.config.MinVoucherDelta, 10)
+		details.MinVoucherDelta = &delta
 	}
-	// Omit modes when only push is supported; clients assume push when modes
-	// is absent.
-	if !s.pushOnly() {
-		request.Modes = append([]intents.SessionMode(nil), s.config.Modes...)
+	if s.config.TransactionVersions != nil {
+		versions := append([]intents.TransactionVersion(nil), s.config.TransactionVersions...)
+		details.TransactionVersions = &versions
 	}
-	if s.supportsMode(intents.SessionModePull) && s.config.PullVoucherStrategy != nil {
-		strategy := *s.config.PullVoucherStrategy
-		request.PullVoucherStrategy = &strategy
+	for _, split := range s.config.Splits {
+		details.DistributionSplits = append(details.DistributionSplits,
+			intents.SessionSplit{Recipient: split.Recipient.String(), ShareBps: split.BPS})
 	}
-	return request
+	return details, nil
 }
 
-// pushOnly reports whether the configured modes reduce to push-only.
-func (s *SessionServer) pushOnly() bool {
-	return len(s.config.Modes) == 0 ||
-		(len(s.config.Modes) == 1 && s.config.Modes[0] == intents.SessionModePush)
+// ProcessOpen validates an open credential against its challenge, verifies
+// and broadcasts the open transaction, and records the channel. A replay of
+// the same open returns the stored state without resetting its watermark.
+func (s *SessionServer) ProcessOpen(ctx context.Context, payload *intents.OpenPayload, open SessionOpenContext) (ChannelState, error) {
+	lock := s.channelLock(payload.ChannelID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	validated, err := s.ValidateOpenRequest(payload, open)
+	if err != nil {
+		return ChannelState{}, err
+	}
+	fresh := s.openedChannel(payload, open, validated)
+	existing, err := s.store.GetChannel(ctx, payload.ChannelID)
+	if err != nil {
+		return ChannelState{}, err
+	}
+	if existing != nil {
+		return *existing, checkOpenReplay(existing, &fresh)
+	}
+	if err := s.checkOpenSlotIsCurrent(ctx, uint64(payload.OpenSlot)); err != nil {
+		return ChannelState{}, err
+	}
+	if s.config.VerifyOpenTx == nil {
+		return ChannelState{}, fmt.Errorf("open transaction verification requires a configured RPC verifier")
+	}
+	if err := s.config.VerifyOpenTx(ctx, payload, open); err != nil {
+		return ChannelState{}, fmt.Errorf("open tx verification failed: %w", err)
+	}
+	fresh.LastActivityAtMs = time.Now().UnixMilli()
+	return s.store.UpdateChannel(ctx, payload.ChannelID, func(current *ChannelState) (ChannelState, error) {
+		// Atomic check-and-insert: a replayed open must never overwrite
+		// existing state (it would reset the voucher watermark).
+		if current != nil {
+			return *current, checkOpenReplay(current, &fresh)
+		}
+		return fresh, nil
+	})
 }
 
-// supportsMode reports whether the server accepts mode. Empty configured
-// modes mean push-only.
-func (s *SessionServer) supportsMode(mode intents.SessionMode) bool {
-	if len(s.config.Modes) == 0 {
-		return mode == intents.SessionModePush
+// openedChannel is the record a verified open creates.
+func (s *SessionServer) openedChannel(payload *intents.OpenPayload, open SessionOpenContext, validated ValidatedOpen) ChannelState {
+	rentPayer := payload.Payer
+	if s.config.FeePayer != nil {
+		rentPayer = s.config.FeePayer.PublicKey().String()
 	}
-	for _, supported := range s.config.Modes {
-		if supported == mode {
+	idle := validated.IdleTimeoutSeconds
+	return ChannelState{
+		ChannelID:          payload.ChannelID,
+		AuthorizedSigner:   payload.AuthorizedSigner,
+		Deposit:            validated.Deposit,
+		OpenSlot:           uint64(payload.OpenSlot),
+		Payer:              payload.Payer,
+		RentPayer:          rentPayer,
+		OpeningChallengeID: open.ChallengeID,
+		Authentication:     payload.Authentication,
+		VoucherSigner:      s.voucherSigner(),
+		IdleTimeoutSeconds: &idle,
+	}
+}
+
+// checkOpenReplay accepts a replayed open only when it is the same open.
+func checkOpenReplay(existing, fresh *ChannelState) error {
+	if existing.Sealed {
+		return fmt.Errorf("channel %s is already sealed", existing.ChannelID)
+	}
+	if existing.AuthorizedSigner != fresh.AuthorizedSigner || existing.Payer != fresh.Payer ||
+		existing.Deposit != fresh.Deposit || existing.OpenSlot != fresh.OpenSlot ||
+		existing.OpeningChallengeID != fresh.OpeningChallengeID ||
+		!sameAuthentication(existing.Authentication, fresh.Authentication) {
+		return fmt.Errorf("open replay does not match existing channel %s", existing.ChannelID)
+	}
+	return nil
+}
+
+func sameAuthentication(a, b *intents.SessionAuthentication) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// checkOpenSlotIsCurrent refuses an open that aged out of the program's
+// window since the challenge was issued.
+func (s *SessionServer) checkOpenSlotIsCurrent(ctx context.Context, openSlot uint64) error {
+	if s.config.CurrentSlot == nil {
+		return fmt.Errorf("open freshness validation requires a current-slot source")
+	}
+	current, err := s.config.CurrentSlot(ctx)
+	if err != nil {
+		return fmt.Errorf("fetch current cluster slot for session open: %w", err)
+	}
+	return checkOpenSlotWindow(openSlot, current, "current cluster slot")
+}
+
+func checkOpenSlotWindow(openSlot, reference uint64, label string) error {
+	if openSlot > reference {
+		return fmt.Errorf("open openSlot %d is ahead of the %s %d", openSlot, label, reference)
+	}
+	if reference-openSlot > paymentchannels.OpenSlotWindow {
+		return fmt.Errorf("open openSlot %d is outside the %d-slot freshness window of the %s %d",
+			openSlot, paymentchannels.OpenSlotWindow, label, reference)
+	}
+	return nil
+}
+
+// VerifyVoucher verifies a voucher charging amount (0 means the configured
+// price), advances the watermark and returns the new cumulative.
+func (s *SessionServer) VerifyVoucher(ctx context.Context, payload *intents.VoucherPayload, amount uint64) (uint64, error) {
+	voucher := payload.Voucher
+	// The routing key must never diverge from the signed content.
+	if payload.ChannelID != voucher.Data.ChannelID {
+		return 0, fmt.Errorf("voucher action channelId %q does not match the signed voucher's channelId %q",
+			payload.ChannelID, voucher.Data.ChannelID)
+	}
+	price := s.price(amount)
+	if price == 0 {
+		return 0, fmt.Errorf("voucher amount must be a positive u64")
+	}
+	channelID := voucher.Data.ChannelID
+	state, err := s.store.GetChannel(ctx, channelID)
+	if err != nil {
+		return 0, err
+	}
+	if state == nil {
+		return 0, fmt.Errorf("channel %s not found", channelID)
+	}
+	if state.VoucherSigner == intents.SessionVoucherSignerOperator {
+		return 0, fmt.Errorf("voucher is only valid for a client-signed channel; authentication is required")
+	}
+	// Preflight outside the store lock: the signature check is the expensive
+	// part; state-dependent checks are re-applied atomically below.
+	result := VerifyVoucherForChannel(VerifyVoucherArgs{
+		State: *state, Signed: voucher, Deposit: state.Deposit,
+		MinVoucherDelta: s.config.MinVoucherDelta, SettlementWindowSeconds: s.settlementWindow(),
+	})
+	if result.Status == VoucherVerifyRejected {
+		return 0, fmt.Errorf("%s: %s", result.Reason, result.Detail)
+	}
+	next, err := s.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
+		return acceptVoucher(current, channelID, result, price)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return next.Cumulative, nil
+}
+
+// acceptVoucher re-checks the state-dependent rules and records a voucher.
+func acceptVoucher(current *ChannelState, channelID string, result VoucherVerifyResult, price uint64) (ChannelState, error) {
+	if current == nil {
+		return ChannelState{}, fmt.Errorf("channel %s not found", channelID)
+	}
+	if current.Sealed {
+		return ChannelState{}, fmt.Errorf("channel %s is already sealed", channelID)
+	}
+	if current.CloseRequestedAt != nil {
+		return ChannelState{}, fmt.Errorf("channel %s close is pending; no further vouchers accepted", channelID)
+	}
+	if result.Status == VoucherVerifyReplayed {
+		// Each voucher authorizes one request; a replay changes no state.
+		return ChannelState{}, fmt.Errorf("voucher was already accepted; sign a new voucher for this request")
+	}
+	if result.NewCumulative <= current.Cumulative {
+		return ChannelState{}, fmt.Errorf("voucher cumulative %d must exceed watermark %d", result.NewCumulative, current.Cumulative)
+	}
+	if result.NewCumulative-current.SpentAmount < price {
+		return ChannelState{}, fmt.Errorf("insufficient authorized voucher availability")
+	}
+	next := current.clone()
+	next.Cumulative = result.NewCumulative
+	signature, expiresAt := result.NewSignature, result.NewExpiresAt
+	next.HighestVoucherSignature, next.HighestVoucherExpiresAt = &signature, &expiresAt
+	next.SpentAmount += price
+	next.LastActivityAtMs = time.Now().UnixMilli()
+	return next, nil
+}
+
+func (s *SessionServer) price(amount uint64) uint64 {
+	if amount == 0 {
+		return s.config.Amount
+	}
+	return amount
+}
+
+// TopUpChannel returns the stored channel a topUp credential may fund: a
+// positive additionalAmount for a channel that exists and is still open.
+func (s *SessionServer) TopUpChannel(ctx context.Context, payload *intents.TopUpPayload) (ChannelState, uint64, error) {
+	amount, err := intents.ParseBaseUnits(payload.AdditionalAmount, "additionalAmount")
+	if err != nil {
+		return ChannelState{}, 0, err
+	}
+	if amount == 0 {
+		return ChannelState{}, 0, fmt.Errorf("additionalAmount must be positive")
+	}
+	state, err := s.store.GetChannel(ctx, payload.ChannelID)
+	if err != nil {
+		return ChannelState{}, 0, err
+	}
+	if state == nil {
+		return ChannelState{}, 0, fmt.Errorf("channel %s not found", payload.ChannelID)
+	}
+	if state.Sealed || state.CloseRequestedAt != nil {
+		return ChannelState{}, 0, fmt.Errorf("channel is closed or close is pending")
+	}
+	return *state, amount, nil
+}
+
+// ProcessTopUp verifies and broadcasts a top-up and credits the deposit
+// exactly once per transaction.
+func (s *SessionServer) ProcessTopUp(ctx context.Context, payload *intents.TopUpPayload) (ChannelState, error) {
+	lock := s.channelLock(payload.ChannelID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	state, amount, err := s.TopUpChannel(ctx, payload)
+	if err != nil {
+		return ChannelState{}, err
+	}
+	signature := topUpTransactionSignature(payload.Transaction)
+	if signature != "" && containsString(state.ProcessedTopUpSignatures, signature) {
+		return state, nil
+	}
+	if s.config.VerifyTopUpTx == nil {
+		return ChannelState{}, fmt.Errorf("top-up transaction verification requires a configured RPC verifier")
+	}
+	if err := s.config.VerifyTopUpTx(ctx, payload); err != nil {
+		return ChannelState{}, fmt.Errorf("top-up tx verification failed: %w", err)
+	}
+	return s.store.UpdateChannel(ctx, payload.ChannelID, func(current *ChannelState) (ChannelState, error) {
+		return creditTopUp(current, payload.ChannelID, amount, signature)
+	})
+}
+
+func creditTopUp(current *ChannelState, channelID string, amount uint64, signature string) (ChannelState, error) {
+	if current == nil {
+		return ChannelState{}, fmt.Errorf("channel %s not found", channelID)
+	}
+	// Dedupe inside the atomic mutator: two in-flight submissions of the
+	// same top-up confirm the same landed transaction.
+	if signature != "" && containsString(current.ProcessedTopUpSignatures, signature) {
+		return current.clone(), nil
+	}
+	if current.Sealed {
+		return ChannelState{}, fmt.Errorf("channel %s is already sealed", channelID)
+	}
+	if current.CloseRequestedAt != nil {
+		return ChannelState{}, fmt.Errorf("channel %s close is pending; no further top-ups accepted", channelID)
+	}
+	if amount > math.MaxUint64-current.Deposit {
+		return ChannelState{}, fmt.Errorf("top-up deposit overflows u64")
+	}
+	next := current.clone()
+	next.Deposit += amount
+	next.LastActivityAtMs = time.Now().UnixMilli()
+	if signature != "" {
+		next.ProcessedTopUpSignatures = append(next.ProcessedTopUpSignatures, signature)
+	}
+	return next, nil
+}
+
+func containsString(values []string, value string) bool {
+	for _, v := range values {
+		if v == value {
 			return true
 		}
 	}
 	return false
 }
 
-// paymentChannelOpen distinguishes escrow-backed opens from the host-managed
-// token delegation path. Amount aliases must not turn an escrow open into a
-// trusted delegation assertion.
-func paymentChannelOpen(payload *intents.OpenPayload) bool {
-	return payload.Mode == intents.SessionModePush || (payload.Transaction != nil && *payload.Transaction != "") ||
-		(payload.ChannelID != nil && *payload.ChannelID != "" && (payload.TokenAccount == nil || *payload.TokenAccount == "")) || payload.Deposit != nil ||
-		payload.Payer != nil || payload.Payee != nil || payload.Mint != nil || payload.Salt != nil ||
-		payload.GracePeriod != nil || payload.RecentSlot != nil
-}
-
-// ProcessOpen processes an open action and persists the channel state.
-//
-// The channel is keyed by OpenPayload.SessionID (channelId first, then
-// tokenAccount for pull opens). Replayed opens are idempotent: when a channel
-// already exists for the session id with the same authorized signer, the
-// existing state is returned unchanged and the voucher watermark is never
-// reset. Opens for an existing channel are rejected when the channel is
-// sealed or when the payload's authorized signer differs from the stored
-// one.
-func (s *SessionServer) ProcessOpen(ctx context.Context, payload *intents.OpenPayload) (ChannelState, error) {
-	if !s.supportsMode(payload.Mode) {
-		return ChannelState{}, fmt.Errorf("session mode %q is not supported by this challenge", payload.Mode)
-	}
-
-	sessionID, err := payload.SessionID()
-	if err != nil {
-		return ChannelState{}, err
-	}
-	deposit, err := payload.DepositAmount()
-	if err != nil {
-		return ChannelState{}, err
-	}
-	if deposit == 0 {
-		return ChannelState{}, fmt.Errorf("deposit must be greater than zero")
-	}
-	if deposit > s.config.MaxCap {
-		return ChannelState{}, fmt.Errorf("deposit %d exceeds max cap %d", deposit, s.config.MaxCap)
-	}
-	if s.config.SettlementAuthority == intents.SessionSettlementAuthorityDelegated &&
-		payload.AuthorizedSigner != s.config.Operator {
-		return ChannelState{}, fmt.Errorf("delegated settlement requires authorizedSigner to match the operator")
-	}
-	existing, err := s.store.GetChannel(ctx, sessionID)
-	if err != nil {
-		return ChannelState{}, err
-	}
-	replaying := existing != nil
-
-	// Verify payment-channel opens in either submission mode. Token-delegation
-	// pull opens remain the responsibility of the host integration. An existing
-	// session is checked atomically below; its original deposit may be stale
-	// after a top-up, so it must not be verified as a fresh open.
-	var verifiedPayer string
-	if !replaying && paymentChannelOpen(payload) && s.config.VerifyOpenTx != nil {
-		var err error
-		verifiedPayer, err = s.config.VerifyOpenTx(ctx, payload)
-		if err != nil {
-			return ChannelState{}, fmt.Errorf("open tx verification failed: %w", err)
-		}
-	}
-
-	// The channel payer (the deposit funder / distribute refund destination,
-	// which the program pins to channel.payer) is recorded as Operator. Prefer
-	// the payer read from the verified open transaction (account 0, what the
-	// channel actually records) over the client-supplied payload fields, which
-	// could be stale/wrong. Fall back to the payload only for opens with no
-	// transaction to verify (bare push assertion / pull).
-	operator := operatorFromVerifiedOpen(verifiedPayer, payload.Owner, payload.Payer)
-	admission := openAdmissionHost
-	if s.config.VerifyOpenTx != nil {
-		admission = openAdmissionCoreVerifier
-	}
-	fresh := ChannelState{
-		OpenFundingContext: s.openFundingContext(payload, admission),
-		ChannelID:          sessionID,
-		AuthorizedSigner:   payload.AuthorizedSigner,
-		Deposit:            deposit,
-		OpenSlot:           openSlotFromPayload(payload),
-		Operator:           operator,
-	}
-
-	// Atomic check-and-insert: a replay must keep existing funding and vouchers.
-	return s.store.UpdateChannel(ctx, sessionID, func(existing *ChannelState) (ChannelState, error) {
-		if existing != nil {
-			if existing.Sealed {
-				return ChannelState{}, fmt.Errorf("channel %s is already sealed", sessionID)
-			}
-			if existing.AuthorizedSigner != payload.AuthorizedSigner {
-				return ChannelState{}, fmt.Errorf("channel %s already exists with a different authorized signer", sessionID)
-			}
-			if err := checkOpenFundingContext(existing, fresh.OpenFundingContext); err != nil {
-				return ChannelState{}, err
-			}
-			// Idempotent replay: keep existing state untouched.
-			return *existing, nil
-		}
-		if replaying {
-			return ChannelState{}, fmt.Errorf("channel %s disappeared during open replay; retry the open", sessionID)
-		}
-		return fresh, nil
-	})
-}
-
-// openSlotFromPayload reads the open payload's recentSlot echo (the channel
-// open_slot, a PDA seed persisted so the address stays re-derivable and
-// reclaim stays drivable). Zero when the payload omits it (pull opens, older
-// clients).
-func openSlotFromPayload(payload *intents.OpenPayload) uint64 {
-	if payload.RecentSlot == nil {
-		return 0
-	}
-	return *payload.RecentSlot
-}
-
-// operatorFromVerifiedOpen resolves the channel payer (recorded as Operator)
-// for an open, preferring the payer read from the verified open transaction
-// (authoritative: open account 0) over the client-supplied payload fields.
-// Returns nil only when none of the three is set.
-func operatorFromVerifiedOpen(verifiedPayer string, owner, payer *string) *string {
-	if verifiedPayer != "" {
-		return &verifiedPayer
-	}
-	if owner != nil {
-		return owner
-	}
-	return payer
-}
-
-// VoucherAcceptance is the detailed outcome of a voucher accepted by the
-// server. Replayed reports whether the voucher was an idempotent replay of the
-// already-stored highest voucher (same cumulative AND same signature): a replay
-// advanced the watermark by zero, so callers must NOT serve a fresh response
-// for it (charged 0). A non-replay acceptance advanced the watermark by
-// Charged base units.
-type VoucherAcceptance struct {
-	// Cumulative is the channel watermark after this voucher (base units).
-	Cumulative uint64
-
-	// Charged is the amount this voucher advanced the watermark by (base
-	// units). Zero for an idempotent replay.
-	Charged uint64
-
-	// Replayed is true when the voucher was an exact idempotent replay of the
-	// stored highest voucher (charged 0). Callers should treat it as a
-	// no-charge no-op rather than a fresh serve.
-	Replayed bool
-}
-
-// VerifyVoucher verifies a voucher, advances the watermark, and returns the
-// new cumulative.
-//
-// An exact idempotent replay (same cumulative AND same signature) returns the
-// stored cumulative with a nil error; use VerifyVoucherDetailed to distinguish
-// a replay (charged 0) from a fresh charge.
-func (s *SessionServer) VerifyVoucher(ctx context.Context, payload *intents.VoucherPayload) (uint64, error) {
-	acceptance, err := s.VerifyVoucherDetailed(ctx, payload)
-	if err != nil {
-		return 0, err
-	}
-	return acceptance.Cumulative, nil
-}
-
-// VerifyVoucherDetailed verifies a voucher, advances the watermark, and returns
-// the detailed acceptance (cumulative, amount charged, and whether the voucher
-// was an idempotent replay).
-//
-// The full ordered check sequence runs as a preflight outside the store lock
-// (see VerifyVoucherForChannel), then the state-dependent checks are re-applied
-// inside the atomic mutator before the watermark is persisted. An exact replay
-// (same cumulative AND same signature) is reported as Replayed with Charged 0;
-// it is the cumulative-as-nonce contract that makes a re-submitted voucher a
-// no-charge no-op rather than a fresh serve.
-func (s *SessionServer) VerifyVoucherDetailed(ctx context.Context, payload *intents.VoucherPayload) (VoucherAcceptance, error) {
-	voucher := payload.Voucher
-	channelID := voucher.Data.ChannelID
-
-	state, err := s.store.GetChannel(ctx, channelID)
-	if err != nil {
-		return VoucherAcceptance{}, err
-	}
-	if state == nil {
-		return VoucherAcceptance{}, fmt.Errorf("channel %s not found", channelID)
-	}
-
-	// Preflight outside the lock (expensive signature check happens before
-	// touching the store).
-	result := VerifyVoucherForChannel(VerifyVoucherArgs{
-		State:                   *state,
-		Signed:                  voucher,
-		Deposit:                 state.Deposit,
-		MinVoucherDelta:         s.config.MinVoucherDelta,
-		SettlementWindowSeconds: s.config.SettlementWindowSeconds,
-	})
-	switch result.Status {
-	case VoucherVerifyRejected:
-		// Surface the stable reject tag ahead of the detail
-		// ("<reason>: <detail>").
-		return VoucherAcceptance{}, fmt.Errorf("%s: %s", result.Reason, result.Detail)
-	case VoucherVerifyReplayed:
-		// Exact replay: charged 0, watermark unchanged.
-		return VoucherAcceptance{Cumulative: result.NewCumulative, Charged: 0, Replayed: true}, nil
-	}
-
-	newCumulative := result.NewCumulative
-	newSignature := result.NewSignature
-	newExpiresAt := result.NewExpiresAt
-
-	// Atomic read-modify-write: re-check everything state-dependent inside
-	// the mutator. replayed captures a race where a concurrent writer landed
-	// this exact voucher first, so it collapses to a charged-0 replay.
-	replayed := false
-	previousCumulative := uint64(0)
-	newState, err := s.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
-		replayed = false
-		if current == nil {
-			return ChannelState{}, fmt.Errorf("channel %s not found", channelID)
-		}
-		previousCumulative = current.Cumulative
-		if current.Sealed {
-			return ChannelState{}, fmt.Errorf("channel %s is already sealed", channelID)
-		}
-		if current.CloseRequestedAt != nil {
-			return ChannelState{}, fmt.Errorf("channel %s close is pending; no further vouchers accepted", channelID)
-		}
-		// Idempotent replay inside the mutator.
-		if newCumulative == current.Cumulative &&
-			current.HighestVoucherSignature != nil &&
-			*current.HighestVoucherSignature == newSignature {
-			replayed = true
-			return *current, nil
-		}
-		// Concurrent watermark advancement check.
-		if newCumulative <= current.Cumulative {
-			return ChannelState{}, fmt.Errorf("concurrent update: watermark advanced")
-		}
-		next := *current
-		next.Cumulative = newCumulative
-		next.HighestVoucherSignature = &newSignature
-		next.HighestVoucherExpiresAt = &newExpiresAt
-		return next, nil
-	})
-	if err != nil {
-		return VoucherAcceptance{}, err
-	}
-	if replayed {
-		return VoucherAcceptance{Cumulative: newState.Cumulative, Charged: 0, Replayed: true}, nil
-	}
-	return VoucherAcceptance{
-		Cumulative: newState.Cumulative,
-		Charged:    newState.Cumulative - previousCumulative,
-		Replayed:   false,
-	}, nil
-}
-
-// ProcessTopUp processes a topUp action: atomically raise the channel's
-// deposit cap.
-//
-// The new deposit must exceed the current deposit and must not exceed the
-// configured max cap. Top-ups are rejected once the channel is sealed or a
-// close has been requested.
-func (s *SessionServer) ProcessTopUp(ctx context.Context, payload *intents.TopUpPayload) (ChannelState, error) {
-	newDeposit, err := strconv.ParseUint(payload.NewDeposit, 10, 64)
-	if err != nil {
-		return ChannelState{}, fmt.Errorf("invalid newDeposit: %s", payload.NewDeposit)
-	}
-
-	// On-chain verification seam (same shape as ProcessOpen). A top-up never
-	// establishes the channel payer, so the returned payer is ignored.
-	if s.config.VerifyTopUpTx != nil {
-		if _, err := s.config.VerifyTopUpTx(ctx, payload); err != nil {
-			return ChannelState{}, fmt.Errorf("top-up tx verification failed: %w", err)
-		}
-	}
-
-	maxCap := s.config.MaxCap
-	channelID := payload.ChannelID
-	return s.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
-		if current == nil {
-			return ChannelState{}, fmt.Errorf("channel %s not found", channelID)
-		}
-		if current.Sealed {
-			return ChannelState{}, fmt.Errorf("channel %s is already sealed", channelID)
-		}
-		if current.CloseRequestedAt != nil {
-			return ChannelState{}, fmt.Errorf("channel %s close is pending; no further top-ups accepted", channelID)
-		}
-		if newDeposit <= current.Deposit {
-			return ChannelState{}, fmt.Errorf("new deposit %d must exceed current deposit %d", newDeposit, current.Deposit)
-		}
-		if newDeposit > maxCap {
-			return ChannelState{}, fmt.Errorf("new deposit %d exceeds max cap %d", newDeposit, maxCap)
-		}
-		next := *current
-		next.Deposit = newDeposit
-		return next, nil
-	})
-}
-
-// BeginDelivery reserves capacity for a delivered message/response and
-// returns the metering directive the client must commit after processing it.
-//
-// The reservation requires cumulative + pendingTotal + amount <= deposit,
-// assigns the next sequence, and defaults the delivery id to
-// "<sessionId>:<sequence>".
-func (s *SessionServer) BeginDelivery(ctx context.Context, request DeliveryRequest) (intents.MeteringDirective, error) {
-	if request.Amount == 0 {
-		return intents.MeteringDirective{}, fmt.Errorf("delivery amount must be greater than zero")
-	}
-
-	sessionID := request.SessionID
-	amount := request.Amount
-	expiresAt := request.ExpiresAt
-	if expiresAt == 0 {
-		expiresAt = intents.DefaultSessionExpiresAt
-	}
-
-	var directive intents.MeteringDirective
-	_, err := s.store.UpdateChannel(ctx, sessionID, func(current *ChannelState) (ChannelState, error) {
-		if current == nil {
-			return ChannelState{}, fmt.Errorf("channel %s not found", sessionID)
-		}
-		if current.Sealed {
-			return ChannelState{}, fmt.Errorf("channel %s is already sealed", sessionID)
-		}
-		if current.CloseRequestedAt != nil {
-			return ChannelState{}, fmt.Errorf("channel %s close is pending; no further deliveries accepted", sessionID)
-		}
-		pendingTotal := uint64(0)
-		for _, delivery := range current.PendingDeliveries {
-			pendingTotal += delivery.Amount
-		}
-		if !fitsInDeposit(current.Cumulative, pendingTotal, amount, current.Deposit) {
-			return ChannelState{}, fmt.Errorf("delivery amount %d exceeds available deposit", amount)
-		}
-
-		sequence := current.NextDeliverySequence + 1
-		deliveryID := request.DeliveryID
-		if deliveryID == "" {
-			deliveryID = fmt.Sprintf("%s:%d", sessionID, sequence)
-		}
-		for _, delivery := range current.PendingDeliveries {
-			if delivery.DeliveryID == deliveryID {
-				return ChannelState{}, fmt.Errorf("delivery %s already exists", deliveryID)
-			}
-		}
-		for _, delivery := range current.CommittedDeliveries {
-			if delivery.DeliveryID == deliveryID {
-				return ChannelState{}, fmt.Errorf("delivery %s already exists", deliveryID)
-			}
-		}
-
-		next := *current
-		next.NextDeliverySequence = sequence
-		next.PendingDeliveries = append(next.PendingDeliveries, PendingDelivery{
-			DeliveryID: deliveryID,
-			Amount:     amount,
-			Sequence:   sequence,
-			ExpiresAt:  expiresAt,
-		})
-
-		directive = intents.MeteringDirective{
-			DeliveryID: deliveryID,
-			SessionID:  sessionID,
-			Amount:     strconv.FormatUint(amount, 10),
-			Currency:   s.config.Currency,
-			Sequence:   sequence,
-			ExpiresAt:  expiresAt,
-		}
-		if request.CommitURL != "" {
-			commitURL := request.CommitURL
-			directive.CommitURL = &commitURL
-		}
-		if request.Proof != "" {
-			proof := request.Proof
-			directive.Proof = &proof
-		}
-		return next, nil
-	})
-	if err != nil {
-		return intents.MeteringDirective{}, err
-	}
-	return directive, nil
-}
-
-// fitsInDeposit reports whether cumulative + pendingTotal + amount <= deposit
-// without overflowing u64; any overflow is treated as exceeding the deposit.
-func fitsInDeposit(cumulative, pendingTotal, amount, deposit uint64) bool {
-	if pendingTotal > math.MaxUint64-cumulative {
-		return false
-	}
-	reserved := cumulative + pendingTotal
-	if amount > math.MaxUint64-reserved {
-		return false
-	}
-	return reserved+amount <= deposit
-}
-
-// ProcessCommit commits a reserved delivery by verifying the attached
-// voucher and advancing the settled watermark. Replaying a commit for an
-// already-committed delivery (same cumulative and same signature) returns the
-// cached receipt with status replayed after re-verifying the voucher
-// signature.
-func (s *SessionServer) ProcessCommit(ctx context.Context, payload *intents.CommitPayload) (intents.CommitReceipt, error) {
-	channelID := payload.Voucher.Data.ChannelID
-	newCumulative, err := strconv.ParseUint(payload.Voucher.Data.Cumulative, 10, 64)
-	if err != nil {
-		return intents.CommitReceipt{}, fmt.Errorf("invalid cumulative in commit voucher: %s", payload.Voucher.Data.Cumulative)
-	}
-
-	state, err := s.store.GetChannel(ctx, channelID)
-	if err != nil {
-		return intents.CommitReceipt{}, err
-	}
-	if state == nil {
-		return intents.CommitReceipt{}, fmt.Errorf("channel %s not found", channelID)
-	}
-
-	// Preflight outside the lock.
-	if committed := findCommitted(state.CommittedDeliveries, payload.DeliveryID); committed != nil {
-		if committed.Cumulative == newCumulative && committed.VoucherSignature == payload.Voucher.Signature {
-			if err := verifySessionVoucher(payload.Voucher, state.AuthorizedSigner, s.config.SettlementWindowSeconds); err != nil {
-				return intents.CommitReceipt{}, err
-			}
-			return commitReceipt(payload.DeliveryID, channelID, committed.Amount, committed.Cumulative, intents.CommitStatusReplayed), nil
-		}
-		return intents.CommitReceipt{}, fmt.Errorf("delivery %s was already committed with different voucher", payload.DeliveryID)
-	}
-	pending := findPending(state.PendingDeliveries, payload.DeliveryID)
-	if pending == nil {
-		return intents.CommitReceipt{}, fmt.Errorf("delivery %s not found", payload.DeliveryID)
-	}
-	now := time.Now().Unix()
-	if pending.ExpiresAt <= now {
-		return intents.CommitReceipt{}, fmt.Errorf("delivery %s has expired", payload.DeliveryID)
-	}
-	if newCumulative <= state.Cumulative {
-		return intents.CommitReceipt{}, fmt.Errorf("commit cumulative %d must exceed watermark %d", newCumulative, state.Cumulative)
-	}
-	if err := verifySessionVoucher(payload.Voucher, state.AuthorizedSigner, s.config.SettlementWindowSeconds); err != nil {
-		return intents.CommitReceipt{}, err
-	}
-
-	deliveryID := payload.DeliveryID
-	signature := payload.Voucher.Signature
-	voucherExpiresAt := payload.Voucher.Data.ExpiresAt
-
-	var receiptAmount, receiptCumulative uint64
-	var receiptStatus intents.CommitStatus
-	_, err = s.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
-		if current == nil {
-			return ChannelState{}, fmt.Errorf("channel %s not found", channelID)
-		}
-		if current.Sealed {
-			return ChannelState{}, fmt.Errorf("channel %s is already sealed", channelID)
-		}
-		if current.CloseRequestedAt != nil {
-			return ChannelState{}, fmt.Errorf("channel %s close is pending; no further commits accepted", channelID)
-		}
-		if committed := findCommitted(current.CommittedDeliveries, deliveryID); committed != nil {
-			if committed.Cumulative == newCumulative && committed.VoucherSignature == signature {
-				receiptAmount, receiptCumulative = committed.Amount, committed.Cumulative
-				receiptStatus = intents.CommitStatusReplayed
-				return *current, nil
-			}
-			return ChannelState{}, fmt.Errorf("delivery %s was already committed with different voucher", deliveryID)
-		}
-		pendingIndex := -1
-		for i, delivery := range current.PendingDeliveries {
-			if delivery.DeliveryID == deliveryID {
-				pendingIndex = i
-				break
-			}
-		}
-		if pendingIndex < 0 {
-			return ChannelState{}, fmt.Errorf("delivery %s not found", deliveryID)
-		}
-		reserved := current.PendingDeliveries[pendingIndex]
-		if reserved.ExpiresAt <= now {
-			return ChannelState{}, fmt.Errorf("delivery %s has expired", deliveryID)
-		}
-		if newCumulative <= current.Cumulative {
-			return ChannelState{}, fmt.Errorf("commit cumulative %d must exceed watermark %d", newCumulative, current.Cumulative)
-		}
-		actualAmount := newCumulative - current.Cumulative
-		if actualAmount > reserved.Amount {
-			return ChannelState{}, fmt.Errorf("commit amount %d exceeds reserved amount %d", actualAmount, reserved.Amount)
-		}
-
-		next := *current
-		next.PendingDeliveries = append(
-			append([]PendingDelivery(nil), current.PendingDeliveries[:pendingIndex]...),
-			current.PendingDeliveries[pendingIndex+1:]...,
-		)
-		next.Cumulative = newCumulative
-		next.HighestVoucherSignature = &signature
-		next.HighestVoucherExpiresAt = &voucherExpiresAt
-		next.CommittedDeliveries = append(append([]CommittedDelivery(nil), current.CommittedDeliveries...), CommittedDelivery{
-			DeliveryID:       deliveryID,
-			Amount:           actualAmount,
-			Cumulative:       newCumulative,
-			VoucherSignature: signature,
-		})
-		receiptAmount, receiptCumulative = actualAmount, newCumulative
-		receiptStatus = intents.CommitStatusCommitted
-		return next, nil
-	})
-	if err != nil {
-		return intents.CommitReceipt{}, err
-	}
-	return commitReceipt(deliveryID, channelID, receiptAmount, receiptCumulative, receiptStatus), nil
-}
-
-// commitReceipt builds a CommitReceipt with stringified amounts.
-func commitReceipt(deliveryID, sessionID string, amount, cumulative uint64, status intents.CommitStatus) intents.CommitReceipt {
-	return intents.CommitReceipt{
-		DeliveryID: deliveryID,
-		SessionID:  sessionID,
-		Amount:     strconv.FormatUint(amount, 10),
-		Cumulative: strconv.FormatUint(cumulative, 10),
-		Status:     status,
-	}
-}
-
-// findPending returns the pending delivery with the given id, or nil.
-func findPending(deliveries []PendingDelivery, deliveryID string) *PendingDelivery {
-	for i := range deliveries {
-		if deliveries[i].DeliveryID == deliveryID {
-			return &deliveries[i]
-		}
-	}
-	return nil
-}
-
-// findCommitted returns the committed delivery with the given id, or nil.
-func findCommitted(deliveries []CommittedDelivery, deliveryID string) *CommittedDelivery {
-	for i := range deliveries {
-		if deliveries[i].DeliveryID == deliveryID {
-			return &deliveries[i]
-		}
-	}
-	return nil
-}
-
-// ProcessClose processes a close action: atomically set close-pending and
-// accept a final voucher if provided.
-//
-// Once CloseRequestedAt is set, vouchers, deliveries, commits, and top-ups
-// are all rejected, and a second close is rejected with "close already
-// requested". A non-monotonic final voucher is a hard error (unless it is an
-// idempotent replay of the current highest voucher) and leaves the state
-// unchanged. On-chain settlement (settle_and_seal + distribute) is driven
-// by the host after this returns; see MarkSealed for the post-settlement
-// transition.
-func (s *SessionServer) ProcessClose(ctx context.Context, payload *intents.ClosePayload) (ChannelState, error) {
-	now := uint64(time.Now().Unix())
-	channelID := payload.ChannelID
-	voucher := payload.Voucher
-
-	return s.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
-		if current == nil {
-			return ChannelState{}, fmt.Errorf("channel %s not found", channelID)
-		}
-		if current.Sealed {
-			return ChannelState{}, fmt.Errorf("channel %s is already sealed", channelID)
-		}
-		if current.CloseRequestedAt != nil {
-			return ChannelState{}, fmt.Errorf("close already requested")
-		}
-
-		next := *current
-		if voucher != nil {
-			cumulative, err := strconv.ParseUint(voucher.Data.Cumulative, 10, 64)
-			if err != nil {
-				return ChannelState{}, fmt.Errorf("invalid cumulative in final voucher: %s", voucher.Data.Cumulative)
-			}
-			if cumulative <= current.Cumulative {
-				// Idempotent replay of the current highest voucher is allowed;
-				// any other non-monotonic final voucher is a hard error.
-				replay := cumulative == current.Cumulative &&
-					current.HighestVoucherSignature != nil &&
-					*current.HighestVoucherSignature == voucher.Signature
-				if !replay {
-					return ChannelState{}, fmt.Errorf(
-						"final voucher cumulative %d must exceed watermark %d", cumulative, current.Cumulative)
-				}
-				// Recheck expiry/window even on idempotent replay so a close is not
-				// recorded against a voucher that no longer outlasts the settlement
-				// window (the async settle would then be rejected on-chain).
-				if err := verifySessionVoucher(*voucher, current.AuthorizedSigner, s.config.SettlementWindowSeconds); err != nil {
-					return ChannelState{}, err
-				}
-				if next.HighestVoucherExpiresAt == nil {
-					expiresAt := voucher.Data.ExpiresAt
-					next.HighestVoucherExpiresAt = &expiresAt
-				}
-			} else {
-				if cumulative > current.Deposit {
-					return ChannelState{}, fmt.Errorf("final voucher exceeds deposit")
-				}
-				if err := verifySessionVoucher(*voucher, current.AuthorizedSigner, s.config.SettlementWindowSeconds); err != nil {
-					return ChannelState{}, err
-				}
-				signature := voucher.Signature
-				expiresAt := voucher.Data.ExpiresAt
-				next.Cumulative = cumulative
-				next.HighestVoucherSignature = &signature
-				next.HighestVoucherExpiresAt = &expiresAt
-			}
-		}
-		closeRequestedAt := now
-		next.CloseRequestedAt = &closeRequestedAt
-		return next, nil
-	})
-}
-
-// MarkSealed marks a channel as sealed. Call after the on-chain
-// seal transaction confirms.
+// MarkSealed marks a channel sealed once the on-chain seal confirms.
 func (s *SessionServer) MarkSealed(ctx context.Context, channelID string) error {
 	_, err := s.store.MarkSealed(ctx, channelID)
 	return err
+}
+
+func parseSessionPubkey(value, field string) (solana.PublicKey, error) {
+	key, err := solana.PublicKeyFromBase58(value)
+	if err != nil {
+		return solana.PublicKey{}, fmt.Errorf("invalid payment-channel %s: %w", field, err)
+	}
+	return key, nil
 }

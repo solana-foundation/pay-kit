@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/solana-foundation/pay-kit/go/paycore"
-	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 	server "github.com/solana-foundation/pay-kit/go/protocols/mpp/server"
 )
 
@@ -44,39 +43,33 @@ func registerSessions(mux *http.ServeMux, a *app) (func(), error) {
 	// Shared store across both session methods so /sessions/receipt can read
 	// channel state regardless of which endpoint opened the channel.
 	sharedStore := server.NewMemoryChannelStore()
-	strategy := intents.SessionPullVoucherStrategyClientVoucher
-
-	newMethod := func(cap uint64) (*server.Session, error) {
+	newMethod := func(amount, suggestedDeposit uint64) (*server.Session, error) {
 		return server.NewSession(server.SessionOptions{
-			Operator:  a.feePayer.PublicKey().String(),
-			Recipient: a.recipient,
-			Cap:       cap,
-			Currency:  paycore.USDCMainnetMint,
-			Decimals:  usdcDecimals,
-			Network:   a.network,
-			SecretKey: a.secretKey,
-			// Real on-chain opens: the browser pre-signs a payment-channel
-			// open transaction (fee payer = operator) and the server
-			// completes the signature, broadcasts, and waits for
-			// confirmation before metering.
-			Modes:               []intents.SessionMode{intents.SessionModePull},
-			PullVoucherStrategy: &strategy,
-			OpenTxSubmitter:     server.OpenTxSubmitterServer,
+			Recipient:        a.recipient,
+			Amount:           amount,
+			SuggestedDeposit: &suggestedDeposit,
+			Currency:         paycore.USDCMainnetMint,
+			Decimals:         usdcDecimals,
+			Network:          a.network,
+			SecretKey:        a.secretKey,
+			// The browser signs a payment-channel open whose fee payer and
+			// rent payer is the operator; the server co-signs, broadcasts
+			// and confirms it before metering.
+			SponsorFees: true,
 			// Settle roughly two seconds after the stream ends so the UI's
 			// receipt poll resolves quickly.
-			CloseDelay:                2 * time.Second,
-			PaymentChannelPayerSigner: a.feePayer,
-			Signer:                    a.feePayer,
-			RPC:                       a.rpcClient,
-			Store:                     sharedStore,
+			CloseDelay: 2 * time.Second,
+			Signer:     a.feePayer,
+			RPC:        a.rpcClient,
+			Store:      sharedStore,
 		})
 	}
 
-	streamSession, err := newMethod(1_000_000) // 1.00 USDC
+	streamSession, err := newMethod(100, 1_000_000) // 0.0001 USDC per chunk, 1.00 USDC deposit
 	if err != nil {
 		return nil, fmt.Errorf("stream session method: %w", err)
 	}
-	computeSession, err := newMethod(500_000) // 0.50 USDC
+	computeSession, err := newMethod(5_000, 500_000) // 0.005 USDC per call, 0.50 USDC deposit
 	if err != nil {
 		streamSession.Shutdown()
 		return nil, fmt.Errorf("compute session method: %w", err)
@@ -87,10 +80,10 @@ func registerSessions(mux *http.ServeMux, a *app) (func(), error) {
 	}
 
 	streamGate := server.SessionMiddleware(streamSession, func(*http.Request) (server.SessionChallengeOptions, error) {
-		return server.SessionChallengeOptions{Cap: "1000000", Description: "Metered token stream"}, nil
+		return server.SessionChallengeOptions{Description: "Metered token stream"}, nil
 	})
 	computeGate := server.SessionMiddleware(computeSession, func(*http.Request) (server.SessionChallengeOptions, error) {
-		return server.SessionChallengeOptions{Cap: "500000", Description: "Voucher-billed inference call"}, nil
+		return server.SessionChallengeOptions{Description: "Voucher-billed inference call"}, nil
 	})
 
 	streamHandler := streamGate(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

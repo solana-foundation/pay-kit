@@ -83,7 +83,7 @@ func (s *Session) Routes() SessionRoutes {
 				writeSessionRouteError(w, http.StatusBadRequest, "sessionId required")
 				return
 			}
-			amount, err := parseSessionU64(body.Amount, "amount")
+			amount, err := intents.ParseBaseUnits(body.Amount, "amount")
 			if err != nil {
 				writeSessionRouteError(w, http.StatusBadRequest, err.Error())
 				return
@@ -175,7 +175,7 @@ func SessionMiddleware(s *Session, challengeFn SessionChallengeFunc) func(http.H
 				if err != nil {
 					verificationErr = core.WrapError(core.ErrCodeInvalidPayload, "parse authorization", err)
 				} else {
-					receipt, verifyErr := s.VerifyCredential(r.Context(), credential)
+					receipt, verifyErr := s.VerifyCredential(r.Context(), credential, r.Header.Get("Idempotency-Key"))
 					if verifyErr == nil {
 						if receiptHeader, fmtErr := core.FormatReceipt(receipt); fmtErr == nil {
 							w.Header().Set(core.PaymentReceiptHeader, receiptHeader)

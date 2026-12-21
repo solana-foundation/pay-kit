@@ -1,827 +1,538 @@
 package server
 
-// On-chain verification and settlement for the session intent.
+// On-chain verification for the session intent: the pre-broadcast checks on
+// client-built open and top-up transactions, the co-signature of a sponsored
+// transaction, and the verifiers that broadcast, confirm and compare the
+// confirmed channel account before local state changes.
 //
-// Trust model: when no verifier is installed on SessionConfig (the seam is
-// nil), transaction signatures and deposit amounts are trusted as
-// provided. NewOpenTxVerifier always
-// validates an attached open transaction structurally (decode, bind the
-// payload signature, check the open instruction against the challenge,
-// re-derive the channel PDA); confirming that the transaction actually landed
-// additionally requires an RPC client. NewTopUpTxVerifier is purely RPC-backed
-// (the top-up payload carries only a signature, no transaction), so without an
-// RPC client the top-up seam stays nil and the new deposit is trusted as
-// provided.
+// Funding verification fails closed. Each transaction must be an accepted
+// message version with static accounts, use the challenged blockhash (open),
+// name the expected fee payer, contain exactly the declared channel
+// instruction (plus bounded ComputeBudget instructions), grant no account a
+// privilege that instruction does not use, and carry every client signature.
 
 import (
 	"context"
-	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
-	"strings"
 
-	bin "github.com/gagliardetto/binary"
 	solana "github.com/gagliardetto/solana-go"
-	"github.com/gagliardetto/solana-go/rpc"
 
-	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
-	pcgen "github.com/solana-foundation/pay-kit/go/protocols/programs/paymentchannels"
 )
 
-// openInstructionDiscriminator is the payment-channel open instruction
-// discriminator (single-byte Anchor-numeric form, not the 8-byte sha256
-// convention). Matches OPEN_DISCRIMINATOR in the vendored Codama clients.
-const openInstructionDiscriminator = 1
+// versionedMessagePrefix marks a versioned message; the low bits carry the
+// version.
+const versionedMessagePrefix byte = 0x80
 
-// channelAccountDiscriminator is the explicit value in
-// idl/payment-channels.json (accountDiscriminator.channel). The generated Go
-// enum currently drops the IDL's explicit discriminators and starts at zero.
-const channelAccountDiscriminator = 1
+// maxV0TransactionBytes is the version-0 wire size limit.
+const maxV0TransactionBytes = 1232
 
-// channelAccountV1SizeBytes is the V1 channel account size. The Go session
-// server has no channelVersion configuration and builds only the V1 open
-// (discriminator 1), so it is V1-only: a hooked V2 account (1121 bytes,
-// version 2, opened by discriminator 10) is refused rather than decoded.
-const channelAccountV1SizeBytes = 256
+// openDataPrefixBytes is [discriminator u8][salt u64][deposit u64]
+// [gracePeriod u32][openSlot u64], shared by the V1 and hooked opens.
+const openDataPrefixBytes = 1 + 8 + 8 + 4 + 8
 
-// channelAccountV1Version is the version byte of a V1 channel account.
-const channelAccountV1Version = 1
+// openAccountMinimum is the account count up to the token program slot.
+const openAccountMinimum = 9
 
-// VerifyOpenTxExpected carries the challenge-side values a client-submitted
-// open transaction is validated against.
-type VerifyOpenTxExpected struct {
-	// AuthorizedSigner is the voucher signing key claimed by the open payload
-	// (base58); the transaction's authorizedSigner account must match it.
-	AuthorizedSigner string
-
-	// Currency is the challenge currency (symbol or mint address).
-	Currency string
-
-	// MaxCap is the maximum deposit the server accepts (base units).
-	MaxCap uint64
-
-	// Mint optionally overrides the SPL mint; empty resolves it from
-	// Currency/Network.
-	Mint string
-
-	// Network is the Solana network used for mint resolution.
-	Network string
-
-	// Operator is the expected rentPayer: the operator / fee-payer pubkey
-	// (base58) that funds the channel rent and co-signs open as fee payer
-	// while gasless. It is REQUIRED. The open instruction's rentPayer account
-	// (slot 1) must equal it; the rentPayer slot is a security boundary that
-	// callers must always prove, so an empty Operator is rejected.
-	Operator string
-
-	// ProgramID optionally overrides the payment-channels program id; nil
-	// defaults to the canonical program.
-	ProgramID *solana.PublicKey
-
-	// Recipient is the primary payment recipient (challenge recipient,
-	// base58); the transaction's payee account must match it.
-	Recipient string
-
-	// Splits are the ordered recipients committed by the open transaction.
-	Splits []Split
-}
-
-// VerifyOpenTxResult carries the channel facts extracted from a verified open
-// transaction.
-type VerifyOpenTxResult struct {
-	// ChannelID is the channel PDA derived from the open instruction (base58).
-	ChannelID string
-
-	// Deposit locked by the open, in base units.
-	Deposit uint64
-
-	// GracePeriod is the close grace period in seconds.
-	GracePeriod uint32
-
-	// OpenSlot is the slot the open instruction locks into the channel; a
-	// channel PDA seed, needed to re-derive the address and drive reclaim.
-	OpenSlot uint64
-
-	// Payer is the channel payer (open account 0, base58): the deposit funder
-	// and the distribute refund destination (the program enforces it equals
-	// channel.payer).
-	Payer string
-
-	// Salt is the channel-derivation salt.
-	Salt uint64
-}
-
-// VerifyOpenTx decodes and validates a client-submitted payment-channel open
-// transaction against the session challenge.
-//
-// Both legacy and v0 transaction encodings are accepted (clients never build
-// legacy any more, but existing ones still may), while a v0 transaction that
-// uses address lookup tables is rejected because the account checks below
-// read the static account keys, so an ALT could hide the real accounts
-// behind the fee-payer co-sign guard.
-// The embedded open
-// instruction must target the configured payment-channels program, the payee
-// must equal the challenge recipient, the mint must match the challenge
-// currency/network, the authorizedSigner must match the payload, the deposit
-// must be positive and within the cap, and the channel account must equal
-// the PDA re-derived from the instruction's own seeds.
-//
-// When the payload carries a non-placeholder signature, it must equal the
-// transaction's own fee-payer signature: a client must not be able to pair
-// an unrelated (but confirmed) signature with different transaction bytes.
-// If rpcClient is non-nil, that bound signature is additionally confirmed
-// on-chain and its funded channel account is matched; nil performs structural
-// validation only, including payload metadata and distribution binding.
-func VerifyOpenTx(ctx context.Context, expected VerifyOpenTxExpected, payload *intents.OpenPayload, rpcClient solanatx.RPCClient) (VerifyOpenTxResult, error) {
-	if expected.Operator == "" {
-		return VerifyOpenTxResult{}, fmt.Errorf("verify open: expected operator (rentPayer) is required")
-	}
-	if payload.Transaction == nil || *payload.Transaction == "" {
-		return VerifyOpenTxResult{}, fmt.Errorf("openPayload.transaction is required for push-mode open verification")
-	}
-
-	tx, err := decodeOpenTransaction(*payload.Transaction)
+// decodeSessionTransaction decodes a base64 session transaction and admits
+// its envelope: an accepted version (legacy never), static accounts, the
+// size limit, and a compute budget within the caps (the price cap lower
+// when the server sponsors fees).
+func decodeSessionTransaction(encoded, label string, accepted []intents.TransactionVersion, sponsored bool) (*solana.Transaction, error) {
+	wire, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return VerifyOpenTxResult{}, err
+		return nil, fmt.Errorf("invalid payload: decode %s transaction: %w", label, err)
 	}
-
-	// Reject v0 transactions that use address lookup tables. The fee-payer
-	// co-sign guard validates accounts (payee, rentPayer, mint,
-	// authorizedSigner, channel) from the STATIC account keys; a versioned
-	// transaction could resolve those slots through an ALT and hide the real
-	// accounts from this check. Static-key-only transactions keep the guard
-	// authoritative. Mirrors the charge-path guard in
-	// VerifyChargeTransactionPreBroadcast.
+	// A version-1 transaction (SIMD-0385) leads with its version byte; this
+	// server accepts version 0 only, so it is refused by version, not as an
+	// undecodable payload.
+	if len(wire) > 0 && wire[0] == versionedMessagePrefix|1 {
+		return nil, fmt.Errorf("transaction version 1 is not accepted; accepted versions: %v", accepted)
+	}
+	tx, err := solanatx.DecodeTransaction(wire)
+	if err != nil {
+		return nil, fmt.Errorf("invalid payload: decode %s transaction: %w", label, err)
+	}
+	if tx.Message.GetVersion() == solana.MessageVersionLegacy {
+		return nil, fmt.Errorf("legacy transaction version is not accepted; accepted versions: %v", accepted)
+	}
+	if !acceptsVersion(accepted, intents.TransactionVersionV0) {
+		return nil, fmt.Errorf("transaction version 0 is not accepted; accepted versions: %v", accepted)
+	}
 	if len(tx.Message.AddressTableLookups) > 0 {
-		return VerifyOpenTxResult{}, fmt.Errorf("open transaction uses address lookup tables, which are not supported")
+		return nil, fmt.Errorf("invalid payload: %s transaction must not use address lookup tables", label)
 	}
-
-	// Bind the claimed signature to this transaction before trusting it.
-	boundSignature := payload.Signature != "" && !isPlaceholderSignature(payload.Signature)
-	if boundSignature {
-		if len(tx.Signatures) == 0 || tx.Signatures[0].IsZero() {
-			return VerifyOpenTxResult{}, fmt.Errorf("openPayload.signature is set but the transaction carries no fee-payer signature")
-		}
-		if txSignature := tx.Signatures[0].String(); txSignature != payload.Signature {
-			return VerifyOpenTxResult{}, fmt.Errorf("openPayload.signature %s != transaction signature %s", payload.Signature, txSignature)
-		}
+	if len(wire) > maxV0TransactionBytes {
+		return nil, fmt.Errorf("invalid payload: %s transaction exceeds the %d-byte limit", label, maxV0TransactionBytes)
 	}
-
-	programID := paymentchannels.ProgramPubkey()
-	if expected.ProgramID != nil {
-		programID = *expected.ProgramID
-	}
-	expectedMint := expected.Mint
-	if expectedMint == "" {
-		expectedMint = paycore.ResolveMint(expected.Currency, expected.Network)
-	}
-	if expectedMint == "" {
-		return VerifyOpenTxResult{}, fmt.Errorf("could not resolve mint from currency %q", expected.Currency)
-	}
-
-	accountKeys := tx.Message.AccountKeys
-	accountAt := func(indices []uint16, slot int, label string) (solana.PublicKey, error) {
-		if slot >= len(indices) || int(indices[slot]) >= len(accountKeys) {
-			return solana.PublicKey{}, fmt.Errorf("open instruction is missing the %s account at slot %d", label, slot)
-		}
-		return accountKeys[indices[slot]], nil
-	}
-
-	var openIx *solana.CompiledInstruction
-	for i := range tx.Message.Instructions {
-		ix := &tx.Message.Instructions[i]
-		if int(ix.ProgramIDIndex) >= len(accountKeys) || !accountKeys[ix.ProgramIDIndex].Equals(programID) {
-			continue
-		}
-		if len(ix.Data) < 1 || ix.Data[0] != openInstructionDiscriminator {
-			continue
-		}
-		openIx = ix
-		break
-	}
-	if openIx == nil {
-		return VerifyOpenTxResult{}, fmt.Errorf("no payment-channels open instruction found")
-	}
-
-	// Open instruction account layout (matches the generated client):
-	// 0 payer, 1 rentPayer, 2 payee, 3 mint, 4 authorizedSigner, 5 channel,
-	// 6 payerTokenAccount, 7 channelTokenAccount, 8 tokenProgram, ...
-	// rentPayer (slot 1) is pinned to the operator / fee payer.
-	if len(openIx.Accounts) < 8 {
-		return VerifyOpenTxResult{}, fmt.Errorf("open instruction has too few accounts (%d)", len(openIx.Accounts))
-	}
-	payer, err := accountAt(openIx.Accounts, 0, "payer")
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	rentPayer, err := accountAt(openIx.Accounts, 1, "rentPayer")
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	payee, err := accountAt(openIx.Accounts, 2, "payee")
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	mint, err := accountAt(openIx.Accounts, 3, "mint")
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	authorizedSigner, err := accountAt(openIx.Accounts, 4, "authorizedSigner")
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	channel, err := accountAt(openIx.Accounts, 5, "channel")
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-
-	if payee.String() != expected.Recipient {
-		return VerifyOpenTxResult{}, fmt.Errorf("open payee %s != expected recipient %s", payee, expected.Recipient)
-	}
-	if mint.String() != expectedMint {
-		return VerifyOpenTxResult{}, fmt.Errorf("open mint %s != expected mint %s", mint, expectedMint)
-	}
-	if authorizedSigner.String() != expected.AuthorizedSigner {
-		return VerifyOpenTxResult{}, fmt.Errorf("open authorizedSigner %s != expected %s", authorizedSigner, expected.AuthorizedSigner)
-	}
-	// rentPayer (slot 1) is pinned to the operator / fee payer. The rentPayer
-	// slot is a security boundary, so this check is mandatory (an empty
-	// expected operator is rejected above).
-	if rentPayer.String() != expected.Operator {
-		return VerifyOpenTxResult{}, fmt.Errorf("open rentPayer %s != expected operator %s", rentPayer, expected.Operator)
-	}
-
-	// Instruction data:
-	// [discriminator u8][salt u64][deposit u64][grace u32][openSlot u64][recipients].
-	if len(openIx.Data) < 1+8+8+4+8 {
-		return VerifyOpenTxResult{}, fmt.Errorf("open instruction data too short (%d bytes)", len(openIx.Data))
-	}
-	salt := binary.LittleEndian.Uint64(openIx.Data[1:9])
-	deposit := binary.LittleEndian.Uint64(openIx.Data[9:17])
-	gracePeriod := binary.LittleEndian.Uint32(openIx.Data[17:21])
-	openSlot := binary.LittleEndian.Uint64(openIx.Data[21:29])
-
-	if deposit == 0 {
-		return VerifyOpenTxResult{}, fmt.Errorf("open deposit must be greater than zero")
-	}
-	if deposit > expected.MaxCap {
-		return VerifyOpenTxResult{}, fmt.Errorf("open deposit %d exceeds max cap %d", deposit, expected.MaxCap)
-	}
-
-	// Re-derive the channel PDA from the instruction's own seeds.
-	derivedChannel, _, err := paymentchannels.FindChannelPDAForProgram(payer, payee, mint, authorizedSigner, salt, openSlot, programID)
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	if !derivedChannel.Equals(channel) {
-		return VerifyOpenTxResult{}, fmt.Errorf("open channel PDA %s != derived %s", channel, derivedChannel)
-	}
-	if payload.ChannelID != nil && *payload.ChannelID != channel.String() {
-		return VerifyOpenTxResult{}, fmt.Errorf("openPayload.channelId %s != transaction channel %s", *payload.ChannelID, channel)
-	}
-	if payload.RecentSlot != nil && *payload.RecentSlot != openSlot {
-		return VerifyOpenTxResult{}, fmt.Errorf("openPayload.recentSlot %d != transaction openSlot %d", *payload.RecentSlot, openSlot)
-	}
-
-	// Validate the claimed metadata even during pre-broadcast validation: the
-	// lower-level ProcessOpen persists these fields from the payload.
-	verified := VerifyOpenTxResult{
-		ChannelID: channel.String(), Deposit: deposit, GracePeriod: gracePeriod,
-		OpenSlot: openSlot, Payer: payer.String(), Salt: salt,
-	}
-	if err := matchOpenPayload(payload, verified, payee.String(), mint.String()); err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	// Bind the distribution before the operator signs or pays a network fee.
-	if len(openIx.Data) != 33+34*len(expected.Splits) ||
-		binary.LittleEndian.Uint32(openIx.Data[29:33]) != uint32(len(expected.Splits)) {
-		return VerifyOpenTxResult{}, fmt.Errorf("open distribution does not match configured splits")
-	}
-	for i, split := range expected.Splits {
-		offset := 33 + i*34
-		if string(openIx.Data[offset:offset+32]) != string(split.Recipient[:]) ||
-			binary.LittleEndian.Uint16(openIx.Data[offset+32:offset+34]) != split.BPS {
-			return VerifyOpenTxResult{}, fmt.Errorf("open distribution does not match configured splits")
-		}
-	}
-	if rpcClient != nil {
-		return readConfirmedOpenChannel(ctx, expected, payload, &verified, rpcClient)
-	}
-	return verified, nil
-}
-
-// matchOpenPayload rejects claims that would otherwise be persisted independently
-// of the verified transaction or account. Optional metadata may be omitted.
-func matchOpenPayload(payload *intents.OpenPayload, verified VerifyOpenTxResult, payee, mint string) error {
-	deposit, err := payload.DepositAmount()
-	if err != nil {
-		return err
-	}
-	if deposit != verified.Deposit {
-		return fmt.Errorf("openPayload deposit %d != verified deposit %d", deposit, verified.Deposit)
-	}
-	for _, field := range []struct {
-		name     string
-		supplied *string
-		actual   string
-	}{
-		{"channelId", payload.ChannelID, verified.ChannelID},
-		{"payer", payload.Payer, verified.Payer},
-		{"payee", payload.Payee, payee},
-		{"mint", payload.Mint, mint},
-	} {
-		if field.supplied != nil && *field.supplied != field.actual {
-			return fmt.Errorf("openPayload %s does not match verified channel", field.name)
-		}
-	}
-	if payload.Salt != nil && *payload.Salt != verified.Salt {
-		return fmt.Errorf("openPayload salt does not match verified channel")
-	}
-	if payload.GracePeriod != nil && *payload.GracePeriod != verified.GracePeriod {
-		return fmt.Errorf("openPayload gracePeriod does not match verified channel")
-	}
-	if payload.RecentSlot != nil && *payload.RecentSlot != verified.OpenSlot {
-		return fmt.Errorf("openPayload recentSlot does not match verified channel")
-	}
-	return nil
-}
-
-// readConfirmedOpenChannel proves that the session is backed by an unspent,
-// program-owned channel, rather than by an unrelated successful transaction.
-func readConfirmedOpenChannel(ctx context.Context, expected VerifyOpenTxExpected, payload *intents.OpenPayload, transaction *VerifyOpenTxResult, rpcClient solanatx.RPCClient) (VerifyOpenTxResult, error) {
-	if isPlaceholderSignature(payload.Signature) {
-		return VerifyOpenTxResult{}, fmt.Errorf("open requires a confirmed transaction signature")
-	}
-	status, err := confirmedSignatureStatus(ctx, rpcClient, payload.Signature, "open")
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	var channelID string
-	if transaction != nil {
-		channelID = transaction.ChannelID
-	} else {
-		channelID, err = payload.SessionID()
-		if err != nil {
-			return VerifyOpenTxResult{}, err
-		}
-	}
-	address, err := solana.PublicKeyFromBase58(channelID)
-	if err != nil {
-		return VerifyOpenTxResult{}, fmt.Errorf("invalid channel address: %w", err)
-	}
-	programID := paymentchannels.ProgramPubkey()
-	if expected.ProgramID != nil {
-		programID = *expected.ProgramID
-	}
-	info, err := rpcClient.GetAccountInfoWithOpts(ctx, address, &rpc.GetAccountInfoOpts{
-		Commitment: rpc.CommitmentConfirmed, Encoding: solana.EncodingBase64, MinContextSlot: &status.Slot,
-	})
-	if err != nil {
-		return VerifyOpenTxResult{}, fmt.Errorf("read confirmed channel: %w", err)
-	}
-	if info == nil || info.Value == nil || info.Value.Data == nil {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account is missing")
-	}
-	if !info.Value.Owner.Equals(programID) || info.Value.Executable {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account has invalid program ownership")
-	}
-	data := info.Value.Data.GetBinary()
-	// The generated decoder targets the V1 layout; decoding a V2 header or a
-	// trailing hook configuration as V1 is unsafe.
-	if len(data) != channelAccountV1SizeBytes {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account has unsupported size %d (this server verifies only V1 channels)", len(data))
-	}
-	var channel pcgen.Channel
-	if err := channel.UnmarshalWithDecoder(bin.NewBorshDecoder(data)); err != nil {
-		return VerifyOpenTxResult{}, fmt.Errorf("decode confirmed channel: %w", err)
-	}
-	if channel.Discriminator != channelAccountDiscriminator || channel.Version != channelAccountV1Version {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account has unsupported discriminator or version")
-	}
-	if channel.Status != uint8(pcgen.ChannelStatus_Open) || channel.ClosureStartedAt != 0 || channel.PayerWithdrawnAt != 0 ||
-		channel.Settlement.Settled != 0 || channel.Settlement.PayoutWatermark != 0 {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel is not an unspent open channel")
-	}
-	mint := expected.Mint
-	if mint == "" {
-		mint = paycore.ResolveMint(expected.Currency, expected.Network)
-	}
-	if channel.Payee.String() != expected.Recipient || channel.Mint.String() != mint ||
-		channel.AuthorizedSigner.String() != expected.AuthorizedSigner || channel.RentPayer.String() != expected.Operator {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel parties or mint do not match the session")
-	}
-	if channel.Deposit == 0 || channel.Deposit > expected.MaxCap {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel deposit is outside the session cap")
-	}
-	if channel.DistributionHash != sessionDistributionHash(expected.Splits) {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel distribution does not match configured splits")
-	}
-	derived, bump, err := paymentchannels.FindChannelPDAForProgram(channel.Payer, channel.Payee, channel.Mint, channel.AuthorizedSigner, channel.Salt, channel.OpenSlot, programID)
-	if err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	if !derived.Equals(address) || channel.Bump != bump {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel PDA or bump does not match its seeds")
-	}
-	verified := VerifyOpenTxResult{
-		ChannelID: channelID, Deposit: channel.Deposit, GracePeriod: channel.GracePeriod,
-		OpenSlot: channel.OpenSlot, Payer: channel.Payer.String(), Salt: channel.Salt,
-	}
-	if transaction != nil && *transaction != verified {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel does not match the verified open transaction")
-	}
-	if err := matchOpenPayload(payload, verified, channel.Payee.String(), channel.Mint.String()); err != nil {
-		return VerifyOpenTxResult{}, err
-	}
-	return verified, nil
-}
-
-func sessionDistributionHash(splits []Split) [32]byte {
-	hasher := sha256.New()
-	var count [4]byte
-	binary.LittleEndian.PutUint32(count[:], uint32(len(splits)))
-	_, _ = hasher.Write(count[:])
-	for _, split := range splits {
-		_, _ = hasher.Write(split.Recipient[:])
-		var bps [2]byte
-		binary.LittleEndian.PutUint16(bps[:], split.BPS)
-		_, _ = hasher.Write(bps[:])
-	}
-	var out [32]byte
-	copy(out[:], hasher.Sum(nil))
-	return out
-}
-
-// NewOpenTxVerifier returns the on-chain open verifier to install on
-// SessionConfig.VerifyOpenTx. When the open payload carries a transaction,
-// it is structurally validated against the challenge via VerifyOpenTx (with
-// confirmed channel-account check when rpcClient is non-nil). Signature-only
-// opens require an RPC client and a matching confirmed account. On success the
-// returned payer comes from the account, and an omitted payload RecentSlot is
-// filled with the account's open slot before ProcessOpen persists state.
-func NewOpenTxVerifier(config SessionConfig, rpcClient solanatx.RPCClient) SessionTxVerifier[intents.OpenPayload] {
-	return func(ctx context.Context, payload *intents.OpenPayload) (string, error) {
-		expected := VerifyOpenTxExpected{
-			AuthorizedSigner: payload.AuthorizedSigner, Currency: config.Currency,
-			MaxCap: config.MaxCap, Network: config.Network, Operator: config.Operator,
-			ProgramID: config.ProgramID, Recipient: config.Recipient, Splits: config.Splits,
-		}
-		var verified VerifyOpenTxResult
-		var err error
-		if payload.Transaction != nil && *payload.Transaction != "" {
-			verified, err = VerifyOpenTx(ctx, expected, payload, rpcClient)
-		} else {
-			if rpcClient == nil {
-				return "", fmt.Errorf("open verification requires a transaction or an RPC client")
-			}
-			verified, err = readConfirmedOpenChannel(ctx, expected, payload, nil, rpcClient)
-		}
-		if err != nil {
-			return "", err
-		}
-		// The verifier seam returns only the payer. Fill an omitted open slot
-		// after successful verification so ProcessOpen can retain this PDA seed.
-		if payload.RecentSlot == nil {
-			payload.RecentSlot = &verified.OpenSlot
-		}
-		return verified.Payer, nil
-	}
-}
-
-// NewTopUpTxVerifier returns the on-chain top-up verifier to install on
-// SessionConfig.VerifyTopUpTx: it confirms the top-up transaction signature
-// on-chain via getSignatureStatuses.
-// A nil rpcClient returns nil so the seam stays unset, and the new deposit is
-// trusted as provided; suitable only for unit tests or deployments that
-// verify transactions out of band.
-func NewTopUpTxVerifier(rpcClient solanatx.RPCClient) SessionTxVerifier[intents.TopUpPayload] {
-	if rpcClient == nil {
-		return nil
-	}
-	return func(ctx context.Context, payload *intents.TopUpPayload) (string, error) {
-		// A top-up carries only a signature, not an open transaction, so it
-		// never establishes the channel payer.
-		return "", confirmTransactionSignature(ctx, rpcClient, payload.Signature, "top-up")
-	}
-}
-
-// SettlementInstructions builds the on-chain settlement sequence for a
-// channel: settle_and_seal over the stored watermark (preceded by the
-// Ed25519 precompile instruction when a voucher was accepted) plus the
-// distribute instruction, to be bundled into one merchant-signed
-// transaction. Hosts drive this after ProcessClose records the close-pending
-// state, then call MarkSealed once the transaction confirms.
-//
-// The mint and token program are resolved from the configured currency and
-// network (Token-2022 for PYUSD/USDG/CASH).
-func (s *SessionServer) SettlementInstructions(ctx context.Context, channelID string, merchant solana.PublicKey) ([]solana.Instruction, error) {
-	state, err := s.store.GetChannel(ctx, channelID)
-	if err != nil {
+	if err := validateComputeBudgetInstructions(tx, sponsored); err != nil {
 		return nil, err
 	}
-	if state == nil {
-		return nil, fmt.Errorf("channel %s not found", channelID)
-	}
-	return s.settlementInstructionsForState(*state, channelID, merchant)
-}
-
-// settlementInstructionsForState derives the settlement instruction sequence
-// for an already-read channel snapshot. The distribute payer is the channel
-// payer recorded as state.Operator at open (the program pins it to
-// channel.payer); when the channel never recorded a payer this returns the
-// strict unknown-payer error rather than refunding any other account.
-func (s *SessionServer) settlementInstructionsForState(state ChannelState, channelID string, merchant solana.PublicKey) ([]solana.Instruction, error) {
-	channel, err := solana.PublicKeyFromBase58(channelID)
-	if err != nil {
-		return nil, fmt.Errorf("invalid channel id %q: %w", channelID, err)
-	}
-	programID := paymentchannels.ProgramPubkey()
-	if s.config.ProgramID != nil {
-		programID = *s.config.ProgramID
-	}
-
-	var voucherSignature *[64]byte
-	var authorizedSigner solana.PublicKey
-	expiresAt := int64(0)
-	if state.HighestVoucherSignature != nil {
-		signature, err := solana.SignatureFromBase58(*state.HighestVoucherSignature)
-		if err != nil {
-			return nil, fmt.Errorf("invalid stored voucher signature: %w", err)
-		}
-		signatureBytes := [64]byte(signature)
-		voucherSignature = &signatureBytes
-		authorizedSigner, err = solana.PublicKeyFromBase58(state.AuthorizedSigner)
-		if err != nil {
-			return nil, fmt.Errorf("invalid stored authorized signer %q: %w", state.AuthorizedSigner, err)
-		}
-		if state.HighestVoucherExpiresAt == nil {
-			return nil, fmt.Errorf("channel %s has a voucher signature but no voucher expiry", channelID)
-		}
-		expiresAt = *state.HighestVoucherExpiresAt
-	}
-
-	instructions, err := paymentchannels.BuildSettleAndSealInstructions(paymentchannels.SettleAndSealParams{
-		Payee:            merchant,
-		Channel:          channel,
-		AuthorizedSigner: authorizedSigner,
-		Signature:        voucherSignature,
-		CumulativeAmount: state.Cumulative,
-		ExpiresAt:        expiresAt,
-		ProgramID:        programID,
-	})
-	if err != nil {
+	if err := requireBudgetPrefix(tx); err != nil {
 		return nil, err
-	}
-
-	mintAddress := paycore.ResolveMint(s.config.Currency, s.config.Network)
-	if mintAddress == "" {
-		return nil, fmt.Errorf("session settlement requires an SPL token, got currency %q", s.config.Currency)
-	}
-	mint, err := solana.PublicKeyFromBase58(mintAddress)
-	if err != nil {
-		return nil, fmt.Errorf("invalid mint %q: %w", mintAddress, err)
-	}
-	tokenProgramID := s.config.TokenProgram
-	if tokenProgramID == "" {
-		tokenProgramID = paycore.DefaultTokenProgramForCurrency(s.config.Currency, s.config.Network)
-	}
-	tokenProgram, err := solana.PublicKeyFromBase58(tokenProgramID)
-	if err != nil {
-		return nil, fmt.Errorf("invalid token program: %w", err)
-	}
-	payerAddress := ""
-	if state.Operator != nil {
-		payerAddress = *state.Operator
-	}
-	if payerAddress == "" {
-		return nil, fmt.Errorf("channel %s payer is unknown; cannot derive the refund token account", channelID)
-	}
-	payer, err := solana.PublicKeyFromBase58(payerAddress)
-	if err != nil {
-		return nil, fmt.Errorf("invalid channel payer %q: %w", payerAddress, err)
-	}
-	payee, err := solana.PublicKeyFromBase58(s.config.Recipient)
-	if err != nil {
-		return nil, fmt.Errorf("invalid recipient %q: %w", s.config.Recipient, err)
-	}
-	// rentPayer reclaims the channel/escrow rent at seal; it is the
-	// operator recorded as rentPayer at open.
-	rentPayer, err := solana.PublicKeyFromBase58(s.config.Operator)
-	if err != nil {
-		return nil, fmt.Errorf("invalid operator %q: %w", s.config.Operator, err)
-	}
-
-	recipients := make([]paymentchannels.Distribution, 0, len(s.config.Splits))
-	for _, split := range s.config.Splits {
-		recipients = append(recipients, paymentchannels.Distribution{
-			Recipient: split.Recipient,
-			Bps:       split.BPS,
-		})
-	}
-
-	distribute, err := paymentchannels.BuildDistributeInstruction(paymentchannels.DistributeParams{
-		Channel:      channel,
-		Payer:        payer,
-		RentPayer:    rentPayer,
-		Payee:        payee,
-		Treasury:     paymentchannels.TreasuryOwner(),
-		Mint:         mint,
-		Recipients:   recipients,
-		TokenProgram: tokenProgram,
-		ProgramID:    programID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return append(instructions, distribute), nil
-}
-
-// SubmitOpenTxResult carries the verified channel facts plus the broadcast
-// signature of a server-submitted open.
-type SubmitOpenTxResult struct {
-	// VerifyOpenTxResult carries the channel facts (channel PDA, deposit,
-	// grace period, salt) extracted during pre-broadcast validation.
-	VerifyOpenTxResult
-
-	// Signature of the broadcast open transaction (base58).
-	Signature string
-}
-
-// validateOpenSigningPolicy checks the entire message before an operator signs
-// it. Like Rust's session prepare_open_transaction, the only permitted wrappers
-// around one channel open are decoded, cap-bounded ComputeBudget instructions.
-// EfeDurmaz16's earlier PR239 proposed the single-open restriction; validating
-// compute wrappers preserves Rust-compatible fee tuning without extra actions.
-func validateOpenSigningPolicy(tx *solana.Transaction, expected VerifyOpenTxExpected, payerSigner solanatx.Signer, channelPayer string) error {
-	if len(tx.Message.AccountKeys) == 0 || tx.Message.AccountKeys[0].String() != expected.Operator {
-		return fmt.Errorf("open transaction fee payer must match the configured operator")
-	}
-	if payerSigner != nil && !payerSigner.PublicKey().Equals(tx.Message.AccountKeys[0]) {
-		return fmt.Errorf("open signer must match the configured operator fee payer")
-	}
-	// The operator's one signature covers every slot that names its key. As
-	// the channel payer, it would also authorize the deposit out of the
-	// operator's own token account. Mirrors reject_sponsor_as_payer in Rust.
-	if payerSigner != nil && channelPayer == payerSigner.PublicKey().String() {
-		return fmt.Errorf("payment-channel payer must differ from the sponsored fee payer")
-	}
-	if err := validateComputeBudgetInstructions(tx, payerSigner != nil); err != nil {
-		return fmt.Errorf("open compute budget: %w", err)
-	}
-	programID := paymentchannels.ProgramPubkey()
-	if expected.ProgramID != nil {
-		programID = *expected.ProgramID
-	}
-	foundOpen := false
-	var seenBudget [256]bool
-	for _, ix := range tx.Message.Instructions {
-		program, err := resolveProgramID(tx, ix.ProgramIDIndex)
-		if err != nil {
-			return err
-		}
-		if program.Equals(computeBudgetProgramID) {
-			// The shared validator above has checked the operation and encoding.
-			if seenBudget[ix.Data[0]] {
-				return fmt.Errorf("open transaction contains duplicate compute budget operation %d", ix.Data[0])
-			}
-			seenBudget[ix.Data[0]] = true
-			continue
-		}
-		if foundOpen || !program.Equals(programID) || len(ix.Data) == 0 || ix.Data[0] != openInstructionDiscriminator {
-			return fmt.Errorf("open transaction contains an unexpected instruction")
-		}
-		foundOpen = true
-	}
-	if !foundOpen {
-		return fmt.Errorf("open transaction does not contain an open instruction")
-	}
-	return nil
-}
-
-// SubmitOpenTx validates a client-built payment-channel open transaction,
-// completes the fee-payer signature when payerSigner is required by the
-// transaction, broadcasts it, and waits for at least confirmed commitment.
-// Before signing, it requires one open plus validated ComputeBudget wrappers,
-// with the fee payer and any signing key pinned to the configured operator.
-// Callers must not persist channel state for a transaction that never
-// landed. Used when the session is configured with the server open-tx
-// submitter.
-func SubmitOpenTx(ctx context.Context, expected VerifyOpenTxExpected, payload *intents.OpenPayload, payerSigner solanatx.Signer, rpcClient solanatx.RPCClient) (SubmitOpenTxResult, error) {
-	if rpcClient == nil {
-		return SubmitOpenTxResult{}, fmt.Errorf("SubmitOpenTx requires an RPC client")
-	}
-	// Structural validation only: the transaction has not been broadcast yet,
-	// so there is no on-chain liveness to check.
-	verified, err := VerifyOpenTx(ctx, expected, payload, nil)
-	if err != nil {
-		return SubmitOpenTxResult{}, err
-	}
-	tx, err := decodeOpenTransaction(*payload.Transaction)
-	if err != nil {
-		return SubmitOpenTxResult{}, err
-	}
-	if err := validateOpenSigningPolicy(tx, expected, payerSigner, verified.Payer); err != nil {
-		return SubmitOpenTxResult{}, err
-	}
-	// Complete the fee-payer signature when the client left the slot for the
-	// server (the createServerOpenedPaymentChannelSessionOpener flow builds
-	// the open with the operator as fee payer and only partial-signs as the
-	// channel payer).
-	if payerSigner != nil && signerIsRequired(tx, payerSigner.PublicKey()) {
-		if err := solanatx.SignTransaction(tx, payerSigner); err != nil {
-			return SubmitOpenTxResult{}, fmt.Errorf("co-sign open transaction: %w", err)
-		}
-	}
-	if len(tx.Signatures) == 0 || tx.Signatures[0].IsZero() {
-		return SubmitOpenTxResult{}, fmt.Errorf("open transaction is missing the fee-payer signature")
-	}
-	// The locally signed transaction identifies the attempt even if the RPC
-	// loses its broadcast response or a retry reports "already processed".
-	signature := tx.Signatures[0]
-	_, broadcastErr := solanatx.SendTransaction(ctx, rpcClient, tx)
-	if broadcastErr == nil {
-		if err := solanatx.WaitForConfirmation(ctx, rpcClient, signature); err != nil {
-			return SubmitOpenTxResult{}, fmt.Errorf("confirm open transaction: %w", err)
-		}
-	}
-	confirmedPayload := *payload
-	confirmedPayload.Signature = signature.String()
-	confirmed, err := readConfirmedOpenChannel(ctx, expected, &confirmedPayload, &verified, rpcClient)
-	if err != nil {
-		if broadcastErr != nil {
-			return SubmitOpenTxResult{}, fmt.Errorf("broadcast open transaction: %w", broadcastErr)
-		}
-		return SubmitOpenTxResult{}, err
-	}
-	return SubmitOpenTxResult{VerifyOpenTxResult: confirmed, Signature: signature.String()}, nil
-}
-
-// decodeOpenTransaction decodes a client-submitted open transaction through
-// the shared version policy; decode failures name the open transaction.
-func decodeOpenTransaction(encoded string) (*solana.Transaction, error) {
-	tx, err := solanatx.DecodeTransactionBase64(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("decode open transaction: %w", err)
 	}
 	return tx, nil
 }
 
-// signerIsRequired reports whether key is one of the transaction's required
-// signers.
-func signerIsRequired(tx *solana.Transaction, key solana.PublicKey) bool {
-	for _, signer := range tx.Message.Signers() {
-		if signer.Equals(key) {
+func acceptsVersion(accepted []intents.TransactionVersion, version intents.TransactionVersion) bool {
+	for _, v := range accepted {
+		if v == version {
 			return true
 		}
 	}
 	return false
 }
 
-// confirmTransactionSignature checks once via getSignatureStatuses that the
-// base58 signature names a successful confirmed/finalized transaction. label names the
-// transaction in error messages ("open", "top-up").
-func confirmTransactionSignature(ctx context.Context, rpcClient solanatx.RPCClient, signature, label string) error {
-	_, err := confirmedSignatureStatus(ctx, rpcClient, signature, label)
-	return err
+// requireBudgetPrefix requires ComputeBudget instructions to lead the
+// message, at most one of each operation, a positive unit limit, and the
+// unit limit before the unit price.
+func requireBudgetPrefix(tx *solana.Transaction) error {
+	var seen [256]bool
+	leading := true
+	for _, ix := range tx.Message.Instructions {
+		program, err := resolveProgramID(tx, ix.ProgramIDIndex)
+		if err != nil {
+			return err
+		}
+		if !program.Equals(computeBudgetProgramID) {
+			leading = false
+			continue
+		}
+		if !leading {
+			return fmt.Errorf("unexpected instruction: ComputeBudget instructions must lead the transaction")
+		}
+		operation := ix.Data[0]
+		if seen[operation] {
+			return fmt.Errorf("unexpected instruction: duplicate ComputeBudget operation %d", operation)
+		}
+		seen[operation] = true
+		if operation == computeUnitLimitTag && binary.LittleEndian.Uint32(ix.Data[1:5]) == 0 {
+			return fmt.Errorf("invalid payload: compute unit limit must be positive")
+		}
+	}
+	if seen[computeUnitLimitTag] && seen[computeUnitPriceTag] && !isComputeUnitLimit(tx, tx.Message.Instructions[0]) {
+		return fmt.Errorf("unexpected instruction: SetComputeUnitLimit must precede SetComputeUnitPrice")
+	}
+	return nil
 }
 
-func confirmedSignatureStatus(ctx context.Context, rpcClient solanatx.RPCClient, signature, label string) (*rpc.SignatureStatusesResult, error) {
-	if err := ctx.Err(); err != nil {
+const (
+	computeUnitLimitTag byte = 2
+	computeUnitPriceTag byte = 3
+)
+
+func isComputeUnitLimit(tx *solana.Transaction, ix solana.CompiledInstruction) bool {
+	program, err := resolveProgramID(tx, ix.ProgramIDIndex)
+	return err == nil && program.Equals(computeBudgetProgramID) && len(ix.Data) > 0 && ix.Data[0] == computeUnitLimitTag
+}
+
+// channelInstruction finds the single non-ComputeBudget instruction, which
+// must target program with discriminator; anything else is refused.
+func channelInstruction(tx *solana.Transaction, program solana.PublicKey, discriminator byte, label string) (solana.CompiledInstruction, error) {
+	var found *solana.CompiledInstruction
+	for i := range tx.Message.Instructions {
+		ix := tx.Message.Instructions[i]
+		target, err := resolveProgramID(tx, ix.ProgramIDIndex)
+		if err != nil {
+			return solana.CompiledInstruction{}, err
+		}
+		if target.Equals(computeBudgetProgramID) {
+			continue
+		}
+		if !target.Equals(program) || len(ix.Data) == 0 || ix.Data[0] != discriminator || found != nil {
+			return solana.CompiledInstruction{}, fmt.Errorf("unexpected instruction: %s transaction must contain exactly one %s instruction", label, label)
+		}
+		found = &ix
+	}
+	if found == nil {
+		return solana.CompiledInstruction{}, fmt.Errorf("unexpected instruction: no payment-channels %s instruction found", label)
+	}
+	return *found, nil
+}
+
+// instructionAccounts resolves an instruction's account indexes.
+func instructionAccounts(tx *solana.Transaction, ix solana.CompiledInstruction) ([]solana.PublicKey, error) {
+	keys := tx.Message.AccountKeys
+	out := make([]solana.PublicKey, 0, len(ix.Accounts))
+	for _, index := range ix.Accounts {
+		if int(index) >= len(keys) {
+			return nil, fmt.Errorf("invalid payload: instruction account index %d out of range", index)
+		}
+		out = append(out, keys[index])
+	}
+	return out, nil
+}
+
+// VerifyOpenTx checks a client-built open transaction against the open the
+// server accepts (ValidateOpenRequest's params) and the challenged
+// blockhash. It returns the decoded transaction, ready to co-sign.
+func (s *SessionServer) VerifyOpenTx(payload *intents.OpenPayload, params paymentchannels.OpenChannelParams, recentBlockhash string) (*solana.Transaction, error) {
+	sponsored := s.config.FeePayer != nil
+	tx, err := decodeSessionTransaction(payload.Transaction, "open", s.acceptedVersions(), sponsored)
+	if err != nil {
 		return nil, err
 	}
-	parsed, err := solana.SignatureFromBase58(signature)
+	if tx.Message.RecentBlockhash.String() != recentBlockhash {
+		return nil, fmt.Errorf("open transaction does not use the challenged recentBlockhash")
+	}
+	feePayer := params.RentPayer
+	if len(tx.Message.AccountKeys) == 0 || !tx.Message.AccountKeys[0].Equals(feePayer) {
+		return nil, fmt.Errorf("transaction fee payer does not match the challenge policy")
+	}
+	expected, err := s.expectedOpenInstruction(params)
 	if err != nil {
-		return nil, fmt.Errorf("invalid %s tx signature %q: %w", label, signature, err)
+		return nil, err
 	}
-	out, err := rpcClient.GetSignatureStatuses(ctx, true, parsed)
+	expectedData, err := expected.Data()
 	if err != nil {
-		return nil, fmt.Errorf("RPC error verifying %s tx: %w", label, err)
+		return nil, err
 	}
-	if out == nil || len(out.Value) == 0 || out.Value[0] == nil {
-		return nil, fmt.Errorf("%s tx %q not found; not yet confirmed or does not exist", label, signature)
+	open, err := channelInstruction(tx, params.ProgramID, expectedData[0], "open")
+	if err != nil {
+		return nil, err
 	}
-	status := out.Value[0]
-	if status.Err != nil {
-		return nil, fmt.Errorf("%s tx %q failed on-chain: %v", label, signature, status.Err)
+	if err := checkOpenInstruction(tx, open, payload, params, expected, expectedData); err != nil {
+		return nil, err
 	}
-	if status.ConfirmationStatus != rpc.ConfirmationStatusConfirmed && status.ConfirmationStatus != rpc.ConfirmationStatusFinalized {
-		return nil, fmt.Errorf("%s tx %q is not yet confirmed", label, signature)
+	// Privileges after the instruction allowlist, so an unexpected
+	// instruction is reported as one rather than by the accounts it adds.
+	if err := verifyChannelPrivileges(tx, expected, feePayer); err != nil {
+		return nil, err
 	}
-	return status, nil
+	if err := verifySessionSigners(tx, params.Payer, sponsored, "open"); err != nil {
+		return nil, err
+	}
+	return tx, nil
 }
 
-// isPlaceholderSignature reports whether the signature is the pending
-// placeholder produced by the server-completed open flow (an empty string or
-// a run of 40+ '1' characters, the base58 encoding of the all-ones marker).
-func isPlaceholderSignature(signature string) bool {
-	if signature == "" {
-		return true
+// checkOpenInstruction binds the open instruction's accounts and arguments
+// to the declared terms, slot by slot (so each mismatch is named), then
+// requires the instruction to be exactly the expected one.
+func checkOpenInstruction(tx *solana.Transaction, open solana.CompiledInstruction, payload *intents.OpenPayload,
+	params paymentchannels.OpenChannelParams, expected solana.Instruction, expectedData []byte) error {
+	accounts, err := instructionAccounts(tx, open)
+	if err != nil {
+		return err
 	}
-	if len(signature) < 40 {
+	if len(accounts) < openAccountMinimum || len(open.Data) < openDataPrefixBytes {
+		return fmt.Errorf("open instruction is truncated (%d accounts, %d data bytes)", len(accounts), len(open.Data))
+	}
+	named := []struct {
+		got, want solana.PublicKey
+		name      string
+	}{
+		{accounts[0], params.Payer, "payer"},
+		{accounts[1], params.RentPayer, "rentPayer"},
+		{accounts[2], params.Payee, "payee"},
+		{accounts[3], params.Mint, "mint"},
+		{accounts[4], params.AuthorizedSigner, "authorizedSigner"},
+		{accounts[8], params.TokenProgram, "tokenProgram"},
+	}
+	for _, slot := range named {
+		if !slot.got.Equals(slot.want) {
+			return fmt.Errorf("open instruction %s %s does not match the declared %s", slot.name, slot.got, slot.want)
+		}
+	}
+	if err := checkOpenArguments(open.Data, payload); err != nil {
+		return err
+	}
+	derived, _, err := paymentchannels.FindChannelPDAForProgram(accounts[0], accounts[2], accounts[3], accounts[4],
+		binary.LittleEndian.Uint64(open.Data[1:9]), binary.LittleEndian.Uint64(open.Data[21:29]), params.ProgramID)
+	if err != nil {
+		return err
+	}
+	if !derived.Equals(accounts[5]) || accounts[5].String() != payload.ChannelID {
+		return fmt.Errorf("open instruction channel %s does not match the derived channel PDA %s", accounts[5], derived)
+	}
+	if !sameAccounts(accounts, expected.Accounts()) || string(open.Data) != string(expectedData) {
+		return fmt.Errorf("open instruction does not exactly match the declared channel terms")
+	}
+	return nil
+}
+
+// checkOpenArguments binds the instruction arguments to the payload.
+func checkOpenArguments(data []byte, payload *intents.OpenPayload) error {
+	deposit, err := payload.DepositBaseUnits()
+	if err != nil {
+		return err
+	}
+	switch {
+	case binary.LittleEndian.Uint64(data[9:17]) != deposit:
+		return fmt.Errorf("open instruction deposit does not match depositAmount")
+	case binary.LittleEndian.Uint64(data[1:9]) != uint64(payload.Salt):
+		return fmt.Errorf("open instruction salt does not match the payload salt")
+	case binary.LittleEndian.Uint32(data[17:21]) != payload.GracePeriodSeconds:
+		return fmt.Errorf("open instruction gracePeriod does not match gracePeriodSeconds")
+	case binary.LittleEndian.Uint64(data[21:29]) != uint64(payload.OpenSlot):
+		return fmt.Errorf("open instruction openSlot does not match the payload openSlot")
+	}
+	return nil
+}
+
+func sameAccounts(actual []solana.PublicKey, expected []*solana.AccountMeta) bool {
+	if len(actual) != len(expected) {
 		return false
 	}
-	return strings.Count(signature, "1") == len(signature)
+	for i, meta := range expected {
+		if !actual[i].Equals(meta.PublicKey) {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyChannelPrivileges requires every account's signer and writable
+// flags to be exactly what the fee payer and the expected channel
+// instruction need, so the message grants no unused privilege.
+func verifyChannelPrivileges(tx *solana.Transaction, expected solana.Instruction, feePayer solana.PublicKey) error {
+	header := tx.Message.Header
+	keys := tx.Message.AccountKeys
+	required := int(header.NumRequiredSignatures)
+	writableSigned := required - int(header.NumReadonlySignedAccounts)
+	writableUnsignedEnd := len(keys) - int(header.NumReadonlyUnsignedAccounts)
+	for index, key := range keys {
+		signer := index < required
+		writable := index < writableUnsignedEnd
+		if signer {
+			writable = index < writableSigned
+		}
+		expectedSigner, expectedWritable := key.Equals(feePayer), key.Equals(feePayer)
+		for _, meta := range expected.Accounts() {
+			if meta.PublicKey.Equals(key) {
+				expectedSigner = expectedSigner || meta.IsSigner
+				expectedWritable = expectedWritable || meta.IsWritable
+			}
+		}
+		if signer != expectedSigner || writable != expectedWritable {
+			return fmt.Errorf("channel transaction account privileges do not match committed policy")
+		}
+	}
+	return nil
+}
+
+// verifySessionSigners requires the channel payer's signature and every
+// other client signature; only the sponsor's slot 0 may still be empty.
+func verifySessionSigners(tx *solana.Transaction, payer solana.PublicKey, sponsored bool, label string) error {
+	required := int(tx.Message.Header.NumRequiredSignatures)
+	payerIndex := -1
+	for index := 0; index < required && index < len(tx.Message.AccountKeys); index++ {
+		if tx.Message.AccountKeys[index].Equals(payer) {
+			payerIndex = index
+		}
+	}
+	if payerIndex < 0 {
+		return fmt.Errorf("invalid payload: channel payer is not a required %s transaction signer", label)
+	}
+	if payerIndex >= len(tx.Signatures) || tx.Signatures[payerIndex].IsZero() {
+		return fmt.Errorf("invalid payload: channel payer signature is missing from the %s transaction", label)
+	}
+	var unsigned *solana.PublicKey
+	if sponsored {
+		unsigned = &tx.Message.AccountKeys[0]
+	}
+	if err := solanatx.VerifyClientSignatures(tx, unsigned); err != nil {
+		return fmt.Errorf("invalid payload: %s transaction signature verification failed: %w", label, err)
+	}
+	return nil
+}
+
+// cosignSessionTransaction fills the sponsor's slot-0 signature on a
+// verified client-signed session transaction.
+func cosignSessionTransaction(tx *solana.Transaction, feePayer solanatx.Signer) error {
+	if len(tx.Message.AccountKeys) == 0 || !tx.Message.AccountKeys[0].Equals(feePayer.PublicKey()) {
+		return fmt.Errorf("session fee payer is not the transaction fee payer")
+	}
+	message, err := tx.Message.MarshalBinary()
+	if err != nil {
+		return fmt.Errorf("serialize session transaction: %w", err)
+	}
+	signature, err := feePayer.Sign(message)
+	if err != nil {
+		return fmt.Errorf("co-sign session transaction: %w", err)
+	}
+	tx.Signatures[0] = signature
+	return nil
+}
+
+// PrepareOpenTransaction runs the transaction half of the open checks and
+// co-signs a sponsored open in memory; it returns what the server would
+// broadcast.
+func (s *SessionServer) PrepareOpenTransaction(payload *intents.OpenPayload, params paymentchannels.OpenChannelParams, recentBlockhash string) (*solana.Transaction, error) {
+	tx, err := s.VerifyOpenTx(payload, params, recentBlockhash)
+	if err != nil {
+		return nil, err
+	}
+	if s.config.FeePayer != nil {
+		if err := cosignSessionTransaction(tx, s.config.FeePayer); err != nil {
+			return nil, err
+		}
+	}
+	return tx, nil
+}
+
+// VerifyOpenPreBroadcast runs every check ProcessOpen makes on an open
+// credential before it broadcasts: the credential against the challenge,
+// then the transaction. The window against the live cluster slot needs RPC
+// and is not part of it.
+func (s *SessionServer) VerifyOpenPreBroadcast(payload *intents.OpenPayload, open SessionOpenContext) (*solana.Transaction, error) {
+	validated, err := s.ValidateOpenRequest(payload, open)
+	if err != nil {
+		return nil, err
+	}
+	return s.PrepareOpenTransaction(payload, validated.Params, open.RecentBlockhash)
+}
+
+// VerifyOpenTransactionPreBroadcast checks the open parameters the payload
+// declares, then the transaction against challengedBlockhash.
+func (s *SessionServer) VerifyOpenTransactionPreBroadcast(payload *intents.OpenPayload, challengedBlockhash string) (*solana.Transaction, error) {
+	params, err := s.PaymentChannelOpenParams(payload)
+	if err != nil {
+		return nil, err
+	}
+	return s.PrepareOpenTransaction(payload, params, challengedBlockhash)
+}
+
+// PrepareTopUpTransaction runs every check on a topUp transaction before it
+// broadcasts: an accepted envelope, the fee payer the stored channel
+// implies (its sponsor rent payer, else the payer), exactly the top-up for
+// amount with matching privileges, and the client's signatures. A
+// sponsored top-up is co-signed in memory.
+func (s *SessionServer) PrepareTopUpTransaction(payload *intents.TopUpPayload, state ChannelState, amount uint64) (*solana.Transaction, error) {
+	payer, err := parseSessionPubkey(state.Payer, "payer")
+	if err != nil {
+		return nil, err
+	}
+	feePayer, signer, err := s.topUpFeePayer(state, payer)
+	if err != nil {
+		return nil, err
+	}
+	expected, err := s.expectedTopUpInstruction(payload, payer, amount)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := decodeSessionTransaction(payload.Transaction, "top-up", s.acceptedVersions(), signer != nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(tx.Message.AccountKeys) == 0 || !tx.Message.AccountKeys[0].Equals(feePayer) {
+		return nil, fmt.Errorf("top-up transaction fee payer does not match the challenge policy")
+	}
+	if err := checkTopUpInstruction(tx, expected); err != nil {
+		return nil, err
+	}
+	if err := verifyChannelPrivileges(tx, expected, feePayer); err != nil {
+		return nil, err
+	}
+	if err := verifySessionSigners(tx, payer, signer != nil, "top-up"); err != nil {
+		return nil, err
+	}
+	if signer != nil {
+		if err := cosignSessionTransaction(tx, signer); err != nil {
+			return nil, err
+		}
+	}
+	return tx, nil
+}
+
+// topUpFeePayer is the fee payer the stored channel implies, and the
+// server signer that must co-sign when it is the sponsor.
+func (s *SessionServer) topUpFeePayer(state ChannelState, payer solana.PublicKey) (solana.PublicKey, solanatx.Signer, error) {
+	sponsor := s.config.FeePayer
+	if sponsor != nil && sponsor.PublicKey().Equals(payer) {
+		return solana.PublicKey{}, nil, fmt.Errorf("payment-channel payer must differ from the sponsored fee payer")
+	}
+	rentPayer := state.RentPayer
+	if rentPayer == "" {
+		rentPayer = state.Payer
+	}
+	stored, err := parseSessionPubkey(rentPayer, "rentPayer")
+	if err != nil {
+		return solana.PublicKey{}, nil, err
+	}
+	switch {
+	case sponsor != nil && sponsor.PublicKey().Equals(stored):
+		return stored, sponsor, nil
+	case stored.Equals(payer):
+		return payer, nil, nil
+	case sponsor != nil:
+		return solana.PublicKey{}, nil, fmt.Errorf("configured session fee payer does not match the channel rentPayer")
+	default:
+		return solana.PublicKey{}, nil, fmt.Errorf("sponsored session top-up requires the channel fee-payer signer")
+	}
+}
+
+func (s *SessionServer) expectedTopUpInstruction(payload *intents.TopUpPayload, payer solana.PublicKey, amount uint64) (solana.Instruction, error) {
+	channel, err := parseSessionPubkey(payload.ChannelID, "channelId")
+	if err != nil {
+		return nil, err
+	}
+	mint, err := s.mint()
+	if err != nil {
+		return nil, err
+	}
+	tokenProgram, err := s.tokenProgram()
+	if err != nil {
+		return nil, err
+	}
+	deployment, err := s.deployment()
+	if err != nil {
+		return nil, err
+	}
+	params := paymentchannels.TopUpParams{
+		Payer: payer, Channel: channel, Mint: mint, Amount: amount,
+		TokenProgram: tokenProgram, ProgramID: deployment.ProgramID(),
+	}
+	if deployment.Version() == paymentchannels.ChannelVersion2 {
+		return paymentchannels.BuildTopUpWithHooksInstruction(params, *s.config.ChannelHooks)
+	}
+	return paymentchannels.BuildTopUpInstruction(params)
+}
+
+// checkTopUpInstruction requires exactly the expected top-up instruction.
+func checkTopUpInstruction(tx *solana.Transaction, expected solana.Instruction) error {
+	data, err := expected.Data()
+	if err != nil {
+		return err
+	}
+	topUp, err := channelInstruction(tx, expected.ProgramID(), data[0], "top-up")
+	if err != nil {
+		return err
+	}
+	accounts, err := instructionAccounts(tx, topUp)
+	if err != nil {
+		return err
+	}
+	if !sameAccounts(accounts, expected.Accounts()) {
+		return fmt.Errorf("top-up transaction accounts do not match the stored channel")
+	}
+	if string(topUp.Data) != string(data) {
+		return fmt.Errorf("top-up transaction amount does not match additionalAmount")
+	}
+	return nil
+}
+
+// VerifyTopUpPreBroadcast runs every check ProcessTopUp makes before it
+// broadcasts: a positive additionalAmount for a stored open channel, then
+// the transaction (co-signed in memory when sponsored).
+func (s *SessionServer) VerifyTopUpPreBroadcast(ctx context.Context, payload *intents.TopUpPayload) (*solana.Transaction, error) {
+	state, amount, err := s.TopUpChannel(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	return s.PrepareTopUpTransaction(payload, state, amount)
+}
+
+// topUpTransactionSignature is the transaction id of a base64 top-up, the
+// dedupe key for exactly-once crediting; "" when undecodable (the verifier
+// refuses those before any state changes).
+func topUpTransactionSignature(encoded string) string {
+	tx, err := solanatx.DecodeTransactionBase64(encoded)
+	if err != nil || len(tx.Signatures) == 0 {
+		return ""
+	}
+	return tx.Signatures[0].String()
 }

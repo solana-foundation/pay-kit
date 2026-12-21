@@ -21,7 +21,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -136,12 +135,8 @@ type VectorInput struct {
 	// preimage in canonical-bytes mode; nil otherwise.
 	VoucherPreimage *VoucherPreimage `json:"voucherPreimage"`
 	// SessionAuthenticationMessage and SessionWire drive the session wire
-	// vectors (production authentication-message bytes and wire-shape
-	// round-trips). The Go session layer has not migrated to the final wire
-	// contract yet, so these are declared only to be skipped explicitly
-	// (unsupported-mode) instead of failing on empty exactBytes. Tracked
-	// follow-up: implement once go/protocols/mpp/intents/session.go is on
-	// the final shapes.
+	// vectors: the production authentication-message bytes and the wire
+	// shape round-trips (session.go).
 	SessionAuthenticationMessage json.RawMessage `json:"sessionAuthenticationMessage"`
 	// SessionVoucherVerify drives the production voucher verifier against a
 	// fresh channel at a pinned clock (verify-transaction, session intent).
@@ -157,6 +152,19 @@ type VectorInput struct {
 	// signer can sign, handed to the builders unchanged; absent means the
 	// SDK default (every version it builds).
 	SignerMaxTransactionVersion *paycore.TxVersion `json:"signerMaxTransactionVersion"`
+	// SessionServerVerify drives the session server over stored channel
+	// state; SessionOpenVerify the open transaction checks alone;
+	// SessionOpenBuild the client's open builder (session_server.go,
+	// session_build.go).
+	SessionServerVerify json.RawMessage `json:"sessionServerVerify"`
+	SessionOpenVerify   json.RawMessage `json:"sessionOpenVerify"`
+	SessionOpenBuild    json.RawMessage `json:"sessionOpenBuild"`
+	// SessionServerFeePayerSecretKey and SessionServerOperatorSecretKey are
+	// the server's fee payer and operator keys (64-byte secret keys);
+	// SessionSignerSecretKey is the client's voucher signer key.
+	SessionServerFeePayerSecretKey []byte `json:"sessionServerFeePayerSecretKey"`
+	SessionServerOperatorSecretKey []byte `json:"sessionServerOperatorSecretKey"`
+	SessionSignerSecretKey         []byte `json:"sessionSignerSecretKey"`
 
 	// x402-exact inputs.
 	X402Offer json.RawMessage `json:"x402Offer"`
@@ -368,6 +376,13 @@ type RunnerResult struct {
 	// X402PaymentHeader is the built base64 payment header on an accepted
 	// x402 build, judged the same way.
 	X402PaymentHeader string `json:"x402PaymentHeader,omitempty"`
+	// SessionVoucher is the persisted operator voucher of an accepted
+	// session use (session_server.go).
+	SessionVoucher *SessionVoucherResult `json:"sessionVoucher,omitempty"`
+	// SessionCredential is the built session open action as JSON text on an
+	// accepted session client build; pkc checks it against the Rust kit's
+	// session server and its own build.
+	SessionCredential string `json:"sessionCredential,omitempty"`
 }
 
 // rejectPattern pairs a compiled regex with the normalized RejectCode it
@@ -564,32 +579,11 @@ func runVector(vector Vector) RunnerResult {
 	if vector.Intent == "x402-upto" {
 		return runX402Upto(vector)
 	}
-	if vector.Intent == "session" && vector.Mode == "verify-transaction" {
-		if vector.Input.SessionVoucherVerify == nil {
-			return RunnerResult{ID: vector.ID, Outcome: "unsupported-mode", Error: "unsupported-mode: session verify input"}
-		}
-		result, err := runSessionVoucherVerify(vector)
-		if err != nil {
-			return rejected(vector.ID, err)
-		}
+	if result, ok := runSession(vector); ok {
 		return result
-	}
-	if vector.Intent == "session" && vector.Mode == "build-transaction" {
-		return RunnerResult{ID: vector.ID, Outcome: "unsupported-mode", Error: "unsupported-mode: no session client open builder path (input.sessionOpenBuild)"}
 	}
 	switch vector.Mode {
 	case "canonical-bytes":
-		if vector.Input.SessionAuthenticationMessage != nil || vector.Input.SessionWire != nil {
-			// The Go session wire types have not migrated to the final
-			// contract, so a round-trip through them would assert the
-			// superseded draft. Skip loudly instead of failing on empty
-			// exactBytes.
-			return RunnerResult{
-				ID:      vector.ID,
-				Outcome: "unsupported-mode",
-				Error:   "unsupported-mode: Go session wire types are on the superseded draft, not mpp-specs e702dd8: intents.OpenPayload carries recentSlot instead of openSlot and SignedVoucher nests the voucher under data instead of voucher (go/protocols/mpp/intents/session.go)",
-			}
-		}
 		eb, err := runCanonicalBytes(vector)
 		if err != nil {
 			return rejected(vector.ID, err)
@@ -624,50 +618,6 @@ func runVector(vector Vector) RunnerResult {
 		return RunnerResult{ID: vector.ID, Outcome: "accept", TransactionShape: shape}
 	default:
 		return rejected(vector.ID, fmt.Errorf("unsupported mode %q", vector.Mode))
-	}
-}
-
-// runSessionVoucherVerify signs one voucher with the vector key and drives
-// the production verifier against a fresh channel at the pinned clock.
-func runSessionVoucherVerify(vector Vector) (RunnerResult, error) {
-	in := vector.Input.SessionVoucherVerify
-	if len(vector.Input.SignerSecretKey) != ed25519.PrivateKeySize {
-		return RunnerResult{}, fmt.Errorf("signerSecretKey must be %d bytes", ed25519.PrivateKeySize)
-	}
-	key := ed25519.PrivateKey(vector.Input.SignerSecretKey)
-	signer := solana.PublicKeyFromBytes(key.Public().(ed25519.PublicKey)).String()
-	deposit, err := strconv.ParseUint(in.Deposit, 10, 64)
-	if err != nil {
-		return RunnerResult{}, fmt.Errorf("invalid deposit: %w", err)
-	}
-	data := intents.VoucherData{ChannelID: in.ChannelID, Cumulative: in.CumulativeAmount, ExpiresAt: in.ExpiresAt}
-	message, err := data.MessageBytes()
-	if err != nil {
-		return RunnerResult{}, err
-	}
-	signed := intents.SignedVoucher{Data: data, Signature: solana.SignatureFromBytes(ed25519.Sign(key, message)).String()}
-	now := in.NowSeconds
-	result := server.VerifyVoucherForChannel(server.VerifyVoucherArgs{
-		State:                   server.ChannelState{ChannelID: in.ChannelID, AuthorizedSigner: signer, Deposit: deposit},
-		Signed:                  signed,
-		Deposit:                 deposit,
-		SettlementWindowSeconds: in.SettlementWindowSeconds,
-		NowSeconds:              &now,
-	})
-	switch result.Status {
-	case server.VoucherVerifyAccepted:
-		return RunnerResult{ID: vector.ID, Outcome: "accept"}, nil
-	case server.VoucherVerifyRejected:
-		out := RunnerResult{ID: vector.ID, Outcome: "reject", Error: fmt.Sprintf("%s: %s", result.Reason, result.Detail)}
-		switch result.Reason {
-		case server.VoucherRejectExpired:
-			out.RejectCode = "voucher-expired"
-		case server.VoucherRejectExpiryTooSoon:
-			out.RejectCode = "voucher-expires-before-settlement"
-		}
-		return out, nil
-	default:
-		return RunnerResult{ID: vector.ID, Outcome: "reject", Error: "unexpected replay"}, nil
 	}
 }
 
