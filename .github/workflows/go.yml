@@ -95,6 +95,7 @@ jobs:
             github.com/solana-foundation/pay-kit/go/paycore/solanatx \
             github.com/solana-foundation/pay-kit/go/paycore/signer \
             github.com/solana-foundation/pay-kit/go/paycore/paymentchannels \
+            github.com/solana-foundation/pay-kit/go/paycore/txv1 \
             github.com/solana-foundation/pay-kit/go/paykit \
             github.com/solana-foundation/pay-kit/go/paykit/adapters/x402 \
             github.com/solana-foundation/pay-kit/go/paykit/adapters/mpp \
@@ -105,8 +106,10 @@ jobs:
             github.com/solana-foundation/pay-kit/go/protocols/mpp/server \
             github.com/solana-foundation/pay-kit/go/protocols/mpp/client \
             github.com/solana-foundation/pay-kit/go/protocols/mpp/errorcodes \
+            github.com/solana-foundation/pay-kit/go/protocols/mpp/program/subscriptions \
             github.com/solana-foundation/pay-kit/go/protocols/x402 \
             github.com/solana-foundation/pay-kit/go/protocols/x402/client \
+            github.com/solana-foundation/pay-kit/go/protocols/x402/batchsettlement \
             -coverprofile=coverage.out \
             -covermode=atomic
           ./scripts/check_coverage.sh coverage.out 91
