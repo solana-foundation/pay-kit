@@ -12,6 +12,7 @@ from solana_keychain import TransactionSigner
 
 from solana_pay_kit._paycore.mints import resolve_stablecoin_mint
 from solana_pay_kit._paycore.network import SOLANA_DEVNET_CAIP2, SOLANA_MAINNET_CAIP2
+from solana_pay_kit._paycore.protocol import Protocol
 from solana_pay_kit.client.permissions import (
     ClientPermissions,
     PaymentCandidate,
@@ -36,6 +37,10 @@ from solana_pay_kit.protocols.x402.exact.verify import X402_VERSION_V1
 
 logger = logging.getLogger("solana_pay_kit")
 
+# The protocols a client answers when ``accept`` is not called, in preference
+# order (docs/paykit-interface.md: "order is the advertised preference order").
+DEFAULT_ACCEPT: tuple[Protocol, ...] = (Protocol.X402, Protocol.MPP)
+
 
 class _Credential(NamedTuple):
     """A signed payment credential and the request header that carries it."""
@@ -54,7 +59,7 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         *,
         network: SolanaNetwork,
         permissions: ClientPermissions,
-        protocols: Sequence[str],
+        protocols: Sequence[Protocol | str],
         base_transport: httpx.AsyncBaseTransport | None = None,
         recent_blockhash_provider: Callable[[], Awaitable[str] | str] | None = None,
     ) -> None:
@@ -62,7 +67,7 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         self._rpc = rpc
         self._network: SolanaNetwork = network
         self._permissions = permissions
-        self._protocols = frozenset(protocols)
+        self._protocols = _protocol_order(protocols)
         self._inner = base_transport or httpx.AsyncHTTPTransport()
         self._recent_blockhash_provider = recent_blockhash_provider
 
@@ -79,11 +84,18 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         origin = _request_origin(request.url)
         rejections: list[PermissionRejection] = []
 
+        # Rails in preference order. A rail whose offer is missing, denied or
+        # cannot be built yields no credential and nothing is sent, so the
+        # next one may answer.
         credential: _Credential | None = None
-        if "mpp" in self._protocols:
-            credential = await self._mpp_credential(response, origin, rejections)
-        if credential is None and "x402" in self._protocols:
-            credential = await self._x402_credential(response, origin, rejections)
+        for protocol in self._protocols:
+            if protocol is Protocol.X402:
+                credential = await self._x402_credential(response, origin, rejections)
+            else:
+                assert protocol is Protocol.MPP
+                credential = await self._mpp_credential(response, origin, rejections)
+            if credential is not None:
+                break
 
         if credential is None:
             if rejections:
@@ -104,8 +116,8 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         """The ``Authorization`` credential for the MPP charge offer, if one is usable.
 
         A denied offer adds its rejections; an offer the client cannot build
-        returns ``None`` so the caller may fall back to x402. Nothing here
-        sends the paid request.
+        returns ``None`` so the caller may try the next accepted protocol.
+        Nothing here sends the paid request.
         """
         challenges = parse_www_authenticate_all(response.headers.get_list("www-authenticate"))
         challenge = next(
@@ -144,7 +156,7 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         except PermissionDeniedError as exc:
             rejections.extend(exc.rejections)
             return None
-        except Exception:  # noqa: BLE001 - an unusable MPP offer may fall back to x402
+        except Exception:  # noqa: BLE001 - an unusable MPP offer may fall back to the next protocol
             logger.warning("failed to build MPP payment credential", exc_info=True)
             return None
         return _Credential("authorization", header)
@@ -158,8 +170,8 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         """The x402 ``exact`` credential for the 402, if one is usable.
 
         A denied offer adds its rejections; an offer the client cannot build
-        returns ``None`` so the caller hands back the original 402. Nothing
-        here sends the paid request.
+        returns ``None`` so the caller may try the next accepted protocol.
+        Nothing here sends the paid request.
         """
         body = response.text if response.content else None
         requirement, version = parse_x402_challenge_with_version(
@@ -202,7 +214,7 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         except PermissionDeniedError as exc:
             rejections.extend(exc.rejections)
             return None
-        except Exception:  # noqa: BLE001 - preserve the original 402 on build failure
+        except Exception:  # noqa: BLE001 - an unusable x402 offer may fall back to the next protocol
             logger.warning("failed to build x402 payment credential", exc_info=True)
             return None
         name = X402_LEGACY_PAYMENT_HEADER if legacy else PAYMENT_SIGNATURE_HEADER
@@ -267,7 +279,7 @@ class PayKitClientBuilder:
         self._rpc: Any = None
         self._network: SolanaNetwork = "mainnet"
         self._permissions: ClientPermissions | Literal[False] | None = None
-        self._protocols: tuple[str, ...] = ("mpp", "x402")
+        self._protocols: tuple[Protocol, ...] = DEFAULT_ACCEPT
         self._base_transport: httpx.AsyncBaseTransport | None = None
         self._client_kwargs: dict[str, Any] = {}
         self._recent_blockhash_provider: Callable[[], Awaitable[str] | str] | None = None
@@ -292,12 +304,16 @@ class PayKitClientBuilder:
         self._permissions = permissions
         return self
 
-    def accept(self, protocols: Sequence[str]) -> Self:
-        """Restrict accepted protocols to ``mpp`` and/or ``x402``."""
-        values = tuple(protocols)
-        if not values or any(value not in {"mpp", "x402"} for value in values):
-            raise ValueError("accept must contain mpp and/or x402")
-        self._protocols = values
+    def accept(self, protocols: Sequence[Protocol | str]) -> Self:
+        """Set the protocols this client pays with, in preference order.
+
+        When a server offers more than one, the client pays with the first
+        that it can: it tries the next only when the earlier one's offer is
+        missing, denied by the permissions or cannot be built, and never after
+        a credential was sent. Defaults to ``(Protocol.X402, Protocol.MPP)``;
+        pass ``[Protocol.MPP, Protocol.X402]`` to prefer MPP.
+        """
+        self._protocols = _protocol_order(protocols)
         return self
 
     def base_transport(self, transport: httpx.AsyncBaseTransport) -> Self:
@@ -336,6 +352,19 @@ class PayKitClientBuilder:
             recent_blockhash_provider=self._recent_blockhash_provider,
         )
         return PayKitClient(httpx.AsyncClient(transport=transport, **self._client_kwargs))
+
+
+def _protocol_order(protocols: Sequence[Protocol | str]) -> tuple[Protocol, ...]:
+    """Parse an ``accept`` list: one or both protocols, each at most once, order kept."""
+    if isinstance(protocols, str):
+        raise ValueError("accept takes a sequence of protocols, not a string")
+    try:
+        order = tuple(Protocol(value) for value in protocols)
+    except ValueError as error:
+        raise ValueError("accept must contain mpp and/or x402") from error
+    if not order or len(set(order)) != len(order):
+        raise ValueError("accept must list mpp and/or x402, each at most once")
+    return order
 
 
 def _amount(value: object) -> int:
