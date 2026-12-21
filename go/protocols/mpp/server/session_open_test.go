@@ -10,6 +10,7 @@ import (
 	"github.com/gagliardetto/solana-go/programs/system"
 
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
@@ -29,7 +30,7 @@ func TestOpenPreBroadcastAcceptsValidOpens(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if fx.config.FeePayer != nil && tx.Signatures[0].IsZero() {
+		if fx.config.FeePayer != nil && tx.Tx.Signatures[0].IsZero() {
 			t.Fatalf("%s: the sponsor did not co-sign", name)
 		}
 	}
@@ -264,4 +265,69 @@ func TestProcessOpenFailsClosedAndReplaysIdempotently(t *testing.T) {
 	freshPayload, _ := fresh.validOpen(t)
 	_, err = fresh.server().ProcessOpen(ctx, &freshPayload, fresh.context())
 	requireRejected(t, "verifier failure", err, "open tx verification failed")
+}
+
+// v1Open is a version-1 open of params with config, signed by the payer.
+func v1Open(t *testing.T, fx *sessionFixture, params paymentchannels.OpenChannelParams, config txv1.Config, extra ...solana.Instruction) string {
+	t.Helper()
+	instruction, err := paymentchannels.BuildOpenInstruction(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := txv1.Compile(append(extra, instruction), params.RentPayer, fx.blockhash, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := tx.MessageBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := range tx.Signatures {
+		if tx.Message.AccountKeys[index].Equals(fx.payer.PublicKey()) {
+			tx.Signatures[index], _ = fx.payer.Sign(message)
+		}
+	}
+	wire, err := tx.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(wire)
+}
+
+func TestOpenAdmitsVersionOneOnlyWhenAdvertised(t *testing.T) {
+	limit, loaded := uint32(200_000), txv1.MaxLoadedAccountsDataSizeBytes
+	fee := uint64(0)
+	valid := txv1.Config{PriorityFeeLamports: &fee, ComputeUnitLimit: &limit, LoadedAccountsDataSizeLimitBytes: &loaded}
+	both := func(fx *sessionFixture) {
+		fx.config.TransactionVersions = []intents.TransactionVersion{intents.TransactionVersionV0, intents.TransactionVersionV1}
+	}
+	fx := newSessionFixture(t, both)
+	payload, params := fx.validOpen(t)
+	payload.Transaction = v1Open(t, fx, params, valid)
+	session, err := fx.server().VerifyOpenPreBroadcast(&payload, fx.context())
+	if err != nil || session.Version() != intents.TransactionVersionV1 {
+		t.Fatalf("version 1 open: %v", err)
+	}
+
+	overFee := uint64(2_000_000)
+	budgetIx := solana.NewInstruction(computeBudgetProgramID, nil, []byte{2, 0x40, 0x0d, 0x03, 0x00})
+	cases := map[string]struct {
+		setup  func(*sessionFixture)
+		config txv1.Config
+		extra  []solana.Instruction
+		want   string
+	}{
+		"not advertised":      {nil, valid, nil, "transaction version 1 is not accepted"},
+		"budget instruction":  {both, valid, []solana.Instruction{budgetIx}, "must not contain ComputeBudget"},
+		"missing unit limit":  {both, txv1.Config{PriorityFeeLamports: &fee, LoadedAccountsDataSizeLimitBytes: &loaded}, nil, "computeUnitLimit"},
+		"priority over cap":   {both, txv1.Config{PriorityFeeLamports: &overFee, ComputeUnitLimit: &limit, LoadedAccountsDataSizeLimitBytes: &loaded}, nil, "compute unit price"},
+		"loaded data not max": {both, txv1.Config{PriorityFeeLamports: &fee, ComputeUnitLimit: &limit}, nil, "loaded accounts data size"},
+	}
+	for name, tc := range cases {
+		fx := newSessionFixture(t, tc.setup)
+		payload, params := fx.validOpen(t)
+		payload.Transaction = v1Open(t, fx, params, tc.config, tc.extra...)
+		_, err := fx.server().VerifyOpenPreBroadcast(&payload, fx.context())
+		requireRejected(t, name, err, tc.want)
+	}
 }

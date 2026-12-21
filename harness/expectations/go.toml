@@ -116,14 +116,3 @@ ids = [
 ]
 reason = "the session client builds version 0 opens only (go/protocols/mpp/client/session_challenge.go highestBuildableTransactionVersion): it opens [0, 1] challenges at version 0 where the reference builds version 1 (mpp-specs-txv1: \"SHOULD build the highest one their signer can produce\") and refuses [1]-only challenges"
 tracking = "FINDINGS.md#txv1-go"
-
-[[unsupported]]
-reason = "the Go session server accepts transaction version 0 only: go/paycore/solanatx decodes legacy and version 0 messages, so a server configured with transactionVersions [0, 1] is not expressible"
-ids = [
-  "vector/session-open-v1-advertised-accept",
-  "vector/session-open-v0-with-v1-advertised-accept",
-  "vector/session-open-legacy-reject",
-  "vector/session-open-v1-compute-budget-instruction-reject",
-  "vector/session-open-v1-missing-compute-unit-limit-reject",
-  "vector/session-open-v1-priority-fee-over-cap-reject",
-]

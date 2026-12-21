@@ -170,7 +170,7 @@ func TestTopUpCoSignsForTheSponsorAndRefusesClosingChannels(t *testing.T) {
 	payload := &intents.TopUpPayload{ChannelID: state.ChannelID, AdditionalAmount: "500",
 		Transaction: topUpTx(t, fx, channel, 500, fx.sponsor.PublicKey())}
 	tx, err := fx.server().VerifyTopUpPreBroadcast(ctx, payload)
-	if err != nil || tx.Signatures[0].IsZero() {
+	if err != nil || tx.Tx.Signatures[0].IsZero() {
 		t.Fatalf("sponsored top-up: %v", err)
 	}
 	closing := uint64(1)

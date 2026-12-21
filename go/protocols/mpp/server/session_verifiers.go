@@ -80,7 +80,7 @@ func NewTopUpTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Ses
 		if err := broadcastAndConfirm(ctx, rpcClient, tx, "top-up"); err != nil {
 			return err
 		}
-		status, err := waitForStatus(ctx, rpcClient, tx.Signatures[0], rpc.ConfirmationStatusFinalized, "top-up")
+		status, err := waitForStatus(ctx, rpcClient, tx.Tx.Signatures[0], rpc.ConfirmationStatusFinalized, "top-up")
 		if err != nil {
 			return err
 		}
@@ -97,11 +97,11 @@ func NewTopUpTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Ses
 
 // broadcastAndConfirm sends a fully signed transaction and waits for
 // confirmed commitment.
-func broadcastAndConfirm(ctx context.Context, rpcClient solanatx.RPCClient, tx *solana.Transaction, label string) error {
-	if _, err := solanatx.SendTransaction(ctx, rpcClient, tx); err != nil {
+func broadcastAndConfirm(ctx context.Context, rpcClient solanatx.RPCClient, tx *SessionTransaction, label string) error {
+	if err := sendSessionTransaction(ctx, rpcClient, tx); err != nil {
 		return fmt.Errorf("send %s transaction: %w", label, err)
 	}
-	_, err := waitForStatus(ctx, rpcClient, tx.Signatures[0], rpc.ConfirmationStatusConfirmed, label)
+	_, err := waitForStatus(ctx, rpcClient, tx.Tx.Signatures[0], rpc.ConfirmationStatusConfirmed, label)
 	return err
 }
 

@@ -76,19 +76,9 @@ func optionalU64(value *json.Number, name string) (*uint64, error) {
 	return &parsed, nil
 }
 
-// errUnsupportedServer marks a server configuration the SDK cannot express.
-type errUnsupportedServer struct{ reason string }
-
-func (e errUnsupportedServer) Error() string { return e.reason }
-
 // sessionServer builds the SDK SessionServer the vector's `server` block
 // configures, over store.
 func sessionServer(in sessionServerJSON, input VectorInput, store server.ChannelStore) (*server.SessionServer, error) {
-	for _, version := range in.TransactionVersions {
-		if version != intents.TransactionVersionV0 {
-			return nil, errUnsupportedServer{"the Go session server accepts transaction version 0 only"}
-		}
-	}
 	amount, err := strconv.ParseUint(in.Amount.String(), 10, 64)
 	if err != nil {
 		return nil, fmt.Errorf("invalid server.amount: %w", err)
@@ -250,9 +240,6 @@ func runSessionOpenVerify(vector Vector) RunnerResult {
 }
 
 func sessionServerSetupFailure(id string, err error) RunnerResult {
-	if unsupported, ok := err.(errUnsupportedServer); ok {
-		return RunnerResult{ID: id, Outcome: "unsupported-mode", Error: "unsupported-mode: " + unsupported.reason}
-	}
 	return rejected(id, err)
 }
 

@@ -13,7 +13,6 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 
@@ -24,59 +23,12 @@ import (
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
-// versionedMessagePrefix marks a versioned message; the low bits carry the
-// version.
-const versionedMessagePrefix byte = 0x80
-
-// maxV0TransactionBytes is the version-0 wire size limit.
-const maxV0TransactionBytes = 1232
-
 // openDataPrefixBytes is [discriminator u8][salt u64][deposit u64]
 // [gracePeriod u32][openSlot u64], shared by the V1 and hooked opens.
 const openDataPrefixBytes = 1 + 8 + 8 + 4 + 8
 
 // openAccountMinimum is the account count up to the token program slot.
 const openAccountMinimum = 9
-
-// decodeSessionTransaction decodes a base64 session transaction and admits
-// its envelope: an accepted version (legacy never), static accounts, the
-// size limit, and a compute budget within the caps (the price cap lower
-// when the server sponsors fees).
-func decodeSessionTransaction(encoded, label string, accepted []intents.TransactionVersion, sponsored bool) (*solana.Transaction, error) {
-	wire, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("invalid payload: decode %s transaction: %w", label, err)
-	}
-	// A version-1 transaction (SIMD-0385) leads with its version byte; this
-	// server accepts version 0 only, so it is refused by version, not as an
-	// undecodable payload.
-	if len(wire) > 0 && wire[0] == versionedMessagePrefix|1 {
-		return nil, fmt.Errorf("transaction version 1 is not accepted; accepted versions: %v", accepted)
-	}
-	tx, err := solanatx.DecodeTransaction(wire)
-	if err != nil {
-		return nil, fmt.Errorf("invalid payload: decode %s transaction: %w", label, err)
-	}
-	if tx.Message.GetVersion() == solana.MessageVersionLegacy {
-		return nil, fmt.Errorf("legacy transaction version is not accepted; accepted versions: %v", accepted)
-	}
-	if !acceptsVersion(accepted, intents.TransactionVersionV0) {
-		return nil, fmt.Errorf("transaction version 0 is not accepted; accepted versions: %v", accepted)
-	}
-	if len(tx.Message.AddressTableLookups) > 0 {
-		return nil, fmt.Errorf("invalid payload: %s transaction must not use address lookup tables", label)
-	}
-	if len(wire) > maxV0TransactionBytes {
-		return nil, fmt.Errorf("invalid payload: %s transaction exceeds the %d-byte limit", label, maxV0TransactionBytes)
-	}
-	if err := validateComputeBudgetInstructions(tx, sponsored); err != nil {
-		return nil, err
-	}
-	if err := requireBudgetPrefix(tx); err != nil {
-		return nil, err
-	}
-	return tx, nil
-}
 
 func acceptsVersion(accepted []intents.TransactionVersion, version intents.TransactionVersion) bool {
 	for _, v := range accepted {
@@ -170,12 +122,13 @@ func instructionAccounts(tx *solana.Transaction, ix solana.CompiledInstruction) 
 // VerifyOpenTx checks a client-built open transaction against the open the
 // server accepts (ValidateOpenRequest's params) and the challenged
 // blockhash. It returns the decoded transaction, ready to co-sign.
-func (s *SessionServer) VerifyOpenTx(payload *intents.OpenPayload, params paymentchannels.OpenChannelParams, recentBlockhash string) (*solana.Transaction, error) {
+func (s *SessionServer) VerifyOpenTx(payload *intents.OpenPayload, params paymentchannels.OpenChannelParams, recentBlockhash string) (*SessionTransaction, error) {
 	sponsored := s.config.FeePayer != nil
-	tx, err := decodeSessionTransaction(payload.Transaction, "open", s.acceptedVersions(), sponsored)
+	session, err := DecodeSessionTransaction(payload.Transaction, "open", s.acceptedVersions(), sponsored)
 	if err != nil {
 		return nil, err
 	}
+	tx := session.Tx
 	if tx.Message.RecentBlockhash.String() != recentBlockhash {
 		return nil, fmt.Errorf("open transaction does not use the challenged recentBlockhash")
 	}
@@ -203,10 +156,10 @@ func (s *SessionServer) VerifyOpenTx(payload *intents.OpenPayload, params paymen
 	if err := verifyChannelPrivileges(tx, expected, feePayer); err != nil {
 		return nil, err
 	}
-	if err := verifySessionSigners(tx, params.Payer, sponsored, "open"); err != nil {
+	if err := verifySessionSigners(session, params.Payer, sponsored, "open"); err != nil {
 		return nil, err
 	}
-	return tx, nil
+	return session, nil
 }
 
 // checkOpenInstruction binds the open instruction's accounts and arguments
@@ -314,54 +267,10 @@ func verifyChannelPrivileges(tx *solana.Transaction, expected solana.Instruction
 	return nil
 }
 
-// verifySessionSigners requires the channel payer's signature and every
-// other client signature; only the sponsor's slot 0 may still be empty.
-func verifySessionSigners(tx *solana.Transaction, payer solana.PublicKey, sponsored bool, label string) error {
-	required := int(tx.Message.Header.NumRequiredSignatures)
-	payerIndex := -1
-	for index := 0; index < required && index < len(tx.Message.AccountKeys); index++ {
-		if tx.Message.AccountKeys[index].Equals(payer) {
-			payerIndex = index
-		}
-	}
-	if payerIndex < 0 {
-		return fmt.Errorf("invalid payload: channel payer is not a required %s transaction signer", label)
-	}
-	if payerIndex >= len(tx.Signatures) || tx.Signatures[payerIndex].IsZero() {
-		return fmt.Errorf("invalid payload: channel payer signature is missing from the %s transaction", label)
-	}
-	var unsigned *solana.PublicKey
-	if sponsored {
-		unsigned = &tx.Message.AccountKeys[0]
-	}
-	if err := solanatx.VerifyClientSignatures(tx, unsigned); err != nil {
-		return fmt.Errorf("invalid payload: %s transaction signature verification failed: %w", label, err)
-	}
-	return nil
-}
-
-// cosignSessionTransaction fills the sponsor's slot-0 signature on a
-// verified client-signed session transaction.
-func cosignSessionTransaction(tx *solana.Transaction, feePayer solanatx.Signer) error {
-	if len(tx.Message.AccountKeys) == 0 || !tx.Message.AccountKeys[0].Equals(feePayer.PublicKey()) {
-		return fmt.Errorf("session fee payer is not the transaction fee payer")
-	}
-	message, err := tx.Message.MarshalBinary()
-	if err != nil {
-		return fmt.Errorf("serialize session transaction: %w", err)
-	}
-	signature, err := feePayer.Sign(message)
-	if err != nil {
-		return fmt.Errorf("co-sign session transaction: %w", err)
-	}
-	tx.Signatures[0] = signature
-	return nil
-}
-
 // PrepareOpenTransaction runs the transaction half of the open checks and
 // co-signs a sponsored open in memory; it returns what the server would
 // broadcast.
-func (s *SessionServer) PrepareOpenTransaction(payload *intents.OpenPayload, params paymentchannels.OpenChannelParams, recentBlockhash string) (*solana.Transaction, error) {
+func (s *SessionServer) PrepareOpenTransaction(payload *intents.OpenPayload, params paymentchannels.OpenChannelParams, recentBlockhash string) (*SessionTransaction, error) {
 	tx, err := s.VerifyOpenTx(payload, params, recentBlockhash)
 	if err != nil {
 		return nil, err
@@ -378,7 +287,7 @@ func (s *SessionServer) PrepareOpenTransaction(payload *intents.OpenPayload, par
 // credential before it broadcasts: the credential against the challenge,
 // then the transaction. The window against the live cluster slot needs RPC
 // and is not part of it.
-func (s *SessionServer) VerifyOpenPreBroadcast(payload *intents.OpenPayload, open SessionOpenContext) (*solana.Transaction, error) {
+func (s *SessionServer) VerifyOpenPreBroadcast(payload *intents.OpenPayload, open SessionOpenContext) (*SessionTransaction, error) {
 	validated, err := s.ValidateOpenRequest(payload, open)
 	if err != nil {
 		return nil, err
@@ -388,7 +297,7 @@ func (s *SessionServer) VerifyOpenPreBroadcast(payload *intents.OpenPayload, ope
 
 // VerifyOpenTransactionPreBroadcast checks the open parameters the payload
 // declares, then the transaction against challengedBlockhash.
-func (s *SessionServer) VerifyOpenTransactionPreBroadcast(payload *intents.OpenPayload, challengedBlockhash string) (*solana.Transaction, error) {
+func (s *SessionServer) VerifyOpenTransactionPreBroadcast(payload *intents.OpenPayload, challengedBlockhash string) (*SessionTransaction, error) {
 	params, err := s.PaymentChannelOpenParams(payload)
 	if err != nil {
 		return nil, err
@@ -401,7 +310,7 @@ func (s *SessionServer) VerifyOpenTransactionPreBroadcast(payload *intents.OpenP
 // implies (its sponsor rent payer, else the payer), exactly the top-up for
 // amount with matching privileges, and the client's signatures. A
 // sponsored top-up is co-signed in memory.
-func (s *SessionServer) PrepareTopUpTransaction(payload *intents.TopUpPayload, state ChannelState, amount uint64) (*solana.Transaction, error) {
+func (s *SessionServer) PrepareTopUpTransaction(payload *intents.TopUpPayload, state ChannelState, amount uint64) (*SessionTransaction, error) {
 	payer, err := parseSessionPubkey(state.Payer, "payer")
 	if err != nil {
 		return nil, err
@@ -414,10 +323,11 @@ func (s *SessionServer) PrepareTopUpTransaction(payload *intents.TopUpPayload, s
 	if err != nil {
 		return nil, err
 	}
-	tx, err := decodeSessionTransaction(payload.Transaction, "top-up", s.acceptedVersions(), signer != nil)
+	session, err := DecodeSessionTransaction(payload.Transaction, "top-up", s.acceptedVersions(), signer != nil)
 	if err != nil {
 		return nil, err
 	}
+	tx := session.Tx
 	if len(tx.Message.AccountKeys) == 0 || !tx.Message.AccountKeys[0].Equals(feePayer) {
 		return nil, fmt.Errorf("top-up transaction fee payer does not match the challenge policy")
 	}
@@ -427,15 +337,15 @@ func (s *SessionServer) PrepareTopUpTransaction(payload *intents.TopUpPayload, s
 	if err := verifyChannelPrivileges(tx, expected, feePayer); err != nil {
 		return nil, err
 	}
-	if err := verifySessionSigners(tx, payer, signer != nil, "top-up"); err != nil {
+	if err := verifySessionSigners(session, payer, signer != nil, "top-up"); err != nil {
 		return nil, err
 	}
 	if signer != nil {
-		if err := cosignSessionTransaction(tx, signer); err != nil {
+		if err := cosignSessionTransaction(session, signer); err != nil {
 			return nil, err
 		}
 	}
-	return tx, nil
+	return session, nil
 }
 
 // topUpFeePayer is the fee payer the stored channel implies, and the
@@ -518,7 +428,7 @@ func checkTopUpInstruction(tx *solana.Transaction, expected solana.Instruction) 
 // VerifyTopUpPreBroadcast runs every check ProcessTopUp makes before it
 // broadcasts: a positive additionalAmount for a stored open channel, then
 // the transaction (co-signed in memory when sponsored).
-func (s *SessionServer) VerifyTopUpPreBroadcast(ctx context.Context, payload *intents.TopUpPayload) (*solana.Transaction, error) {
+func (s *SessionServer) VerifyTopUpPreBroadcast(ctx context.Context, payload *intents.TopUpPayload) (*SessionTransaction, error) {
 	state, amount, err := s.TopUpChannel(ctx, payload)
 	if err != nil {
 		return nil, err
@@ -526,13 +436,3 @@ func (s *SessionServer) VerifyTopUpPreBroadcast(ctx context.Context, payload *in
 	return s.PrepareTopUpTransaction(payload, state, amount)
 }
 
-// topUpTransactionSignature is the transaction id of a base64 top-up, the
-// dedupe key for exactly-once crediting; "" when undecodable (the verifier
-// refuses those before any state changes).
-func topUpTransactionSignature(encoded string) string {
-	tx, err := solanatx.DecodeTransactionBase64(encoded)
-	if err != nil || len(tx.Signatures) == 0 {
-		return ""
-	}
-	return tx.Signatures[0].String()
-}
