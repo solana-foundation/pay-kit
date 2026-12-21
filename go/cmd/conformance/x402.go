@@ -76,6 +76,12 @@ func runX402(vector Vector) RunnerResult {
 			return rejected(vector.ID, err)
 		}
 		return RunnerResult{ID: vector.ID, Outcome: "accept", X402EnvelopeShape: shape}
+	case "canonical-bytes":
+		eb, err := runCanonicalBytes(vector)
+		if err != nil {
+			return rejected(vector.ID, err)
+		}
+		return RunnerResult{ID: vector.ID, Outcome: "accept", ExactBytes: eb}
 	default:
 		return rejected(vector.ID, fmt.Errorf("unsupported x402 mode %q", vector.Mode))
 	}
@@ -134,17 +140,18 @@ func buildX402Envelope(vector Vector) (*X402EnvelopeShape, string, error) {
 		return nil, "", err
 	}
 	ctx := context.Background()
+	options := x402client.BuildOptions{MaxTransactionVersion: in.SignerMaxTransactionVersion}
 	var header string
 	switch in.X402Version {
 	case x402VersionV1:
-		header, err = x402client.BuildPaymentHeaderV1(ctx, signer, rpcClient, entry)
+		header, err = x402client.BuildPaymentHeaderV1WithOptions(ctx, signer, rpcClient, entry, options)
 	case 0, x402VersionV2:
 		// An absent version exercises the default producer (v2).
 		advertised, aerr := advertisedExtensions(in)
 		if aerr != nil {
 			return nil, "", aerr
 		}
-		header, err = x402client.BuildPaymentHeaderWithExtensions(ctx, signer, rpcClient, entry, advertised)
+		header, err = x402client.BuildPaymentHeaderWithOptions(ctx, signer, rpcClient, entry, advertised, options)
 	default:
 		return nil, "", fmt.Errorf("x402 build vector has unsupported input.x402Version %d", in.X402Version)
 	}
@@ -269,6 +276,13 @@ func verifyX402Envelope(vector Vector) (*X402EnvelopeShape, error) {
 		FeePayer:                 feePayer,
 		ExpectedMemo:             in.X402ServerMemo,
 		RequirePaymentIdentifier: in.X402ServerRequiresPaymentIdentifier,
+		TransactionVersions:      in.X402ServerTransactionVersions,
+		Splits:                   in.X402ServerSplits,
+		AtaCreationRequired:      in.X402ServerAtaCreationRequired,
+		SplitPolicy: x402.SplitPolicy{
+			MaxSplits:            in.X402ServerMaxSplits,
+			AtaCreationSponsored: in.X402ServerAtaCreationSponsored,
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -298,4 +312,18 @@ func serverFeePayer(in VectorInput) (string, error) {
 		}
 	}
 	return in.X402ServerFeePayer, nil
+}
+
+// x402OfferRoundTrip reads one accepts[] entry through the SDK's offer type,
+// with the client's strict read of extra.transactionVersions, and returns
+// the entry as the SDK writes it back (offers are echoed verbatim).
+func x402OfferRoundTrip(value json.RawMessage) (json.RawMessage, error) {
+	entry, err := offerToAcceptsEntry(value)
+	if err != nil {
+		return nil, fmt.Errorf("invalid payload: payment requirements: %w", err)
+	}
+	if _, err := entry.Extra.TransactionVersions(); err != nil {
+		return nil, fmt.Errorf("invalid payload: payment requirements: %w", err)
+	}
+	return json.Marshal(entry)
 }
