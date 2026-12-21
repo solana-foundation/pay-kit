@@ -2833,6 +2833,62 @@ mod tests {
         ));
     }
 
+    /// A pending payment is resumed only for the route it was verified
+    /// against: `settle_exact` takes a `VerifiedExactPayment`, which a route
+    /// obtains by verifying the credential against its own requirements. The
+    /// same bytes presented to a pricier route with that route's `accepted`
+    /// are refused before the pending claim is read, and the honest retry
+    /// still settles (x402 #9: a pending reconcile keyed on the transaction
+    /// alone settled any requirements).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_payment_is_not_resumed_for_another_route() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let sponsor = memory_signer(9);
+        let mut cfg = config();
+        cfg.fee_payer_key = Some(sponsor.pubkey().to_string());
+        cfg.resource = String::new();
+        let status = Arc::new(AtomicU8::new(0));
+        let x402 = with_rpc(
+            X402::new(cfg).unwrap(),
+            accepting_rpc(status.clone(), Arc::new(AtomicBool::new(true))).await,
+        );
+        let cheap = x402
+            .exact_requirements("0.01", ExactOptions::default())
+            .unwrap();
+        let tx = exact_transaction(&cheap, &test_client(), &sponsor.pubkey());
+        let header = transaction_header(&cheap, None, &tx);
+        let verify_and_settle = |header: String, amount: &'static str| {
+            let x402 = &x402;
+            let sponsor = &sponsor;
+            async move {
+                let verified = x402
+                    .process_payment(&header, amount, ExactOptions::default())
+                    .await?;
+                x402.settle_exact(verified, sponsor.as_ref()).await
+            }
+        };
+
+        let err = verify_and_settle(header.clone(), "0.01").await.unwrap_err();
+        assert!(matches!(err, Error::SettlementPending(_)), "{err:?}");
+
+        status.store(1, Ordering::SeqCst);
+        let expensive = x402
+            .exact_requirements("100", ExactOptions::default())
+            .unwrap();
+        let replay = transaction_header(&expensive, None, &tx);
+        let err = verify_and_settle(replay, "100").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Other(code) if code == "invalid_exact_svm_payload_amount_mismatch"),
+            "refused by verification, before the pending claim is read: {err:?}"
+        );
+
+        verify_and_settle(header.clone(), "0.01").await.unwrap();
+        assert!(matches!(
+            verify_and_settle(header, "0.01").await.unwrap_err(),
+            Error::SignatureConsumed
+        ));
+    }
+
     /// A status still missing once the blockhash expired is not proof that
     /// the transaction never landed (the node may lag or lack its history):
     /// the claim is kept and the same payment settles once it shows up.
