@@ -646,12 +646,18 @@ type SubmitOpenTxResult struct {
 // around one channel open are decoded, cap-bounded ComputeBudget instructions.
 // EfeDurmaz16's earlier PR239 proposed the single-open restriction; validating
 // compute wrappers preserves Rust-compatible fee tuning without extra actions.
-func validateOpenSigningPolicy(tx *solana.Transaction, expected VerifyOpenTxExpected, payerSigner solanatx.Signer) error {
+func validateOpenSigningPolicy(tx *solana.Transaction, expected VerifyOpenTxExpected, payerSigner solanatx.Signer, channelPayer string) error {
 	if len(tx.Message.AccountKeys) == 0 || tx.Message.AccountKeys[0].String() != expected.Operator {
 		return fmt.Errorf("open transaction fee payer must match the configured operator")
 	}
 	if payerSigner != nil && !payerSigner.PublicKey().Equals(tx.Message.AccountKeys[0]) {
 		return fmt.Errorf("open signer must match the configured operator fee payer")
+	}
+	// The operator's one signature covers every slot that names its key. As
+	// the channel payer, it would also authorize the deposit out of the
+	// operator's own token account. Mirrors reject_sponsor_as_payer in Rust.
+	if payerSigner != nil && channelPayer == payerSigner.PublicKey().String() {
+		return fmt.Errorf("payment-channel payer must differ from the sponsored fee payer")
 	}
 	if err := validateComputeBudgetInstructions(tx, payerSigner != nil); err != nil {
 		return fmt.Errorf("open compute budget: %w", err)
@@ -708,7 +714,7 @@ func SubmitOpenTx(ctx context.Context, expected VerifyOpenTxExpected, payload *i
 	if err != nil {
 		return SubmitOpenTxResult{}, err
 	}
-	if err := validateOpenSigningPolicy(tx, expected, payerSigner); err != nil {
+	if err := validateOpenSigningPolicy(tx, expected, payerSigner, verified.Payer); err != nil {
 		return SubmitOpenTxResult{}, err
 	}
 	// Complete the fee-payer signature when the client left the slot for the

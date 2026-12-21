@@ -439,7 +439,7 @@ func (r *cosigningChannelRPC) GetAccountInfoWithOpts(ctx context.Context, accoun
 	return &rpc.GetAccountInfoResult{Value: r.account}, nil
 }
 
-func newCosigningChannelRPC(t *testing.T, f openTxFixture) *cosigningChannelRPC {
+func newCosigningChannelRPC(t *testing.T, f openTxFixture, rentPayer solana.PublicKey) *cosigningChannelRPC {
 	t.Helper()
 	_, bump, err := paymentchannels.FindChannelPDA(f.payer.PublicKey(), f.payee, f.mint, f.authorized, openFixtureSalt, openFixtureOpenSlot)
 	if err != nil {
@@ -451,7 +451,7 @@ func newCosigningChannelRPC(t *testing.T, f openTxFixture) *cosigningChannelRPC 
 		Discriminator: 1, Version: 1, Bump: bump, Status: uint8(pcgen.ChannelStatus_Open),
 		Salt: openFixtureSalt, Deposit: openFixtureDeposit, GracePeriod: openFixtureGrace,
 		DistributionHash: sha256.Sum256([]byte{0, 0, 0, 0}), Payer: f.payer.PublicKey(),
-		Payee: f.payee, Mint: f.mint, AuthorizedSigner: f.authorized, RentPayer: f.payer.PublicKey(),
+		Payee: f.payee, Mint: f.mint, AuthorizedSigner: f.authorized, RentPayer: rentPayer,
 		OpenSlot: openFixtureOpenSlot,
 	}
 	var data bytes.Buffer
@@ -468,10 +468,17 @@ func TestSessionCosigningPriceCapDependsOnSigner(t *testing.T) {
 	for _, sponsored := range []bool{false, true} {
 		for _, price := range []uint64{10_000, 10_001, 5_000_000, 5_000_001} {
 			t.Run(fmt.Sprintf("signer=%v/price=%d", sponsored, price), func(t *testing.T) {
+				// A sponsored open has a distinct operator as fee and rent
+				// payer: the operator must never be the channel payer.
 				f := buildOpenTxFixture(t)
-				open := offlineOpenInstruction(t, f, f.payer.PublicKey())
+				operator := f.payer
+				if sponsored {
+					operator = testutil.NewPrivateKey()
+					f = buildServerCompletedOpenFixture(t, operator)
+				}
+				open := offlineOpenInstruction(t, f, operator.PublicKey())
 				budget := solana.NewInstruction(computeBudgetProgramID, nil, encodeUnitPrice(price))
-				tx, err := solanatx.NewV0Transaction([]solana.Instruction{budget, open}, solana.MustHashFromBase58("EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N"), solana.TransactionPayer(f.payer.PublicKey()))
+				tx, err := solanatx.NewV0Transaction([]solana.Instruction{budget, open}, solana.MustHashFromBase58("EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N"), solana.TransactionPayer(operator.PublicKey()))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -483,23 +490,23 @@ func TestSessionCosigningPriceCapDependsOnSigner(t *testing.T) {
 					t.Fatal(err)
 				}
 				f.payload.Transaction = &wire
-				f.payload.Signature = tx.Signatures[0].String()
+				f.payload.Signature = ""
 				var signer solanatx.Signer
 				var refusingSigner *offlineSessionSigner
 				cap := uint64(5_000_000)
 				if sponsored {
 					cap = 10_000
 					if price > cap {
-						refusingSigner = &offlineSessionSigner{publicKey: f.payer.PublicKey()}
+						refusingSigner = &offlineSessionSigner{publicKey: operator.PublicKey()}
 						signer = refusingSigner
 					} else {
-						signer = f.payer
+						signer = operator
 					}
 				}
-				fake := newCosigningChannelRPC(t, f)
+				fake := newCosigningChannelRPC(t, f, operator.PublicKey())
 				result, err := SubmitOpenTx(context.Background(), f.expected, &f.payload, signer, fake)
 				if price <= cap {
-					if err != nil || len(fake.Sent) != 1 || result.Signature != tx.Signatures[0].String() {
+					if err != nil || len(fake.Sent) != 1 || result.Signature != fake.Sent[0].Signatures[0].String() {
 						t.Fatalf("valid price flow: sends=%d err=%v", len(fake.Sent), err)
 					}
 				} else if err == nil || len(fake.Sent) != 0 {
@@ -537,5 +544,43 @@ func TestSessionCosigningRejectsNonOperatorFeePayer(t *testing.T) {
 	rpcClient := &offlineSessionRPC{FakeRPC: testutil.NewFakeRPC()}
 	if err := invokeOfflineSessionOpen(t, "direct", f, signer, rpcClient); err == nil || signer.calls != 0 || rpcClient.sendAttempts != 0 {
 		t.Fatalf("wrong fee payer reached signer: calls=%d err=%v", signer.calls, err)
+	}
+}
+
+// A client that names the operator as the channel payer asks the operator's
+// one fee-payer signature to also authorize the deposit out of the
+// operator's own token account. The open is otherwise canonical, so only the
+// sponsor-as-payer guard can refuse it before the signer is reached.
+func TestSessionCosigningRejectsOperatorAsChannelPayer(t *testing.T) {
+	for _, entry := range []string{"direct", "public-method"} {
+		t.Run(entry, func(t *testing.T) {
+			// In this fixture the channel payer, rent payer and fee payer
+			// are one key, which the server is configured to sign with.
+			f := buildOpenTxFixture(t)
+			tx, err := decodeOpenTransaction(*f.payload.Transaction)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The client cannot sign for the operator: leave its slot empty.
+			tx.Signatures[0] = solana.Signature{}
+			wire, err := solanatx.EncodeTransactionBase64(tx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.payload.Transaction = &wire
+			f.payload.Signature = strings.Repeat("1", 64)
+			if _, err := VerifyOpenTx(context.Background(), f.expected, &f.payload, nil); err != nil {
+				t.Fatalf("structural control: %v", err)
+			}
+			signer := &offlineSessionSigner{publicKey: f.payer.PublicKey()}
+			rpcClient := &offlineSessionRPC{FakeRPC: testutil.NewFakeRPC()}
+			err = invokeOfflineSessionOpen(t, entry, f, signer, rpcClient)
+			if err == nil || !strings.Contains(err.Error(), "must differ from the sponsored fee payer") {
+				t.Fatalf("operator-as-payer open not refused by the sponsor guard: %v", err)
+			}
+			if signer.calls != 0 || rpcClient.sendAttempts != 0 {
+				t.Fatalf("operator-as-payer open reached signer or RPC: calls=%d sends=%d", signer.calls, rpcClient.sendAttempts)
+			}
+		})
 	}
 }
