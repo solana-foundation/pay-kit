@@ -36,6 +36,7 @@ from solders.keypair import Keypair
 
 import conformance_batch
 import conformance_subscription
+from solana_pay_kit._paycore.channel_hooks import ChannelHooks
 from solana_pay_kit._paycore.errors import InvalidChallengeError
 from solana_pay_kit._paycore.rpc import SolanaRpc
 from solana_pay_kit._paycore.solana import (
@@ -687,6 +688,14 @@ def _session_server(
         optional["idle_timeout_seconds"] = _u64(server["idleTimeoutSeconds"], "idleTimeoutSeconds")
     if server.get("voucherSigner") is not None:
         optional["voucher_signer"] = server["voucherSigner"]
+    # V2 (hooked) channels: the program, ABI version and hook policy are
+    # explicit configuration, the hooks parsed by the SDK's own wire type.
+    if server.get("channelProgram") is not None:
+        optional["channel_program"] = server["channelProgram"]
+    if server.get("channelVersion") is not None:
+        optional["channel_version"] = server["channelVersion"]
+    if server.get("channelHooks") is not None:
+        optional["channel_hooks"] = ChannelHooks.from_dict(server["channelHooks"])
     config = SessionConfig(
         operator=server["operator"],
         recipient=server["recipient"],
