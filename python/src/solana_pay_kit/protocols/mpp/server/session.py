@@ -29,6 +29,12 @@ from typing import Any, TypeVar
 from solana_keychain import SolanaSigner, TransactionSigner
 from solders.pubkey import Pubkey  # type: ignore[import-untyped]
 
+from solana_pay_kit._paycore.channel_hooks import (
+    ChannelDeployment,
+    ChannelHooks,
+    ChannelVersion,
+    resolve_channel_deployment,
+)
 from solana_pay_kit._paycore.mints import resolve_stablecoin_mint
 from solana_pay_kit._paycore.paymentchannels import (
     OPEN_SLOT_WINDOW,
@@ -184,6 +190,18 @@ class SessionConfig:
     # Exact payment-channel program advertised under methodDetails.
     channel_program: str = ""
 
+    # Channel ABI profile (mpp-specs-v2 Versioned Channel Profiles): ``None``
+    # is V1 and is not advertised; ``2`` selects the hooked instruction family
+    # (openWithHooks, topUpWithHooks, distributeWithHooks) on a known program,
+    # devnet and localnet only. Advertised as ``methodDetails.channelVersion``.
+    channel_version: int | None = None
+
+    # Immutable lifecycle-hook policy every channel of a V2 server commits at
+    # open, advertised as ``methodDetails.channelHooks``. Requires
+    # ``channel_version`` 2; the server refuses an open that commits any
+    # other configuration.
+    channel_hooks: ChannelHooks | None = None
+
     token_program: str | None = None
     suggested_deposit: int | None = None
     minimum_deposit: int | None = None
@@ -242,6 +260,15 @@ class SessionConfig:
     # Current slot source used to reject opens that have aged out since the
     # challenge was issued. It may return the slot directly or awaitably.
     current_slot_provider: Callable[[], Awaitable[int] | int] | None = None
+
+    def channel_deployment(self) -> ChannelDeployment:
+        """The configured program, ABI version and hook policy as one tuple.
+        Raises :class:`~solana_pay_kit._paycore.channel_hooks.ChannelDeploymentError`
+        for hooks without version 2, an unknown version, or V2 on an unknown
+        program or outside devnet and localnet."""
+        return resolve_channel_deployment(
+            self.channel_program or str(PROGRAM_ID), self.channel_version, self.channel_hooks, self.network
+        )
 
 
 @dataclass
@@ -340,6 +367,9 @@ class SessionServer:
     def __init__(self, config: SessionConfig, store: ChannelStore, *, rpc: Any | None = None) -> None:
         # config is the immutable server configuration captured at construction.
         self._config = config
+        # Resolved once here so a misconfigured channel profile fails at
+        # construction, before any challenge advertises it.
+        self._deployment = config.channel_deployment()
         # store persists per-channel state; every mutation goes through its
         # atomic update_channel so voucher watermarks stay double-spend safe.
         self._store = store
@@ -419,6 +449,9 @@ class SessionServer:
         details = SessionMethodDetails(
             network=self._config.network,
             channel_program=self._config.channel_program or str(PROGRAM_ID),
+            # V1 emitters omit channelVersion to preserve the V1 wire output.
+            channel_version=ChannelVersion.V2 if self._deployment.version is ChannelVersion.V2 else None,
+            channel_hooks=self._deployment.hooks,
             recent_blockhash=blockhash,
             recent_slot=slot,
             decimals=self._config.decimals,

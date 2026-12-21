@@ -31,6 +31,7 @@ from typing import Any, Protocol
 from solana_keychain import TransactionSigner
 from solders.pubkey import Pubkey  # type: ignore[import-untyped]
 
+from solana_pay_kit._paycore.channel_hooks import ChannelDeploymentError, ChannelHooks
 from solana_pay_kit._paycore.errors import (
     ChallengeExpiredError,
     ChallengeMismatchError,
@@ -127,6 +128,11 @@ class SessionOptions:
     realm: str = ""
     # Payment-channel program advertised under methodDetails.channelProgram.
     channel_program: Pubkey | None = None
+    # Channel ABI profile: None is V1; 2 selects the hooked V2 family
+    # (mpp-specs-v2), devnet and localnet only.
+    channel_version: int | None = None
+    # Immutable lifecycle-hook policy of every V2 channel; requires version 2.
+    channel_hooks: ChannelHooks | None = None
     token_program: str | None = None
     suggested_deposit: int | None = None
     minimum_deposit: int | None = None
@@ -732,6 +738,8 @@ def new_session(options: SessionOptions) -> Session:
         decimals=decimals,
         network=network,
         channel_program=str(channel_program),
+        channel_version=options.channel_version,
+        channel_hooks=options.channel_hooks,
         token_program=options.token_program,
         suggested_deposit=options.suggested_deposit,
         minimum_deposit=options.minimum_deposit,
@@ -747,6 +755,10 @@ def new_session(options: SessionOptions) -> Session:
         idle_timeout_seconds=options.idle_timeout_seconds,
         current_slot_provider=lambda: rpc.get_slot(),
     )
+    try:
+        config.channel_deployment()
+    except ChannelDeploymentError as exc:
+        raise PaymentError(str(exc), code="invalid-config") from exc
     config.verify_open_tx = new_open_tx_verifier(
         config,
         rpc,
