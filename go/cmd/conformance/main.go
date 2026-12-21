@@ -73,6 +73,26 @@ type Vector struct {
 	// Expect is the expected-outcome JSON asserted by the harness driver;
 	// it is opaque to this runner and passed through unread.
 	Expect json.RawMessage `json:"expect"`
+	// RawInput is the input object as received, for intents whose inputs
+	// are read by their own runner (x402-batch-settlement).
+	RawInput json.RawMessage `json:"-"`
+}
+
+// decodeVector decodes one vector, keeping its raw input alongside the
+// typed one.
+func decodeVector(data []byte) (Vector, error) {
+	var vector Vector
+	if err := json.Unmarshal(data, &vector); err != nil {
+		return vector, err
+	}
+	var raw struct {
+		Input json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return vector, err
+	}
+	vector.RawInput = raw.Input
+	return vector, nil
 }
 
 // SessionVoucherVerify is one voucher checked against a fresh channel whose
@@ -433,7 +453,7 @@ func main() {
 
 // claimedIntents are the intents this runner implements; pkc checks them against
 // harness/expectations/go.toml.
-var claimedIntents = []string{"charge", "x402-exact", "session", "subscription"}
+var claimedIntents = []string{"charge", "x402-exact", "session", "subscription", batchIntent}
 
 // serve speaks testee ABI v2 (harness/README.md): newline JSON
 // {id, op, input} in, {id, ok, result | error} out, one long-lived process.
@@ -465,8 +485,8 @@ func serve(in io.Reader, out io.Writer) error {
 				"abi": 2, "language": "go", "intents": claimedIntents, "honoursClock": true,
 			}}
 		case "build", "verify", "canonical-bytes":
-			var vector Vector
-			if err := json.Unmarshal(request.Input, &vector); err != nil {
+			vector, err := decodeVector(request.Input)
+			if err != nil {
 				response = map[string]any{"id": request.ID, "ok": false, "error": "bad-request", "detail": err.Error()}
 				break
 			}
@@ -490,8 +510,8 @@ func run() error {
 	if trimmed == "" {
 		return fmt.Errorf("go conformance runner received empty stdin")
 	}
-	var vector Vector
-	if err := json.Unmarshal([]byte(trimmed), &vector); err != nil {
+	vector, err := decodeVector([]byte(trimmed))
+	if err != nil {
 		return err
 	}
 
@@ -505,6 +525,9 @@ func run() error {
 }
 
 func runVector(vector Vector) RunnerResult {
+	if vector.Intent == batchIntent {
+		return runBatch(vector.ID, vector.Mode, vector.RawInput)
+	}
 	if vector.Intent == "x402-exact" {
 		return runX402(vector)
 	}
