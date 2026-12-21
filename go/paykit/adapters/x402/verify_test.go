@@ -503,6 +503,37 @@ func TestVerifyAndSettleAmbiguousSendKeepsTheClaimUntilReconciled(t *testing.T) 
 	}
 }
 
+// A pending payment is reconciled only for the gate it was verified against.
+// Its retry skips the broadcast, so the same bytes presented to a pricier
+// gate once they land must be refused before the pending record is read, and
+// the honest retry still granted (x402 #9: a pending reconcile keyed on the
+// transaction alone settled any requirements).
+func TestVerifyAndSettlePendingPaymentIsNotGrantedOnAnotherGate(t *testing.T) {
+	fake := &fakeRPC{sendErr: context.DeadlineExceeded}
+	a, cheap, tx, _ := settleFixtureParts(t, fake)
+	cheap.Name = "cheap"
+	sig := credentialFor(t, a, cheap, tx)
+	if _, err := a.VerifyAndSettle(&paykit.AdapterRequest{Gate: cheap, PaymentSig: sig}); settleCode(err) != paykit.CodeSettlementInProgress {
+		t.Fatalf("expected settlement_in_progress, got %v", err)
+	}
+	fake.sendErr = nil
+	fake.confirm = rpc.ConfirmationStatusConfirmed
+
+	expensive := &paykit.Gate{Name: "expensive", Amount: paykit.MustParseUSD("100")}
+	replay := credentialFor(t, a, expensive, tx)
+	_, err := a.VerifyAndSettle(&paykit.AdapterRequest{Gate: expensive, PaymentSig: replay})
+	if code := settleCode(err); code != "invalid_exact_svm_payload_amount_mismatch" {
+		t.Fatalf("a pending 0.001 payment must be refused on a 100 gate before reconciliation, got %v", err)
+	}
+
+	if _, err := a.VerifyAndSettle(&paykit.AdapterRequest{Gate: cheap, PaymentSig: sig}); err != nil {
+		t.Fatalf("the honest retry still reconciles, got %v", err)
+	}
+	if fake.sends != 1 {
+		t.Fatalf("a pending settlement is never re-broadcast: sends=%d", fake.sends)
+	}
+}
+
 // A confirmation poll that ends with no status is not proof the transaction
 // never landed.
 func TestVerifyAndSettleConfirmationTimeoutKeepsTheClaim(t *testing.T) {
