@@ -55,7 +55,7 @@ func UptoRouteMemo(route string) string {
 
 // AcceptedVersions is the route's accepted open message-version set.
 func (r UptoRoute) AcceptedVersions() []txv1.Version {
-	return txv1.Accepted(r.TransactionVersions, r.TransactionVersions != nil)
+	return txv1.AcceptedVersions(r.TransactionVersions, r.TransactionVersions != nil)
 }
 
 // Requirements is the route's upto PaymentRequirements without build hints
@@ -73,7 +73,7 @@ func (r UptoRoute) Requirements() (UptoRequirements, error) {
 	}
 	// Advertise nothing when only the default version is accepted, so the
 	// wire shape is unchanged for version-0-only servers.
-	if accepted := r.AcceptedVersions(); !(len(accepted) == 1 && accepted[0] == txv1.Version0) {
+	if accepted := r.AcceptedVersions(); !(len(accepted) == 1 && accepted[0] == txv1.V0) {
 		// []uint8 would marshal as base64: list the versions as integers.
 		numbers := make([]int, len(accepted))
 		for i, v := range accepted {
@@ -316,9 +316,7 @@ func CosignUptoOpen(ctx context.Context, prepared *PreparedUptoOpen, signer Upto
 	if prepared == nil || prepared.Transaction == nil {
 		return nil, uptoFail(UptoRejectInvalidPayload, "a prepared open is required")
 	}
-	// Sign a copy: the prepared transaction stays as the client sent it.
-	tx := *prepared.Transaction
-	tx.Signatures = append([]solana.Signature(nil), prepared.Transaction.Signatures...)
+	tx := prepared.Transaction
 	key, err := solana.PublicKeyFromBase58(signer.Pubkey())
 	if err != nil {
 		return nil, uptoFail(UptoRejectInvalidPayload, "fee payer pubkey: %v", err)
@@ -326,14 +324,23 @@ func CosignUptoOpen(ctx context.Context, prepared *PreparedUptoOpen, signer Upto
 	if len(tx.Message.AccountKeys) == 0 || !tx.Message.AccountKeys[0].Equals(key) {
 		return nil, uptoFail(UptoRejectInvalidPayload, "open transaction fee payer must be the advertised fee payer")
 	}
-	sign := func(message []byte) ([]byte, error) { return signer.Sign(ctx, message) }
-	if err := tx.SignSlot(key, sign); err != nil {
+	raw, err := signer.Sign(ctx, tx.Message.SignedBytes())
+	if err != nil {
 		return nil, uptoFail(UptoRejectInvalidPayload, "fee payer signing failed: %v", err)
 	}
-	if err := tx.VerifySignatures(); err != nil {
+	if len(raw) != solana.SignatureLength {
+		return nil, uptoFail(UptoRejectInvalidPayload, "fee payer signature is %d bytes, want %d", len(raw), solana.SignatureLength)
+	}
+	// WithSignature returns a copy: the prepared transaction stays as the
+	// client sent it.
+	signed, err := tx.WithSignature(0, solana.SignatureFromBytes(raw))
+	if err != nil {
+		return nil, uptoFail(UptoRejectInvalidPayload, "fee payer signing failed: %v", err)
+	}
+	if err := signed.VerifySignatures(); err != nil {
 		return nil, uptoFail(UptoRejectInvalidPayload, "open transaction signature verification failed: %v", err)
 	}
-	return tx.Encode(), nil
+	return signed.Bytes(), nil
 }
 
 // VerifyUptoOpenPreflight is the read-only verify preflight ("it MAY be

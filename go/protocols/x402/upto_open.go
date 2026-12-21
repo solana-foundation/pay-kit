@@ -66,7 +66,10 @@ func validateUptoOpen(tx *txv1.Transaction, b uptoOpenBinding) error {
 	if _, err := txv1.CheckEnvelope(tx, b.acceptedVersions); err != nil {
 		return uptoFromPolicy(err)
 	}
-	if err := txv1.CheckV1BudgetPresent(&tx.Message, UptoOpenMaxComputeUnitLimit, UptoMaxComputeUnitPriceMicroLamports); err != nil {
+	if err := txv1.CheckV1BudgetCaps(&tx.Message, UptoOpenMaxComputeUnitLimit, UptoMaxComputeUnitPriceMicroLamports, txv1.LoadedPresent); err != nil {
+		return uptoFromPolicy(err)
+	}
+	if err := txv1.RejectV1HeapRequest(&tx.Message); err != nil {
 		return uptoFromPolicy(err)
 	}
 	ix, err := scanUptoOpenLayout(&tx.Message, b.programID, b.expectedMemo)
@@ -168,7 +171,7 @@ func scanUptoOpenLayout(m *txv1.Message, programID solana.PublicKey, expectedMem
 }
 
 func programOf(m *txv1.Message, ix txv1.Instruction) (solana.PublicKey, error) {
-	program, ok := m.ProgramOf(ix)
+	program, ok := m.ProgramID(ix)
 	if !ok {
 		return solana.PublicKey{}, uptoFail(UptoRejectUnexpectedInstruction, "open transaction instruction program id out of range")
 	}
@@ -296,11 +299,9 @@ func checkMemo(data []byte, expected string) error {
 
 // checkOpenPrivileges requires the signers to be exactly {payload.from,
 // extra.feePayer}, the open's writable and signer roles to carry their
-// privileges, and no key outside the writable roles to be writable.
+// privileges, and no key outside the writable roles to be writable. txv1.Decode
+// already refused a header whose counts do not fit the static keys.
 func checkOpenPrivileges(m *txv1.Message, ix txv1.Instruction, payer, feePayer solana.PublicKey) error {
-	if err := m.CheckHeader(); err != nil {
-		return uptoFail(UptoRejectOpenBindingMismatch, "invalid open transaction header: %v", err)
-	}
 	for _, key := range m.AccountKeys[:m.Header.NumRequiredSignatures] {
 		if !key.Equals(payer) && !key.Equals(feePayer) {
 			return uptoFail(UptoRejectUnexpectedInstruction,
@@ -433,7 +434,7 @@ func verifyPayerSignature(tx *txv1.Transaction, payer solana.PublicKey) error {
 		if !m.AccountKeys[i].Equals(payer) {
 			continue
 		}
-		if i >= len(tx.Signatures) || !tx.Signatures[i].Verify(payer, m.Bytes()) {
+		if i >= len(tx.Signatures) || !tx.Signatures[i].Verify(payer, m.SignedBytes()) {
 			return uptoFail(UptoRejectInvalidPayload, "invalid payload: the payload.from signature on the open is missing or invalid")
 		}
 		return nil

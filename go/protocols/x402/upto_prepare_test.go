@@ -79,21 +79,16 @@ func (f *preflightFixture) openWire(t *testing.T) []byte {
 	}
 	instructions := append(append(append([]solana.Instruction{}, f.prefix...), open), f.suffix...)
 	blockhash := solana.MustHashFromBase58("11111111111111111111111111111111")
-	sign := func(message []byte) ([]byte, error) {
-		signature, err := f.payer.Sign(message)
-		return signature[:], err
-	}
-	if f.version == txv1.Version1 {
-		tx, err := txv1.CompileV1(f.feePayer.PublicKey(), instructions, blockhash, txv1.V1BudgetConfig(200_000, 0))
+	if f.version == txv1.V1 {
+		if f.unsigned {
+			t.Fatal("the version-1 fixture always carries the payer signature")
+		}
+		tx, err := txv1.BuildPartiallySigned(txv1.V1, f.feePayer.PublicKey(), instructions, blockhash,
+			txv1.V1ConfigFor(200_000, 0), payerSigner{f.payer})
 		if err != nil {
-			t.Fatalf("CompileV1: %v", err)
+			t.Fatalf("BuildPartiallySigned: %v", err)
 		}
-		if !f.unsigned {
-			if err := tx.SignSlot(f.payer.PublicKey(), sign); err != nil {
-				t.Fatalf("SignSlot: %v", err)
-			}
-		}
-		return tx.Encode()
+		return tx.Bytes()
 	}
 	tx, err := solanatx.NewV0Transaction(instructions, blockhash, solana.TransactionPayer(f.feePayer.PublicKey()))
 	if err != nil {
@@ -238,9 +233,9 @@ func TestUptoPreflightBoundsTheLifetime(t *testing.T) {
 
 func TestUptoPreflightGatesVersionOne(t *testing.T) {
 	f := newPreflightFixture()
-	f.version = txv1.Version1
+	f.version = txv1.V1
 	expectReason(t, f.verify(t, testutil.NewFakeRPC()), UptoRejectUnsupportedVersion)
-	f.route.TransactionVersions = []txv1.Version{txv1.Version0, txv1.Version1}
+	f.route.TransactionVersions = []txv1.Version{txv1.V0, txv1.V1}
 	if err := f.verify(t, testutil.NewFakeRPC()); err != nil {
 		t.Fatalf("a version-1 open must verify where version 1 is accepted: %v", err)
 	}

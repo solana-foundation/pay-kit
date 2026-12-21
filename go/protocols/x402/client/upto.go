@@ -137,7 +137,7 @@ func parseUptoChallenge(requirements *x402.UptoRequirements, maxVersion *txv1.Ve
 	if err != nil {
 		return c, invalidChallenge("%v", err)
 	}
-	if c.version, err = txv1.Negotiate(txv1.Accepted(advertised, present), maxVersion); err != nil {
+	if c.version, err = txv1.Negotiate(txv1.AcceptedVersions(advertised, present), maxVersion); err != nil {
 		return c, &x402.UptoError{Reason: x402.UptoRejectUnsupportedVersion, Message: err.Error()}
 	}
 	return c, nil
@@ -260,32 +260,16 @@ func BuildUptoPayload(
 // open carries its budget in the header: the runtime default for its
 // instructions, capped at the open's compute unit ceiling.
 func buildOpenWire(signer solanatx.Signer, challenge uptoChallenge, instructions []solana.Instruction, blockhash solana.Hash) ([]byte, error) {
-	if challenge.version == txv1.Version0 {
-		tx, err := solanatx.NewV0Transaction(instructions, blockhash, solana.TransactionPayer(challenge.feePayer))
-		if err != nil {
-			return nil, fmt.Errorf("x402 client: build transaction: %w", err)
-		}
-		if err := solanatx.SignTransaction(tx, signer); err != nil {
-			return nil, fmt.Errorf("x402 client: sign: %w", err)
-		}
-		return tx.MarshalBinary()
+	var config txv1.Config
+	if challenge.version == txv1.V1 {
+		limit := min(txv1.RuntimeDefaultUnitLimit(len(instructions)), uint64(x402.UptoOpenMaxComputeUnitLimit))
+		config = txv1.V1ConfigFor(uint32(limit), 0)
 	}
-	limit := txv1.RuntimeDefaultUnitLimit(len(instructions))
-	if limit > x402.UptoOpenMaxComputeUnitLimit {
-		limit = x402.UptoOpenMaxComputeUnitLimit
-	}
-	tx, err := txv1.CompileV1(challenge.feePayer, instructions, blockhash, txv1.V1BudgetConfig(limit, 0))
+	tx, err := txv1.BuildPartiallySigned(challenge.version, challenge.feePayer, instructions, blockhash, config, signer)
 	if err != nil {
 		return nil, fmt.Errorf("x402 client: build transaction: %w", err)
 	}
-	sign := func(message []byte) ([]byte, error) {
-		signature, err := signer.Sign(message)
-		return signature[:], err
-	}
-	if err := tx.SignSlot(signer.PublicKey(), sign); err != nil {
-		return nil, fmt.Errorf("x402 client: sign: %w", err)
-	}
-	return tx.Encode(), nil
+	return tx.Bytes(), nil
 }
 
 func EncodeUptoHeader(requirements *x402.UptoRequirements, payload *x402.UptoPayload) (string, error) {

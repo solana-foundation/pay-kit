@@ -526,14 +526,14 @@ func TestBuildUptoPayloadNegotiatesTheOpenVersion(t *testing.T) {
 	}
 	wire, _ := base64.StdEncoding.DecodeString(payload.OpenTransaction)
 	tx, err := txv1.Decode(wire)
-	if err != nil || tx.Message.Form != txv1.FormV1 {
+	if err != nil || tx.Message.Format != txv1.FormatV1 {
 		t.Fatalf("want a version-1 open where [0, 1] is advertised: %v", err)
 	}
 	if limit := tx.Message.Config.ComputeUnitLimit; limit == nil || *limit != 400_000 {
 		t.Fatalf("version-1 open budget = %v, want the runtime default capped at 400000", limit)
 	}
 
-	zero := txv1.Version0
+	zero := txv1.V0
 	req.Extra.TransactionVersions = json.RawMessage(`[1]`)
 	_, err = BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{MaxTransactionVersion: &zero})
 	if x402.UptoReasonOf(err) != x402.UptoRejectUnsupportedVersion {

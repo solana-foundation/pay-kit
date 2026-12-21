@@ -536,7 +536,7 @@ func (u *X402Upto) broadcast(ctx context.Context, wire []byte) (solana.Signature
 }
 
 func (u *X402Upto) acceptedVersions() []txv1.Version {
-	return txv1.Accepted(u.cfg.TransactionVersions, u.cfg.TransactionVersions != nil)
+	return txv1.AcceptedVersions(u.cfg.TransactionVersions, u.cfg.TransactionVersions != nil)
 }
 
 // validateChannelState rebinds the confirmed channel account to the open.
