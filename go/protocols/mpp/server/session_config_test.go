@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	solana "github.com/gagliardetto/solana-go"
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
@@ -108,7 +109,6 @@ func TestTopUpRefusesUnusableChannelsAndOverflow(t *testing.T) {
 		"bad amount":    {nil, "1.5", "additionalAmount"},
 		"sealed":        {func(s *ChannelState) { s.Sealed = true }, "5", "closed"},
 		"close pending": {func(s *ChannelState) { s.CloseRequestedAt = &now }, "5", "closed"},
-		"no verifier":   {nil, "5", "requires a configured RPC verifier"},
 	}
 	for name, tc := range cases {
 		fx := newSessionFixture(t, nil)
@@ -118,7 +118,15 @@ func TestTopUpRefusesUnusableChannelsAndOverflow(t *testing.T) {
 			t.Errorf("%s: %v, want %q", name, err, tc.want)
 		}
 	}
+	// Offline checks run before the verifier is consulted, so the missing
+	// verifier only surfaces for a top-up that is otherwise well formed.
 	fx := newSessionFixture(t, nil)
+	state := fx.seedChannel(t, nil)
+	valid := topUpTx(t, fx, solana.MustPublicKeyFromBase58(state.ChannelID), 5, fx.payer.PublicKey())
+	_, err := fx.server().ProcessTopUp(ctx, &intents.TopUpPayload{ChannelID: state.ChannelID, AdditionalAmount: "5", Transaction: valid})
+	if err == nil || !strings.Contains(err.Error(), "requires a configured RPC verifier") {
+		t.Errorf("no verifier: %v", err)
+	}
 	if _, err := fx.server().ProcessTopUp(ctx, &intents.TopUpPayload{ChannelID: "missing", AdditionalAmount: "5"}); err == nil {
 		t.Error("a top-up of an unknown channel was accepted")
 	}
