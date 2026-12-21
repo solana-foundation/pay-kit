@@ -26,6 +26,7 @@ from solders.pubkey import Pubkey  # type: ignore[import-untyped]
 from solders.signature import Signature  # type: ignore[import-untyped]
 
 from solana_pay_kit._paycore.errors import PaymentError
+from solana_pay_kit._paycore.paymentchannels import distribution_hash
 from solana_pay_kit._paycore.solana import default_token_program_for_currency, resolve_mint
 from solana_pay_kit._paycore.transaction import (
     SignatureCheckError,
@@ -58,7 +59,7 @@ from solana_pay_kit.protocols.mpp._paymentchannels import (
 from solana_pay_kit.protocols.mpp.intents.session import OpenPayload, TopUpPayload
 
 if TYPE_CHECKING:
-    from solana_pay_kit.protocols.mpp.server.session import SessionConfig, SessionOpenContext
+    from solana_pay_kit.protocols.mpp.server.session import SessionConfig, SessionOpenContext, Split
     from solana_pay_kit.protocols.mpp.server.session_store import ChannelState
 
 __all__ = [
@@ -115,6 +116,7 @@ class OpenVerifierConfig(Protocol):
     grace_period_seconds: int | None
     fee_payer: bool
     fee_payer_key: str | None
+    splits: list[Split]
 
 
 @dataclass
@@ -641,6 +643,12 @@ def new_open_tx_verifier(
                     "payer": payload.payer,
                     "rent_payer": fee_payer,
                     "salt": payload.salt,
+                    # The PDA seeds omit the distribution: a channel the client
+                    # opened earlier at this address with its own splits would
+                    # match every other field after an "already in use" broadcast.
+                    "distribution_hash": distribution_hash(
+                        [Distribution(recipient=Pubkey.from_string(s.recipient), bps=s.bps) for s in config.splits]
+                    ),
                 },
             )
         except Exception as verify_error:
@@ -882,6 +890,7 @@ async def _verify_channel_account(
         "payer": str(channel.payer),
         "rent_payer": str(channel.rent_payer),
         "salt": channel.salt,
+        "distribution_hash": bytes(channel.distribution_hash),
     }
     if channel.status != 0:
         raise PaymentError("channel is not open after transaction confirmation", code="transaction-failed")
