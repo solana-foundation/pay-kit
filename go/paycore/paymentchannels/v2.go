@@ -295,3 +295,120 @@ func boolByte(value bool) byte {
 	}
 	return 0
 }
+
+const (
+	// ChannelAccountV1Size is the V1 channel account, also the base prefix
+	// of a V2 account.
+	ChannelAccountV1Size = 256
+	// ChannelAccountV2Size is the hooked V2 account: the V1 prefix, the
+	// callback guard, the operation sequence, the hook commitment and four
+	// fixed hook slots.
+	ChannelAccountV2Size = hookSlotsOffset + hookSlotCount*HookDescriptorSize
+
+	guardOffset          = ChannelAccountV1Size
+	operationSeqOffset   = guardOffset + 1
+	configHashOffset     = operationSeqOffset + 8
+	hookSlotsOffset      = configHashOffset + 32
+	hookEntrypointOffset = 32
+	hookCountOffset      = hookEntrypointOffset + HookEntrypointSize
+	hookStaticOffset     = hookCountOffset + 2
+	hookAccountsOffset   = hookStaticOffset + MaxHookStaticData
+	hookAccountSize      = 33
+)
+
+// DecodeChannelHooks decodes the hook policy a V2 channel account commits,
+// failing closed on anything the program would not have written: a wrong
+// length or ABI version byte, an active callback guard, out-of-bounds or
+// noncanonical slots, a policy the program refuses, and a commitment that is
+// not the SHA-256 of the fixed layout.
+func DecodeChannelHooks(data []byte, programID solana.PublicKey) (ChannelHooks, error) {
+	if len(data) != ChannelAccountV2Size {
+		return ChannelHooks{}, fmt.Errorf("payment-channel ABI: invalid V2 channel length %d", len(data))
+	}
+	if data[1] != ChannelVersion2 {
+		return ChannelHooks{}, fmt.Errorf("payment-channel ABI: channel account is ABI version %d, want 2", data[1])
+	}
+	if data[guardOffset] != 0 {
+		return ChannelHooks{}, fmt.Errorf("payment-channel ABI: channel callback guard is active")
+	}
+	var slots [hookSlotCount]*HookDescriptor
+	for index := range slots {
+		start := hookSlotsOffset + index*HookDescriptorSize
+		slot, err := decodeHookSlot(data[start : start+HookDescriptorSize])
+		if err != nil {
+			return ChannelHooks{}, err
+		}
+		slots[index] = slot
+	}
+	hooks := ChannelHooks{PreFund: slots[0], PostFund: slots[1], PreDistribute: slots[2], PostDistribute: slots[3]}
+	if err := hooks.ValidateForProgram(programID); err != nil {
+		return ChannelHooks{}, err
+	}
+	hash, err := hooks.ConfigHash()
+	if err != nil {
+		return ChannelHooks{}, err
+	}
+	if hash != [32]byte(data[configHashOffset:hookSlotsOffset]) {
+		return ChannelHooks{}, fmt.Errorf("payment-channel ABI: hook configuration hash mismatch")
+	}
+	return hooks, nil
+}
+
+// decodeHookSlot decodes one fixed hook slot; nil is a disabled slot, which
+// must be all zero.
+func decodeHookSlot(raw []byte) (*HookDescriptor, error) {
+	if len(raw) != HookDescriptorSize {
+		return nil, fmt.Errorf("payment-channel ABI: hook slot is %d bytes", len(raw))
+	}
+	var program solana.PublicKey
+	copy(program[:], raw[:hookEntrypointOffset])
+	if program.IsZero() {
+		if !allZero(raw) {
+			return nil, fmt.Errorf("payment-channel ABI: disabled hook has nonzero payload")
+		}
+		return nil, nil
+	}
+	count, length := int(raw[hookCountOffset]), int(raw[hookCountOffset+1])
+	if count > MaxHookAccounts || length > MaxHookStaticData {
+		return nil, fmt.Errorf("payment-channel ABI: invalid hook bounds")
+	}
+	if !allZero(raw[hookStaticOffset+length:hookAccountsOffset]) || !allZero(raw[hookAccountsOffset+count*hookAccountSize:]) {
+		return nil, fmt.Errorf("payment-channel ABI: noncanonical hook padding")
+	}
+	hook := &HookDescriptor{ProgramID: program.String(), StaticData: append(HookBytes{}, raw[hookStaticOffset:hookStaticOffset+length]...)}
+	copy(hook.Entrypoint[:], raw[hookEntrypointOffset:hookCountOffset])
+	for index := 0; index < count; index++ {
+		offset := hookAccountsOffset + index*hookAccountSize
+		writable := raw[offset+32]
+		if writable > 1 {
+			return nil, fmt.Errorf("payment-channel ABI: invalid hook writable flag")
+		}
+		var address solana.PublicKey
+		copy(address[:], raw[offset:offset+32])
+		hook.Accounts = append(hook.Accounts, HookAccount{Address: address.String(), Writable: writable == 1})
+	}
+	return hook, nil
+}
+
+// SameHooks reports whether two hook policies commit the same fixed layout
+// (the representation the program hashes), whatever their JSON spelling.
+func SameHooks(a, b ChannelHooks) (bool, error) {
+	left, err := a.EncodeFixed()
+	if err != nil {
+		return false, err
+	}
+	right, err := b.EncodeFixed()
+	if err != nil {
+		return false, err
+	}
+	return left == right, nil
+}
+
+func allZero(data []byte) bool {
+	for _, value := range data {
+		if value != 0 {
+			return false
+		}
+	}
+	return true
+}

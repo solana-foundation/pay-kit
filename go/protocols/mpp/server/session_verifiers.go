@@ -26,11 +26,9 @@ const (
 	// channelAccountDiscriminator is the IDL's explicit channel account
 	// discriminator.
 	channelAccountDiscriminator = 1
-	// channelAccountV1SizeBytes and channelAccountV2SizeBytes are the V1
-	// account and the hooked V2 account sizes; V2 opens with the same
-	// 256-byte base layout.
-	channelAccountV1SizeBytes = 256
-	channelAccountV2SizeBytes = 1121
+	// channelAccountV1SizeBytes is the V1 account, also the base layout a
+	// hooked V2 account opens with.
+	channelAccountV1SizeBytes = paymentchannels.ChannelAccountV1Size
 	// confirmationTimeout bounds how long a verifier waits for a broadcast.
 	confirmationTimeout = 30 * time.Second
 )
@@ -51,7 +49,7 @@ func NewOpenTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Sess
 			return err
 		}
 		broadcastErr := broadcastAndConfirm(ctx, rpcClient, tx.Wire(), "open")
-		channel, err := readChannelAccount(ctx, rpcClient, payload.ChannelID, validated.Params.ProgramID, 0, server.channelAccountSize())
+		channel, err := server.readChannelAccount(ctx, rpcClient, payload.ChannelID, validated.Params.ProgramID, 0)
 		if err == nil {
 			err = matchOpenedChannel(channel, validated.Params, server.distributionHash())
 		}
@@ -85,7 +83,7 @@ func NewTopUpTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Ses
 		if err != nil {
 			return err
 		}
-		channel, err := readChannelAccount(ctx, rpcClient, payload.ChannelID, server.channelProgram(), status.Slot, server.channelAccountSize())
+		channel, err := server.readChannelAccount(ctx, rpcClient, payload.ChannelID, server.channelProgram(), status.Slot)
 		if err != nil {
 			return err
 		}
@@ -133,20 +131,21 @@ func waitForStatus(ctx context.Context, rpcClient solanatx.RPCClient, signature 
 	}
 }
 
-func (s *SessionServer) channelAccountSize() int {
-	if s.config.ChannelVersion != nil && *s.config.ChannelVersion == paymentchannels.ChannelVersion2 {
-		return channelAccountV2SizeBytes
-	}
-	return channelAccountV1SizeBytes
-}
-
 func (s *SessionServer) distributionHash() [32]byte {
 	return sessionDistributionHash(s.config.Splits)
 }
 
 // readChannelAccount reads and decodes the channel account owned by
-// programID, from a node at or past minSlot.
-func readChannelAccount(ctx context.Context, rpcClient solanatx.RPCClient, channelID string, programID solana.PublicKey, minSlot uint64, size int) (pcgen.Channel, error) {
+// programID, from a node at or past minSlot, in the configured channel
+// profile: a hooked V2 account must also commit exactly the configured hook
+// policy with an idle guard. A client can pre-open the challenged address
+// with another policy; the challenged open then fails to broadcast while
+// the existing account matches every V1 field.
+func (s *SessionServer) readChannelAccount(ctx context.Context, rpcClient solanatx.RPCClient, channelID string, programID solana.PublicKey, minSlot uint64) (pcgen.Channel, error) {
+	deployment, err := s.deployment()
+	if err != nil {
+		return pcgen.Channel{}, err
+	}
 	address, err := solana.PublicKeyFromBase58(channelID)
 	if err != nil {
 		return pcgen.Channel{}, fmt.Errorf("invalid channel address: %w", err)
@@ -166,8 +165,8 @@ func readChannelAccount(ctx context.Context, rpcClient solanatx.RPCClient, chann
 		return pcgen.Channel{}, fmt.Errorf("confirmed channel account has invalid program ownership")
 	}
 	data := info.Value.Data.GetBinary()
-	if len(data) != size {
-		return pcgen.Channel{}, fmt.Errorf("confirmed channel account has unexpected size %d", len(data))
+	if err := checkChannelProfile(data, deployment, s.config.ChannelHooks); err != nil {
+		return pcgen.Channel{}, err
 	}
 	var channel pcgen.Channel
 	if err := channel.UnmarshalWithDecoder(bin.NewBorshDecoder(data[:channelAccountV1SizeBytes])); err != nil {
@@ -180,6 +179,33 @@ func readChannelAccount(ctx context.Context, rpcClient solanatx.RPCClient, chann
 		return pcgen.Channel{}, fmt.Errorf("channel is not open after transaction confirmation")
 	}
 	return channel, nil
+}
+
+// checkChannelProfile requires the account bytes to be the configured
+// profile: the V1 size and version byte, or a V2 account committing exactly
+// the configured hooks. Account bytes never select the ABI.
+func checkChannelProfile(data []byte, deployment paymentchannels.Deployment, hooks *paymentchannels.ChannelHooks) error {
+	if deployment.Version() != paymentchannels.ChannelVersion2 {
+		if len(data) != channelAccountV1SizeBytes || data[1] != paymentchannels.ChannelVersion1 {
+			return fmt.Errorf("confirmed channel account is not a V1 channel (%d bytes)", len(data))
+		}
+		return nil
+	}
+	if hooks == nil {
+		return fmt.Errorf("invalid session config: channelVersion 2 requires channelHooks")
+	}
+	committed, err := paymentchannels.DecodeChannelHooks(data, deployment.ProgramID())
+	if err != nil {
+		return fmt.Errorf("confirmed channel account: %w", err)
+	}
+	same, err := paymentchannels.SameHooks(committed, *hooks)
+	if err != nil {
+		return err
+	}
+	if !same {
+		return fmt.Errorf("confirmed channel hooks do not match the advertised policy")
+	}
+	return nil
 }
 
 // matchOpenedChannel requires the confirmed account to be exactly the open

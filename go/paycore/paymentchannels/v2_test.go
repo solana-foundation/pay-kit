@@ -164,3 +164,68 @@ func TestBuildDistributeWithHooksAppendsTheDistributionBundle(t *testing.T) {
 		t.Fatalf("fund-phase bundle = %d accounts, %v; want the preFund bundle of 4", len(fund), err)
 	}
 }
+
+// v2Account is the account the program writes for hooks: a V2 base prefix,
+// an idle guard, the commitment and the fixed slots.
+func v2Account(t *testing.T, hooks ChannelHooks) []byte {
+	t.Helper()
+	data := make([]byte, ChannelAccountV2Size)
+	data[0], data[1] = 1, ChannelVersion2
+	hash, err := hooks.ConfigHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixed, err := hooks.EncodeFixed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(data[configHashOffset:], hash[:])
+	copy(data[hookSlotsOffset:], fixed[:])
+	return data
+}
+
+func TestDecodeChannelHooksRoundTripsTheCommittedPolicy(t *testing.T) {
+	program := solana.MustPublicKeyFromBase58(ProgramID)
+	hooks := testHooks(t)
+	decoded, err := DecodeChannelHooks(v2Account(t, hooks), program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same, err := SameHooks(decoded, hooks); err != nil || !same {
+		t.Fatalf("decoded %+v, want the committed policy (%v)", decoded, err)
+	}
+	other := testHooks(t)
+	other.PostDistribute.Entrypoint[0] ^= 1
+	if same, _ := SameHooks(decoded, other); same {
+		t.Fatal("a different entrypoint compared equal")
+	}
+	empty, err := DecodeChannelHooks(v2Account(t, ChannelHooks{}), program)
+	if err != nil || !empty.IsEmpty() {
+		t.Fatalf("empty policy: %+v %v", empty, err)
+	}
+}
+
+func TestDecodeChannelHooksFailsClosed(t *testing.T) {
+	program := solana.MustPublicKeyFromBase58(ProgramID)
+	preFund := hookSlotsOffset
+	cases := []struct {
+		name   string
+		mutate func([]byte) []byte
+	}{
+		{"V1 length", func(d []byte) []byte { return d[:ChannelAccountV1Size] }},
+		{"one byte long", func(d []byte) []byte { return append(d, 0) }},
+		{"V1 version byte", func(d []byte) []byte { d[1] = ChannelVersion1; return d }},
+		{"active guard", func(d []byte) []byte { d[guardOffset] = 1; return d }},
+		{"commitment mismatch", func(d []byte) []byte { d[configHashOffset] ^= 1; return d }},
+		{"account count over bound", func(d []byte) []byte { d[preFund+hookCountOffset] = MaxHookAccounts + 1; return d }},
+		{"static padding", func(d []byte) []byte { d[preFund+hookAccountsOffset-1] = 1; return d }},
+		{"account padding", func(d []byte) []byte { d[preFund+HookDescriptorSize-1] = 1; return d }},
+		{"writable flag", func(d []byte) []byte { d[preFund+hookAccountsOffset+32] = 2; return d }},
+		{"disabled slot payload", func(d []byte) []byte { d[hookSlotsOffset+HookDescriptorSize+40] = 1; return d }},
+	}
+	for _, tc := range cases {
+		if _, err := DecodeChannelHooks(tc.mutate(v2Account(t, testHooks(t))), program); err == nil {
+			t.Errorf("%s: accepted", tc.name)
+		}
+	}
+}

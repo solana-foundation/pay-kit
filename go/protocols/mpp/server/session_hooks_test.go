@@ -3,11 +3,16 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	solana "github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
+
+	"github.com/solana-foundation/pay-kit/go/internal/testutil"
 
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
+	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 	pcgen "github.com/solana-foundation/pay-kit/go/protocols/programs/paymentchannels"
 )
 
@@ -80,5 +85,91 @@ func TestSettlementOfAHookedChannelDistributesWithHooks(t *testing.T) {
 				t.Fatalf("%s: distribution hook account %d missing", tc.name, i)
 			}
 		}
+	}
+}
+
+// hookedOpen is the fixture's valid open on a hooked V2 server.
+func (fx *sessionFixture) hookedOpen(t *testing.T) (intents.OpenPayload, paymentchannels.OpenChannelParams) {
+	t.Helper()
+	params := fx.openParams(t, 1000)
+	instruction, err := paymentchannels.BuildOpenWithHooksInstruction(params, *fx.config.ChannelHooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := fx.signedTx(t, params.RentPayer, []solana.Instruction{instruction}, fx.payer)
+	return fx.openPayload(t, params, tx), params
+}
+
+// confirmedV2Channel is the 1121-byte account the program writes for a
+// hooked open of params committing hooks, with mutate applied to the bytes.
+func confirmedV2Channel(t *testing.T, params paymentchannels.OpenChannelParams, distribution [32]byte, hooks paymentchannels.ChannelHooks, mutate func([]byte)) *rpc.Account {
+	t.Helper()
+	base := confirmedChannel(t, params, distribution, func(c *pcgen.Channel, _ *rpc.Account) {
+		c.Version = paymentchannels.ChannelVersion2
+	})
+	data := make([]byte, paymentchannels.ChannelAccountV2Size)
+	copy(data, base.Data.GetBinary())
+	hash, err := hooks.ConfigHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixed, err := hooks.EncodeFixed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// guard (idle) and operation sequence stay zero.
+	copy(data[paymentchannels.ChannelAccountV1Size+9:], hash[:])
+	copy(data[paymentchannels.ChannelAccountV1Size+41:], fixed[:])
+	if mutate != nil {
+		mutate(data)
+	}
+	base.Data = rpc.DataBytesOrJSONFromBytes(data)
+	return base
+}
+
+// TestOpenVerifierRequiresTheCommittedHooks: a client can pre-open the
+// challenged channel address with another hook policy; the challenged open
+// then fails to broadcast, and the existing account matches every V1 field.
+// The verifier must credit only an account committing exactly the
+// advertised hooks, with an idle guard and the V2 version byte.
+func TestOpenVerifierRequiresTheCommittedHooks(t *testing.T) {
+	foreign := fixtureHooks(t)
+	foreign.PostDistribute.Entrypoint[0] ^= 1
+	unhooked := paymentchannels.ChannelHooks{}
+	cases := []struct {
+		name    string
+		hooks   *paymentchannels.ChannelHooks // nil: the advertised policy
+		mutate  func([]byte)
+		sendErr error
+		want    string // "" accepts
+	}{
+		{name: "advertised hooks"},
+		{name: "advertised hooks, lost send", sendErr: errors.New("connection reset")},
+		{name: "pre-opened with other hooks", hooks: foreign, sendErr: errors.New("already in use"),
+			want: "hooks do not match"},
+		{name: "other hooks", hooks: foreign, want: "hooks do not match"},
+		{name: "no hooks", hooks: &unhooked, want: "hooks do not match"},
+		{name: "active guard", mutate: func(d []byte) { d[paymentchannels.ChannelAccountV1Size] = 1 }, want: "guard"},
+		{name: "V1 version byte", mutate: func(d []byte) { d[1] = paymentchannels.ChannelVersion1 }, want: "version"},
+	}
+	for _, tc := range cases {
+		fx := newSessionFixture(t, func(fx *sessionFixture) { fx.hooked(t) })
+		payload, params := fx.hookedOpen(t)
+		server := fx.server()
+		committed := *fx.config.ChannelHooks
+		if tc.hooks != nil {
+			committed = *tc.hooks
+		}
+		fake := testutil.NewFakeRPC()
+		fake.SendErr = tc.sendErr
+		fake.Accounts[payload.ChannelID] = confirmedV2Channel(t, params, server.distributionHash(), committed, tc.mutate)
+		err := NewOpenTxVerifier(server, fake)(context.Background(), &payload, fx.context())
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			continue
+		}
+		requireRejected(t, tc.name, err, tc.want)
 	}
 }
