@@ -194,3 +194,240 @@ describe('x402wtf credit provider', () => {
         expect(x402wtfLedgerNextNonce(data)).toBeUndefined();
     });
 });
+
+import { session } from '../server/Session.js';
+import {
+    isX402WtfCreditChannel,
+    x402wtfCancelUnfundedInstruction,
+    x402wtfDepositInstruction,
+} from '../shared/x402wtf.js';
+import type { ChannelHooks, HookDescriptor } from '../shared/channel-hooks.js';
+
+const DEVNET_USDC = USDC.devnet!;
+
+function sessionParams(overrides: Record<string, unknown>) {
+    return {
+        amount: 100n,
+        currency: 'USDC',
+        network: 'devnet',
+        recipient: PAYEE,
+        rpc: {} as never,
+        signer: { signTransactions: async () => [] } as never,
+        ...overrides,
+    } as never;
+}
+
+type MutableDescriptor = {
+    accounts?: { address: string; writable: boolean }[];
+    entrypoint: number[];
+    programId: string;
+    staticData?: number[];
+};
+type MutableHooks = {
+    postDistribute?: MutableDescriptor;
+    postFund?: MutableDescriptor;
+    preDistribute?: MutableDescriptor;
+    preFund?: MutableDescriptor;
+};
+
+function cloneHooks(hooks: ChannelHooks): MutableHooks {
+    return structuredClone(hooks) as MutableHooks;
+}
+
+describe('x402wtf hook descriptors', () => {
+    test('synchronous derivation matches the async hooks builder', async () => {
+        for (const [owner, mint] of [
+            [OWNER, MINT],
+            [OWNER, DEVNET_USDC],
+            [ISSUER, DEVNET_USDC],
+            [PAYEE, MINT],
+        ] as const) {
+            const hooks = await x402wtfHooks(X402WTF_DEVNET_PROGRAM_ID, owner, mint);
+            expect(isX402WtfCreditChannel(hooks, X402WTF_DEVNET_PROGRAM_ID, owner, mint)).toBe(true);
+        }
+        const hooks = await x402wtfHooks(X402WTF_DEVNET_PROGRAM_ID, OWNER, MINT);
+        expect(isX402WtfCreditChannel(hooks, X402WTF_DEVNET_PROGRAM_ID, ISSUER, MINT)).toBe(false);
+    });
+
+    test('session accepts the exact pinned hooks for creditOwner', async () => {
+        const hooks = await x402wtfHooks(X402WTF_DEVNET_PROGRAM_ID, OWNER, DEVNET_USDC);
+        expect(() =>
+            session(
+                sessionParams({
+                    channelHooks: hooks,
+                    channelProgram: X402WTF_CHANNEL_PROGRAM_ID,
+                    channelVersion: 2,
+                    creditIssuer: ISSUER,
+                    creditOwner: OWNER,
+                    creditProvider: 'x402wtf',
+                }),
+            ),
+        ).not.toThrow();
+    });
+
+    test('session rejects broken refund or funding hooks', async () => {
+        const good = await x402wtfHooks(X402WTF_DEVNET_PROGRAM_ID, OWNER, DEVNET_USDC);
+        const other = await x402wtfHooks(X402WTF_DEVNET_PROGRAM_ID, ISSUER, DEVNET_USDC);
+        const mutations: Record<
+            string,
+            (hooks: MutableHooks & { postDistribute: MutableDescriptor; preFund: MutableDescriptor }) => void
+        > = {
+            'empty postDistribute.accounts': hooks => {
+                hooks.postDistribute.accounts = [];
+            },
+            'missing postDistribute.accounts': hooks => {
+                delete hooks.postDistribute.accounts;
+            },
+            'missing postDistribute': hooks => {
+                delete (hooks as MutableHooks).postDistribute;
+            },
+            'reordered postDistribute.accounts': hooks => {
+                const accounts = hooks.postDistribute.accounts!;
+                [accounts[1], accounts[2]] = [accounts[2]!, accounts[1]!];
+            },
+            'readonly ledger vault in postDistribute': hooks => {
+                hooks.postDistribute.accounts![1] = { ...hooks.postDistribute.accounts![1]!, writable: false };
+            },
+            'writable Token program in postDistribute': hooks => {
+                hooks.postDistribute.accounts![3] = { ...hooks.postDistribute.accounts![3]!, writable: true };
+            },
+            'wrong owner ATA in postDistribute': hooks => {
+                hooks.postDistribute.accounts![2] = other.postDistribute!.accounts![2]!;
+            },
+            'wrong ledger in preFund': hooks => {
+                hooks.preFund.accounts![0] = other.preFund!.accounts![0]!;
+            },
+            'reordered preFund.accounts': hooks => {
+                const accounts = hooks.preFund.accounts!;
+                [accounts[0], accounts[1]] = [accounts[1]!, accounts[0]!];
+            },
+            'readonly owner ATA in preFund': hooks => {
+                hooks.preFund.accounts![2] = { ...hooks.preFund.accounts![2]!, writable: false };
+            },
+            'unexpected postDistribute staticData': hooks => {
+                hooks.postDistribute.staticData = [1];
+            },
+            'unexpected preFund staticData': hooks => {
+                hooks.preFund.staticData = [0];
+            },
+            'wrong postDistribute entrypoint': hooks => {
+                hooks.postDistribute.entrypoint = [...'musebook'].map(char => char.charCodeAt(0));
+            },
+            'extra postFund slot': hooks => {
+                hooks.postFund = hooks.preFund;
+            },
+        };
+        for (const [name, mutate] of Object.entries(mutations)) {
+            const hooks = cloneHooks(good) as MutableHooks & {
+                postDistribute: MutableDescriptor;
+                preFund: MutableDescriptor;
+            };
+            mutate(hooks);
+            expect(isX402WtfCreditChannel(hooks, X402WTF_DEVNET_PROGRAM_ID, OWNER, DEVNET_USDC), name).toBe(false);
+            expect(
+                () =>
+                    session(
+                        sessionParams({
+                            channelHooks: hooks,
+                            channelProgram: X402WTF_CHANNEL_PROGRAM_ID,
+                            channelVersion: 2,
+                            creditIssuer: ISSUER,
+                            creditOwner: OWNER,
+                            creditProvider: 'x402wtf',
+                        }),
+                    ),
+                name,
+            ).toThrow('x402wtf credits require the pinned preFund and postDistribute hooks');
+        }
+    });
+
+    test('session rejects hooks derived for a different owner, and a missing creditOwner', async () => {
+        const other = await x402wtfHooks(X402WTF_DEVNET_PROGRAM_ID, ISSUER, DEVNET_USDC);
+        const base = {
+            channelHooks: other,
+            channelProgram: X402WTF_CHANNEL_PROGRAM_ID,
+            channelVersion: 2,
+            creditIssuer: ISSUER,
+            creditProvider: 'x402wtf',
+        };
+        expect(() => session(sessionParams({ ...base, creditOwner: OWNER }))).toThrow(
+            'x402wtf credits require the pinned preFund and postDistribute hooks',
+        );
+        expect(() => session(sessionParams(base))).toThrow('x402wtf credits require creditOwner');
+    });
+});
+
+describe('x402wtf u64 encoding', () => {
+    const authorization = {
+        authorizedSigner: SIGNER,
+        cap: 5n,
+        distributionHash: new Uint8Array(32).fill(5),
+        expiresAtSlot: 11n,
+        nonce: 1n,
+        openSlot: 9n,
+        payee: PAYEE,
+        salt: 7n,
+    };
+    const bad = [-1n, 1n << 64n, -(1n << 70n), (1n << 64n) + 5n];
+
+    test('authorization fields outside the u64 range are rejected', () => {
+        for (const field of ['salt', 'openSlot', 'cap', 'nonce', 'expiresAtSlot'] as const) {
+            for (const value of bad) {
+                expect(
+                    () => encodeX402WtfAuthorization({ ...authorization, [field]: value }),
+                    `${field}=${value}`,
+                ).toThrow(RangeError);
+            }
+        }
+        const max = encodeX402WtfAuthorization({ ...authorization, cap: (1n << 64n) - 1n });
+        expect(new DataView(max.buffer).getBigUint64(112, true)).toBe((1n << 64n) - 1n);
+        expect(
+            new DataView(encodeX402WtfAuthorization({ ...authorization, cap: 0n }).buffer).getBigUint64(112, true),
+        ).toBe(0n);
+    });
+
+    test('approve cap and deposit amount outside the u64 range are rejected', async () => {
+        for (const value of bad) {
+            await expect(
+                x402wtfApproveInstruction({
+                    cap: value,
+                    mint: MINT,
+                    owner: OWNER,
+                    programId: X402WTF_DEVNET_PROGRAM_ID,
+                }),
+            ).rejects.toThrow('value outside u64 range');
+            await expect(
+                x402wtfDepositInstruction({
+                    amount: value,
+                    mint: MINT,
+                    owner: OWNER,
+                    programId: X402WTF_DEVNET_PROGRAM_ID,
+                }),
+            ).rejects.toThrow('value outside u64 range');
+            await expect(
+                x402wtfAuthorizeInstruction({
+                    authorization: { ...authorization, cap: value },
+                    channelProgramId: X402WTF_CHANNEL_PROGRAM_ID,
+                    issuer: ISSUER,
+                    mint: MINT,
+                    owner: OWNER,
+                    programId: X402WTF_DEVNET_PROGRAM_ID,
+                }),
+            ).rejects.toThrow(RangeError);
+        }
+        const deposit = await x402wtfDepositInstruction({
+            amount: 7n,
+            mint: MINT,
+            owner: OWNER,
+            programId: X402WTF_DEVNET_PROGRAM_ID,
+        });
+        expect(hex(deposit.data!)).toBe('010700000000000000');
+        const cancel = await x402wtfCancelUnfundedInstruction({
+            issuer: ISSUER,
+            mint: MINT,
+            owner: OWNER,
+            programId: X402WTF_DEVNET_PROGRAM_ID,
+        });
+        expect(cancel.data).toEqual(new Uint8Array([3]));
+    });
+});

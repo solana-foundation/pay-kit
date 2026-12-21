@@ -42,6 +42,7 @@ import type {
 import { encodeVoucherMessageLoose, normalizeSignedVoucher, verifyVoucherSignature } from '../shared/voucher.js';
 import {
     type CreditProvider,
+    isX402WtfCreditChannel,
     validateCreditProviderForIntent,
     X402WTF_CHANNEL_PROGRAM_ID,
     X402WTF_DEVNET_PROGRAM_ID,
@@ -472,16 +473,19 @@ function resolveSessionConfig(parameters: session.Parameters): ResolvedSessionCo
         if (deployment.channelVersion !== 2 || deployment.programAddress !== X402WTF_CHANNEL_PROGRAM_ID) {
             throw new Error('x402wtf credits require the pinned V2 channel program');
         }
-        const pre = deployment.channelHooks?.preFund;
-        const post = deployment.channelHooks?.postDistribute;
+        if (!parameters.creditOwner) {
+            throw new Error('x402wtf credits require creditOwner');
+        }
+        // Both descriptors must be exactly the provider's hooks for this
+        // owner and mint (accounts, writable flags and static data
+        // included), as Rust `check_credit_provider` requires.
         if (
-            !pre ||
-            !post ||
-            deployment.channelHooks?.postFund !== undefined ||
-            deployment.channelHooks?.preDistribute !== undefined ||
-            pre.programId !== X402WTF_DEVNET_PROGRAM_ID ||
-            post.programId !== pre.programId ||
-            pre.entrypoint.join() !== post.entrypoint.join()
+            !isX402WtfCreditChannel(
+                deployment.channelHooks,
+                X402WTF_DEVNET_PROGRAM_ID,
+                parameters.creditOwner,
+                resolvedMint,
+            )
         ) {
             throw new Error('x402wtf credits require the pinned preFund and postDistribute hooks');
         }
@@ -2205,6 +2209,12 @@ export declare namespace session {
         readonly channelVersion?: ChannelVersion;
         /** Issuer that co-signs the credit `authorize` instruction. */
         readonly creditIssuer?: string;
+        /**
+         * Owner whose x402wtf ledger funds the channels. Required with
+         * `creditProvider: 'x402wtf'`; the advertised hooks must be exactly
+         * `x402wtfHooks(programId, creditOwner, mint)`.
+         */
+        readonly creditOwner?: string;
         /**
          * Credit provider whose hooks fund every channel. `x402wtf` is
          * devnet-only and requires `channelVersion: 2`, the pinned V2
