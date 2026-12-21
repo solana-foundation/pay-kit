@@ -131,6 +131,18 @@ type PaymentChannelOpen struct {
 	TokenProgram       solana.PublicKey
 	// Deployment is the program and ABI version the channel lives under.
 	Deployment paymentchannels.Deployment
+	// Hooks is the hook policy a V2 channel commits; nil for V1.
+	Hooks *paymentchannels.ChannelHooks
+}
+
+// openInstruction is the open for the channel's ABI: the V1 open, or the
+// hooked V2 open committing Hooks.
+func (o PaymentChannelOpen) openInstruction(rentPayer solana.PublicKey) (solana.Instruction, error) {
+	params := o.openChannelParams(rentPayer)
+	if o.Deployment.Version() == paymentchannels.ChannelVersion2 {
+		return paymentchannels.BuildOpenWithHooksInstruction(params, *o.Hooks)
+	}
+	return paymentchannels.BuildOpenInstruction(params)
 }
 
 // openChannelParams is the instruction input with rentPayer pinned to the
@@ -190,14 +202,21 @@ func (o PaymentChannelOpen) BuildTopUpTransaction(
 	if !payer.PublicKey().Equals(o.Payer) {
 		return "", fmt.Errorf("top-up signer %s is not the channel payer %s", payer.PublicKey(), o.Payer)
 	}
-	ix, err := paymentchannels.BuildTopUpInstruction(paymentchannels.TopUpParams{
+	params := paymentchannels.TopUpParams{
 		Payer:        o.Payer,
 		Channel:      o.ChannelID,
 		Mint:         o.Mint,
 		Amount:       additionalBaseUnits,
 		TokenProgram: o.TokenProgram,
 		ProgramID:    o.Deployment.ProgramID(),
-	})
+	}
+	var ix solana.Instruction
+	var err error
+	if o.Deployment.Version() == paymentchannels.ChannelVersion2 {
+		ix, err = paymentchannels.BuildTopUpWithHooksInstruction(params, *o.Hooks)
+	} else {
+		ix, err = paymentchannels.BuildTopUpInstruction(params)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -229,14 +248,16 @@ func DerivePaymentChannelOpen(
 	if err := ValidateSessionChallenge(request); err != nil {
 		return PaymentChannelOpen{}, err
 	}
-	deployment, err := resolveSessionDeployment(request.MethodDetails)
+	channel, err := resolveSessionDeployment(request.MethodDetails)
 	if err != nil {
 		return PaymentChannelOpen{}, err
 	}
 	if err := checkVoucherAuthority(request.MethodDetails, authorization, authorizedSigner); err != nil {
 		return PaymentChannelOpen{}, err
 	}
-	open := PaymentChannelOpen{Payer: payer, AuthorizedSigner: authorizedSigner, Deployment: deployment}
+	open := PaymentChannelOpen{
+		Payer: payer, AuthorizedSigner: authorizedSigner, Deployment: channel.deployment, Hooks: channel.hooks,
+	}
 	if open.Mint, open.TokenProgram, err = resolveSessionMint(request); err != nil {
 		return PaymentChannelOpen{}, err
 	}
@@ -261,7 +282,7 @@ func DerivePaymentChannelOpen(
 		return PaymentChannelOpen{}, err
 	}
 	open.ChannelID, _, err = paymentchannels.FindChannelPDAForProgram(
-		payer, open.Payee, open.Mint, authorizedSigner, open.Salt, open.OpenSlot, deployment.ProgramID())
+		payer, open.Payee, open.Mint, authorizedSigner, open.Salt, open.OpenSlot, channel.deployment.ProgramID())
 	if err != nil {
 		return PaymentChannelOpen{}, err
 	}
@@ -375,7 +396,7 @@ func buildOpen(
 	if version != intents.TransactionVersionV0 {
 		panic("client: negotiated a transaction version this client does not build")
 	}
-	ix, err := paymentchannels.BuildOpenInstruction(open.openChannelParams(feePayer))
+	ix, err := open.openInstruction(feePayer)
 	if err != nil {
 		return PaymentChannelOpen{}, PaymentChannelOpenTransaction{}, err
 	}

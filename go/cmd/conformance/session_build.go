@@ -28,9 +28,6 @@ type sessionOpenBuildInput struct {
 // runSessionOpenBuild drives input.sessionOpenBuild through the SDK opener.
 func runSessionOpenBuild(vector Vector) RunnerResult {
 	action, err := sessionOpenBuild(vector.Input)
-	if errors.Is(err, client.ErrChannelVersionNotBuildable) {
-		return RunnerResult{ID: vector.ID, Outcome: "unsupported-mode", Error: "unsupported-mode: " + err.Error()}
-	}
 	if err != nil {
 		return RunnerResult{ID: vector.ID, Outcome: "reject", Error: err.Error(), RejectCode: sessionBuildCode(err)}
 	}

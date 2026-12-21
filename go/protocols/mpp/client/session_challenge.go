@@ -5,7 +5,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -26,10 +25,6 @@ const maxMintDecimals uint8 = 9
 // highestBuildableTransactionVersion is the newest message version this
 // client builds; version 1 (SIMD-0385) is not implemented yet.
 const highestBuildableTransactionVersion = intents.TransactionVersionV0
-
-// ErrChannelVersionNotBuildable marks a valid V2 (hooked) channel challenge
-// this client does not open yet. It is not an invalid challenge.
-var ErrChannelVersionNotBuildable = errors.New("V2 hooked payment-channel opens are not built by this client")
 
 // invalidChallenge is a challenge refusal, carrying the structured code
 // callers branch on.
@@ -63,33 +58,46 @@ func ValidateSessionChallenge(request intents.SessionRequest) error {
 	return nil
 }
 
+// channelDeployment is the program, ABI version and (V2) hook policy a
+// challenge's channel lives under.
+type channelDeployment struct {
+	deployment paymentchannels.Deployment
+	// hooks is the committed hook policy of a V2 channel (all slots
+	// disabled when the challenge carries none); nil for V1.
+	hooks *paymentchannels.ChannelHooks
+}
+
 // resolveSessionDeployment binds channelProgram to a known payment-channels
-// deployment and ABI version. Hooks require version 2, version 2 runs on
-// devnet and localnet only, and this client opens version 1 channels only.
-func resolveSessionDeployment(details intents.SessionMethodDetails) (paymentchannels.Deployment, error) {
+// deployment and ABI version. Hooks require version 2, and version 2 runs
+// on devnet and localnet only.
+func resolveSessionDeployment(details intents.SessionMethodDetails) (channelDeployment, error) {
 	program, err := solana.PublicKeyFromBase58(details.ChannelProgram)
 	if err != nil {
-		return paymentchannels.Deployment{}, invalidChallenge("invalid channelProgram %q: %v", details.ChannelProgram, err)
+		return channelDeployment{}, invalidChallenge("invalid channelProgram %q: %v", details.ChannelProgram, err)
 	}
 	deployment, err := paymentchannels.ResolveDeployment(program, details.ChannelVersion)
 	if err != nil {
-		return paymentchannels.Deployment{}, core.WrapError(core.ErrCodeInvalidChallenge, "session challenge channel program", err)
+		return channelDeployment{}, core.WrapError(core.ErrCodeInvalidChallenge, "session challenge channel program", err)
 	}
 	if details.ChannelHooks != nil {
 		if deployment.Version() != paymentchannels.ChannelVersion2 {
-			return paymentchannels.Deployment{}, invalidChallenge("channelHooks requires the V2 channel deployment")
+			return channelDeployment{}, invalidChallenge("channelHooks requires the V2 channel deployment")
 		}
 		if err := details.ChannelHooks.ValidateForProgram(program); err != nil {
-			return paymentchannels.Deployment{}, core.WrapError(core.ErrCodeInvalidChallenge, "session challenge channelHooks", err)
+			return channelDeployment{}, core.WrapError(core.ErrCodeInvalidChallenge, "session challenge channelHooks", err)
 		}
 	}
-	if deployment.Version() == paymentchannels.ChannelVersion2 {
-		if details.Network == string(paycore.NetworkMainnet) {
-			return paymentchannels.Deployment{}, invalidChallenge("V2 channel deployment supports only devnet and localnet")
-		}
-		return paymentchannels.Deployment{}, ErrChannelVersionNotBuildable
+	if deployment.Version() != paymentchannels.ChannelVersion2 {
+		return channelDeployment{deployment: deployment}, nil
 	}
-	return deployment, nil
+	if details.Network == string(paycore.NetworkMainnet) {
+		return channelDeployment{}, invalidChallenge("V2 channel deployment supports only devnet and localnet")
+	}
+	hooks := paymentchannels.ChannelHooks{}
+	if details.ChannelHooks != nil {
+		hooks = *details.ChannelHooks
+	}
+	return channelDeployment{deployment: deployment, hooks: &hooks}, nil
 }
 
 // BlockhashValidator is the RPC surface VerifyOpenBlockhash needs;

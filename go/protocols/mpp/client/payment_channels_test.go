@@ -177,12 +177,37 @@ func TestOpenerRefusesOutOfSpecChallenges(t *testing.T) {
 	}
 }
 
-func TestOpenerDoesNotBuildV2Channels(t *testing.T) {
+func TestOpenerBuildsHookedV2Channels(t *testing.T) {
+	hookProgram := testutil.NewPrivateKey().PublicKey().String()
+	hooks := paymentchannels.ChannelHooks{PreFund: &paymentchannels.HookDescriptor{
+		ProgramID:  hookProgram,
+		Entrypoint: [paymentchannels.HookEntrypointSize]byte{1, 2, 3, 4, 5, 6, 7, 8},
+		Accounts:   []paymentchannels.HookAccount{{Address: testutil.NewPrivateKey().PublicKey().String(), Writable: true}},
+	}}
 	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
 	request.MethodDetails.ChannelVersion = ptr(paymentchannels.ChannelVersion2)
-	_, err := openFor(t, request, testutil.NewPrivateKey(), testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
-	if !errors.Is(err, ErrChannelVersionNotBuildable) || isInvalidChallenge(err) {
-		t.Fatalf("err = %v, want ErrChannelVersionNotBuildable", err)
+	request.MethodDetails.ChannelHooks = &hooks
+	opened, err := openFor(t, request, testutil.NewPrivateKey(), testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
+	if err != nil {
+		t.Fatalf("hooked open: %v", err)
+	}
+	tx, open := decodeOpen(t, opened.Action)
+	if open.Data[0] != paymentchannels.OpenWithHooksDiscriminator {
+		t.Fatalf("discriminator = %d, want openWithHooks", open.Data[0])
+	}
+	// The V1 accounts, then the preFund bundle: target, callback
+	// authority and the one extra account.
+	if len(open.Accounts) != 14+3 || tx.Message.AccountKeys[open.Accounts[14]].String() != hookProgram {
+		t.Fatalf("accounts = %d, want the 14 V1 accounts and the preFund bundle", len(open.Accounts))
+	}
+
+	request.MethodDetails.ChannelVersion = nil
+	if _, err := openFor(t, request, testutil.NewPrivateKey(), testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{}); !isInvalidChallenge(err) {
+		t.Fatalf("hooks without version 2: err = %v, want an invalid challenge", err)
+	}
+	request.MethodDetails.ChannelVersion = ptr(uint8(3))
+	if _, err := openFor(t, request, testutil.NewPrivateKey(), testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{}); !isInvalidChallenge(err) {
+		t.Fatalf("version 3: err = %v, want an invalid challenge", err)
 	}
 }
 

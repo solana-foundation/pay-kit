@@ -127,9 +127,3 @@ ids = [
   "vector/session-open-v1-missing-compute-unit-limit-reject",
   "vector/session-open-v1-priority-fee-over-cap-reject",
 ]
-
-# V2 channel profile (payment-channels#102; mpp-specs-v2).
-
-[[unsupported]]
-reason = "the Go session client refuses to build a V2 hooked open (go/protocols/mpp/client ErrChannelVersionNotBuildable)"
-ids = ["vector/session-v2-build-hooked-open"]
