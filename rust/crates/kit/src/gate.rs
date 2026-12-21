@@ -97,8 +97,10 @@ pub struct PayKitConfig {
     /// Currency symbol or mint address (default `"USDC"`).
     pub currency: String,
     /// Named credit providers accepted alongside currency (default empty).
-    /// Coinflow is recognized but unavailable; selecting it fails construction.
-    /// This policy is separate from advanced payment-channel hook configuration.
+    /// Coinflow is recognized but unavailable. `x402wtf` is available only on
+    /// an MPP v2 hooked session on devnet, not through this gate, so selecting
+    /// either name fails construction. This policy is separate from advanced
+    /// payment-channel hook configuration.
     pub credit_providers: Vec<CreditProvider>,
     /// Token decimals for `currency` (default `6`).
     pub decimals: u8,
@@ -184,6 +186,9 @@ const UPTO_MAX_TIMEOUT_SECONDS: u64 = 300;
 impl PayKit {
     /// Build both protocol handlers from one config.
     pub fn new(config: PayKitConfig) -> Result<Self, PayKitError> {
+        // The gate's charge and x402 handlers do not offer credit sessions.
+        // `x402wtf` stays unavailable here even on devnet; merchants opt in
+        // through `SessionConfig::use_x402wtf_credits`.
         validate_credit_providers(&config.credit_providers).map_err(PayKitError::CreditProvider)?;
 
         // A consumed push signature is only remembered by the store; a
@@ -2171,27 +2176,30 @@ mod tests {
 
     #[test]
     fn credit_provider_selection_fails_before_handler_construction() {
-        for network in ["mainnet", "devnet", "localnet"] {
+        for network in ["mainnet", "devnet", "localnet", "mainnet-beta"] {
             for currency in ["USDC", "USDT", "custom-mint"] {
-                // Deliberately omit recipient/secret: provider policy is checked
-                // before protocol configuration, environment access or RPC.
-                let result = PayKit::new(PayKitConfig {
-                    realm: Some("test-realm".to_string()),
-                    store: Some(Arc::new(crate::mpp::store::MemoryStore::new())),
-                    currency: currency.to_string(),
-                    network: network.to_string(),
-                    credit_providers: vec![CreditProvider::Coinflow],
-                    accepted_currencies: Some(vec!["USDC".to_string(), "USDT".to_string()]),
-                    ..Default::default()
-                });
-                assert!(matches!(
-                    result,
-                    Err(PayKitError::CreditProvider(
-                        CreditProviderError::Unavailable {
-                            provider: CreditProvider::Coinflow,
-                        }
-                    ))
-                ));
+                for provider in [CreditProvider::Coinflow, CreditProvider::X402Wtf] {
+                    // Deliberately omit recipient/secret: provider policy is checked
+                    // before protocol configuration, environment access or RPC.
+                    let result = PayKit::new(PayKitConfig {
+                        realm: Some("test-realm".to_string()),
+                        store: Some(Arc::new(crate::mpp::store::MemoryStore::new())),
+                        currency: currency.to_string(),
+                        network: network.to_string(),
+                        credit_providers: vec![provider],
+                        accepted_currencies: Some(vec!["USDC".to_string(), "USDT".to_string()]),
+                        ..Default::default()
+                    });
+                    assert!(
+                        matches!(
+                            result,
+                            Err(PayKitError::CreditProvider(
+                                CreditProviderError::Unavailable { provider: got }
+                            )) if got == provider
+                        ),
+                        "{network} {currency} {provider}"
+                    );
+                }
             }
         }
     }

@@ -670,6 +670,60 @@ pub fn derive_payment_channel_open(
     })
 }
 
+/// The owner's `[Approve(cap), authorize]` instructions for an `x402wtf`
+/// challenge. They belong in their own transaction, submitted before the
+/// hooked `open`. Fails closed when the challenge is not an x402.wtf devnet
+/// session, the cap is below the deposit, or the issuer is missing.
+pub fn x402wtf_authorization_instructions(
+    details: &crate::mpp::protocol::intents::session::SessionMethodDetails,
+    open: &PaymentChannelOpen,
+    issuer: &Pubkey,
+    terms: crate::core::credit_provider::x402wtf::AuthorizationTerms,
+) -> Result<Vec<solana_instruction::Instruction>> {
+    use crate::core::credit_provider::{x402wtf, CreditProvider};
+    if details.credit_provider != Some(CreditProvider::X402Wtf) {
+        return Err(Error::Other(
+            "challenge is not an x402wtf credit session".into(),
+        ));
+    }
+    let deployment = x402wtf::deployment(&details.network)
+        .ok_or_else(|| Error::Other("x402wtf credits are unavailable on this network".into()))?;
+    if open.program_id != deployment.channel_program()
+        || open.token_program != x402wtf::token_program()
+    {
+        return Err(Error::Other(
+            "x402wtf open does not use the pinned V2 channel and SPL Token".into(),
+        ));
+    }
+    let issuer_address = issuer.to_string();
+    if details.credit_issuer.as_deref() != Some(issuer_address.as_str()) {
+        return Err(Error::Other(
+            "x402wtf authorize issuer does not match the challenge".into(),
+        ));
+    }
+    if terms.cap < open.deposit {
+        return Err(Error::Other(
+            "credit authorization cap is below the deposit".into(),
+        ));
+    }
+    let authorization = deployment.authorization_for_channel(
+        &open.payee,
+        &open.authorized_signer,
+        &open.recipients,
+        open.salt,
+        open.open_slot,
+        terms.cap,
+        terms.nonce,
+        terms.expires_at_slot,
+    );
+    let instructions =
+        deployment.authorization_instructions(&open.payer, &open.mint, issuer, &authorization);
+    debug_assert!(instructions.iter().all(|instruction| {
+        instruction.program_id != crate::core::payment_channels::to_address(&open.program_id)
+    }));
+    Ok(instructions)
+}
+
 pub struct BuildOpenPaymentChannelTransactionParams<'a> {
     pub request: &'a SessionRequest,
     pub signer: &'a dyn TransactionSigner,
@@ -1061,6 +1115,8 @@ mod tests {
                 channel_program: PAYMENT_CHANNELS_PROGRAM_ID.to_string(),
                 channel_version: None,
                 channel_hooks: None,
+                credit_provider: None,
+                credit_issuer: None,
                 channel_id: None,
                 recent_blockhash: Some(test_blockhash().to_string()),
                 recent_slot: Some(42),

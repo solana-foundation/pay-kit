@@ -84,6 +84,13 @@ export interface SessionMethodDetails {
      * `withdrawPayerWithHooks` 13) on the same program.
      */
     readonly channelVersion?: number | undefined;
+    /** Issuer that co-signs `authorize`. Present with `creditProvider`. */
+    readonly creditIssuer?: string | undefined;
+    /**
+     * Credit provider whose hooks fund the channel. `x402wtf` requires the
+     * client to land `[Approve, authorize]` before `OpenWithHooks`.
+     */
+    readonly creditProvider?: 'coinflow' | 'x402wtf' | undefined;
     readonly decimals?: number | undefined;
     readonly distributionSplits?: SessionSplit[] | undefined;
     readonly feePayer?: boolean | undefined;

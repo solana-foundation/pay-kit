@@ -40,6 +40,12 @@ import type {
     SignedVoucher,
 } from '../shared/session-types.js';
 import { encodeVoucherMessageLoose, normalizeSignedVoucher, verifyVoucherSignature } from '../shared/voucher.js';
+import {
+    type CreditProvider,
+    validateCreditProviderForIntent,
+    X402WTF_CHANNEL_PROGRAM_ID,
+    X402WTF_DEVNET_PROGRAM_ID,
+} from '../shared/x402wtf.js';
 import { advertisedTransactionVersions, type TransactionVersion } from '../utils/transaction-versions.js';
 import { coSignBase64Transaction } from '../utils/transactions.js';
 import { createLifecycle, type Lifecycle } from './session/lifecycle.js';
@@ -129,6 +135,8 @@ export function session(parameters: session.Parameters) {
         amount,
         channelHooks,
         channelVersion,
+        creditIssuer,
+        creditProvider,
         distributionSplits,
         feePayer,
         feePayerSigner,
@@ -237,6 +245,7 @@ export function session(parameters: session.Parameters) {
                     ...(challengeVersion === 2
                         ? { channelVersion: 2, ...(challengeHooks ? { channelHooks: challengeHooks } : {}) }
                         : {}),
+                    ...(creditProvider ? { creditProvider, ...(creditIssuer ? { creditIssuer } : {}) } : {}),
                     decimals: resolvedDecimals,
                     ...(distributionSplits?.length ? { distributionSplits: [...distributionSplits] } : {}),
                     ...(feePayer ? { feePayer: true, feePayerKey: feePayerSigner?.address } : {}),
@@ -338,6 +347,10 @@ interface ResolvedSessionConfig {
     readonly channelHooks: ChannelHooks | undefined;
     /** The advertised channel ABI version. */
     readonly channelVersion: ChannelVersion;
+    /** Issuer that co-signs the separate credit `authorize` transaction. */
+    readonly creditIssuer: string | undefined;
+    /** Named credit provider. Absent means a stablecoin-only session. */
+    readonly creditProvider: CreditProvider | undefined;
     /** The configured currency (symbol or mint), as given. */
     readonly currency: string;
     readonly distributionSplits: readonly SessionSplit[] | undefined;
@@ -445,6 +458,37 @@ function resolveSessionConfig(parameters: session.Parameters): ResolvedSessionCo
         throw new Error('decimals must be an integer from 0 to 9');
     }
     const tokenProgram = parameters.tokenProgram ?? defaultTokenProgramForCurrency(currency, network);
+    if (parameters.creditProvider !== undefined) {
+        if (parameters.creditProvider !== 'x402wtf') {
+            throw new Error(`credit provider ${parameters.creditProvider} is unavailable`);
+        }
+        validateCreditProviderForIntent('x402wtf', {
+            currency,
+            intent: 'mpp-v2-session',
+            mint: resolvedMint,
+            network,
+            tokenProgram,
+        });
+        if (deployment.channelVersion !== 2 || deployment.programAddress !== X402WTF_CHANNEL_PROGRAM_ID) {
+            throw new Error('x402wtf credits require the pinned V2 channel program');
+        }
+        const pre = deployment.channelHooks?.preFund;
+        const post = deployment.channelHooks?.postDistribute;
+        if (
+            !pre ||
+            !post ||
+            deployment.channelHooks?.postFund !== undefined ||
+            deployment.channelHooks?.preDistribute !== undefined ||
+            pre.programId !== X402WTF_DEVNET_PROGRAM_ID ||
+            post.programId !== pre.programId ||
+            pre.entrypoint.join() !== post.entrypoint.join()
+        ) {
+            throw new Error('x402wtf credits require the pinned preFund and postDistribute hooks');
+        }
+        if (!parameters.creditIssuer) {
+            throw new Error('x402wtf credits require creditIssuer');
+        }
+    }
     const transactionVersions = advertisedTransactionVersions(parameters.transactionVersions);
     // draft-solana-session-00: a voucher's non-zero expiry must outlast the
     // channel's forced-close grace period, so the operator can still settle
@@ -456,6 +500,8 @@ function resolveSessionConfig(parameters: session.Parameters): ResolvedSessionCo
         amount,
         channelHooks: deployment.channelHooks,
         channelVersion: deployment.channelVersion,
+        creditIssuer: parameters.creditIssuer,
+        creditProvider: parameters.creditProvider,
         currency,
         distributionSplits,
         feePayer,
@@ -2157,6 +2203,15 @@ export declare namespace session {
          * instruction family and is supported on devnet and localnet only.
          */
         readonly channelVersion?: ChannelVersion;
+        /** Issuer that co-signs the credit `authorize` instruction. */
+        readonly creditIssuer?: string;
+        /**
+         * Credit provider whose hooks fund every channel. `x402wtf` is
+         * devnet-only and requires `channelVersion: 2`, the pinned V2
+         * channel program, SPL Token, and hooks from `x402wtfHooks`.
+         * `[Approve, authorize]` stays a separate client transaction.
+         */
+        readonly creditProvider?: CreditProvider;
         /** Currency identifier (e.g. 'USDC' or an SPL mint address). */
         readonly currency: string;
         /** Token decimals (default 6). */

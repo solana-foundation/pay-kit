@@ -183,6 +183,15 @@ pub struct SessionMethodDetails {
     /// Immutable lifecycle callbacks approved when opening a V2 channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_hooks: Option<crate::core::payment_channels_v2::ChannelHooks>,
+    /// Credit provider whose per-payer hooks fund the channel. Absent means
+    /// no credit provider. For `x402wtf` the hooks are the pinned devnet
+    /// `preFund` and `postDistribute` descriptors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_provider: Option<crate::core::credit_provider::CreditProvider>,
+    /// Issuer that co-signs the separate `[Approve, authorize]` transaction.
+    /// Present exactly when `credit_provider` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_issuer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
     /// Base58 blockhash the client MUST use as the open transaction's recent
