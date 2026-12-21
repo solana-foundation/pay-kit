@@ -133,7 +133,9 @@ func (s *Server) broadcastClientTransaction(ctx context.Context, encoded string)
 	cancel()
 	if err := s.awaitConfirmation(ctx, feePayerSignature); err != nil {
 		if sendErr != nil {
-			return solana.Signature{}, fmt.Errorf("broadcast failed: %w (confirmation: %v)", sendErr, err)
+			// Wrap both: a transaction that landed and failed carries its
+			// coded settlement error, which CodeOf must still find.
+			return solana.Signature{}, fmt.Errorf("broadcast failed: %w (confirmation: %w)", sendErr, err)
 		}
 		return solana.Signature{}, err
 	}

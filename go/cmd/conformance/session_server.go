@@ -206,8 +206,11 @@ func sessionUse(ctx context.Context, sdk *server.SessionServer, store server.Cha
 		return nil, err
 	}
 	stored, err := store.GetChannel(ctx, use.ChannelID)
-	if err != nil || stored == nil {
-		return nil, fmt.Errorf("channel missing after use: %v", err)
+	if err != nil {
+		return nil, fmt.Errorf("channel missing after use: %w", err)
+	}
+	if stored == nil {
+		return nil, fmt.Errorf("channel missing after use")
 	}
 	if stored.HighestVoucherSignature == nil || *stored.HighestVoucherSignature != charge.Voucher.Signature ||
 		strconv.FormatUint(stored.Cumulative, 10) != charge.Voucher.Data.CumulativeAmount {

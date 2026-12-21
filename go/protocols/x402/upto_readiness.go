@@ -3,6 +3,7 @@ package x402
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	solana "github.com/gagliardetto/solana-go"
@@ -43,7 +44,7 @@ func ensurePayoutsReady(ctx context.Context, rpcClient solanatx.RPCClient, prepa
 		})
 		problem := ""
 		switch {
-		case err == rpc.ErrNotFound || (err == nil && (info == nil || info.Value == nil)):
+		case errors.Is(err, rpc.ErrNotFound) || (err == nil && (info == nil || info.Value == nil)):
 			problem = "does not exist"
 		case err != nil:
 			return uptoFail(UptoRejectUnavailable, "payout token account read failed: %v", err)

@@ -256,7 +256,7 @@ func batchWire(id string, raw json.RawMessage) (RunnerResult, error) {
 	}
 	shape, err := bs.ParseWireShape(v.Shape)
 	if err != nil {
-		return RunnerResult{}, fmt.Errorf("%w: %v", errUnsupportedBatch, err)
+		return RunnerResult{}, fmt.Errorf("%w: %w", errUnsupportedBatch, err)
 	}
 	if len(v.Value) == 0 {
 		v.Value = json.RawMessage("null")

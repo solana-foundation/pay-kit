@@ -54,7 +54,9 @@ func NewOpenTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Sess
 			err = matchOpenedChannel(channel, validated.Params, server.distributionHash())
 		}
 		if err != nil && broadcastErr != nil {
-			return fmt.Errorf("broadcast open transaction: %w (confirmed channel: %v)", broadcastErr, err)
+			// Wrap both: the broadcast failure is the cause, the channel
+			// read says why it could not be recovered as already landed.
+			return fmt.Errorf("broadcast open transaction: %w (confirmed channel: %w)", broadcastErr, err)
 		}
 		return err
 	}

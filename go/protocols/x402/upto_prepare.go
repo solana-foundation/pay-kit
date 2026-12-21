@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strconv"
 
@@ -73,7 +74,7 @@ func (r UptoRoute) Requirements() (UptoRequirements, error) {
 	}
 	// Advertise nothing when only the default version is accepted, so the
 	// wire shape is unchanged for version-0-only servers.
-	if accepted := r.AcceptedVersions(); !(len(accepted) == 1 && accepted[0] == txv1.V0) {
+	if accepted := r.AcceptedVersions(); len(accepted) != 1 || accepted[0] != txv1.V0 {
 		// []uint8 would marshal as base64: list the versions as integers.
 		numbers := make([]int, len(accepted))
 		for i, v := range accepted {
@@ -286,7 +287,7 @@ func ensureChannelAbsent(ctx context.Context, rpcClient solanatx.RPCClient, chan
 	info, err := rpcClient.GetAccountInfoWithOpts(ctx, channelID, &rpc.GetAccountInfoOpts{
 		Commitment: rpc.CommitmentConfirmed, Encoding: solana.EncodingBase64,
 	})
-	if err == rpc.ErrNotFound || (err == nil && (info == nil || info.Value == nil)) {
+	if errors.Is(err, rpc.ErrNotFound) || (err == nil && (info == nil || info.Value == nil)) {
 		return nil
 	}
 	if err != nil {

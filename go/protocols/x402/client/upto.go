@@ -174,7 +174,7 @@ func resolveLifetime(ctx context.Context, extra x402.UptoExtra, client UptoRPC) 
 	}
 	latest, err := client.GetLatestBlockhash(ctx, rpc.CommitmentConfirmed)
 	if err != nil || latest == nil || latest.Value == nil {
-		return solana.Hash{}, 0, fmt.Errorf("x402 client: getLatestBlockhash: %v", err)
+		return solana.Hash{}, 0, fmt.Errorf("x402 client: getLatestBlockhash: %w", err)
 	}
 	blockhash, slot := latest.Value.Blockhash, latest.Context.Slot
 	if hint != nil {

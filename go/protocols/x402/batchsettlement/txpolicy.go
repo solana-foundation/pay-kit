@@ -218,11 +218,16 @@ func checkMemoData(data []byte, label string, policy memoPolicy) error {
 		return fmt.Errorf("%s transaction memo must be a hex nonce of at least %d bytes", label, MinMemoNonceBytes)
 	}
 	for _, ch := range text {
-		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F') {
+		if !isHexDigit(ch) {
 			return fmt.Errorf("%s transaction memo must be a hex nonce of at least %d bytes", label, MinMemoNonceBytes)
 		}
 	}
 	return nil
+}
+
+// isHexDigit reports whether ch is an ASCII hex digit of either case.
+func isHexDigit(ch rune) bool {
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
 }
 
 // layoutScan walks one transaction's top-level instructions.

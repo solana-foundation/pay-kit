@@ -272,7 +272,7 @@ func (s *Server) Requirements(price string) (Requirements, error) {
 func ParsePayment(header string) (PaymentPayload, error) {
 	raw, err := base64.StdEncoding.Strict().DecodeString(header)
 	if err != nil {
-		return PaymentPayload{}, fmt.Errorf("%w: %v", ErrInvalidPayment, err)
+		return PaymentPayload{}, fmt.Errorf("%w: %w", ErrInvalidPayment, err)
 	}
 	var envelope PaymentPayload
 	if err := json.Unmarshal(raw, &envelope); err != nil {
@@ -280,7 +280,7 @@ func ParsePayment(header string) (PaymentPayload, error) {
 		if errors.As(err, &coded) {
 			return PaymentPayload{}, err
 		}
-		return PaymentPayload{}, fmt.Errorf("%w: %v", ErrInvalidPayment, err)
+		return PaymentPayload{}, fmt.Errorf("%w: %w", ErrInvalidPayment, err)
 	}
 	if envelope.Accepted.Scheme != Scheme {
 		return PaymentPayload{}, fmt.Errorf("%w %q", ErrUnsupportedScheme, envelope.Accepted.Scheme)

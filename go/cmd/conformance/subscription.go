@@ -19,6 +19,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -126,7 +127,8 @@ func runSubscription(vector Vector) RunnerResult {
 		return result
 	}
 	out := RunnerResult{ID: vector.ID, Outcome: "reject", Error: err.Error()}
-	if rejection, ok := err.(*subscriptionRejection); ok {
+	var rejection *subscriptionRejection
+	if errors.As(err, &rejection) {
 		out.RejectCode = rejection.code
 	}
 	return out

@@ -14,6 +14,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -233,7 +234,7 @@ func (s *Session) closeOnIdle(channelID string) {
 		next := current.clone()
 		next.CloseRequestedAt = &now
 		return next, nil
-	}); err != nil && err != errNothingToClose {
+	}); err != nil && !errors.Is(err, errNothingToClose) {
 		log.Printf("[solana-mpp] idle close failed for %s: %v", channelID, err)
 		return
 	}
