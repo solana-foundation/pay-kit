@@ -63,6 +63,11 @@ const (
 	V1MaxSignatures = 12
 	// PacketDataBytes is the legacy / version-0 packet limit.
 	PacketDataBytes = 1232
+	// MaxWireBytes is the largest transaction of any version (the
+	// version-1 limit, over the legacy / version-0 packet). The codec
+	// refuses a larger payload before decoding it, so no untrusted length
+	// sizes an allocation past it; the per-version limit is CheckLimits'.
+	MaxWireBytes = V1MaxTransactionBytes
 	// MaxAccountLocks is the legacy / version-0 account limit.
 	MaxAccountLocks = 64
 	// MaxLoadedAccountsDataSizeBytes is the runtime's loaded-accounts ceiling (64 MiB).

@@ -58,6 +58,11 @@ const (
 )
 
 const (
+	// signatureBytes is one Ed25519 signature; instructionHeadBytes one
+	// version-1 instruction head (program index, account count, data len).
+	signatureBytes       = 64
+	instructionHeadBytes = 4
+
 	v1Prefix             byte = 0x81
 	messageVersionPrefix byte = 0x80
 
@@ -198,6 +203,9 @@ func Decode(raw []byte) (*Transaction, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty transaction")
 	}
+	if len(raw) > MaxWireBytes {
+		return nil, fmt.Errorf("transaction is %d bytes, exceeds the %d-byte maximum of any version", len(raw), MaxWireBytes)
+	}
 	var tx *Transaction
 	var err error
 	if raw[0]&messageVersionPrefix != 0 {
@@ -219,6 +227,11 @@ func Decode(raw []byte) (*Transaction, error) {
 
 // DecodeBase64 decodes a standard-base64 wire transaction through Decode.
 func DecodeBase64(encoded string) (*Transaction, error) {
+	// Refuse before decoding: the decoded buffer is sized by the input.
+	if limit := base64.StdEncoding.EncodedLen(MaxWireBytes); len(encoded) > limit {
+		return nil, fmt.Errorf("base64 transaction is %d characters, exceeds the %d of a %d-byte transaction (the maximum of any version)",
+			len(encoded), limit, MaxWireBytes)
+	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("invalid base64 transaction: %w", err)
@@ -289,6 +302,15 @@ func (r *reader) take(n int) ([]byte, error) {
 	return chunk, nil
 }
 
+// reserve refuses a count of fixed-size items the bytes left cannot hold,
+// before anything is allocated from the count.
+func (r *reader) reserve(count, itemBytes int, what string) error {
+	if count < 0 || itemBytes <= 0 || count > (len(r.raw)-r.offset)/itemBytes {
+		return fmt.Errorf("truncated version-1 message: %s %d exceeds the remaining input", what, count)
+	}
+	return nil
+}
+
 func (r *reader) byte() (uint8, error) {
 	b, err := r.take(1)
 	if err != nil {
@@ -329,12 +351,12 @@ func decodeV1(raw []byte) (*Transaction, error) {
 	}
 	end := r.offset
 	count := int(message.Header.NumRequiredSignatures)
-	if len(raw) != end+64*count {
+	if len(raw)-end != signatureBytes*count {
 		return nil, errors.New("version-1 transaction signature section does not match its required signers")
 	}
 	signatures := make([]solana.Signature, count)
 	for i := range signatures {
-		copy(signatures[i][:], raw[end+64*i:end+64*(i+1)])
+		copy(signatures[i][:], raw[end+signatureBytes*i:end+signatureBytes*(i+1)])
 	}
 	message.signed = raw[:end]
 	return &Transaction{Message: *message, Signatures: signatures, wire: raw}, nil
@@ -374,6 +396,10 @@ func decodeV1Message(r *reader) (*Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := r.reserve(int(numAddresses), solana.PublicKeyLength, "address count"); err != nil {
+		return nil, err
+	}
+	message.AccountKeys = make([]solana.PublicKey, 0, numAddresses)
 	for i := 0; i < int(numAddresses); i++ {
 		key, err := r.take(32)
 		if err != nil {
@@ -424,6 +450,9 @@ func decodeV1Instructions(r *reader, count int) ([]Instruction, error) {
 		program  uint8
 		accounts uint8
 		dataLen  uint16
+	}
+	if err := r.reserve(count, instructionHeadBytes, "instruction count"); err != nil {
+		return nil, err
 	}
 	heads := make([]head, count)
 	for i := range heads {
