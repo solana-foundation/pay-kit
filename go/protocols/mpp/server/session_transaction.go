@@ -143,14 +143,3 @@ func sendSessionTransaction(ctx context.Context, rpcClient solanatx.RPCClient, w
 	_, err := txv1.Send(ctx, rpcClient, wire)
 	return err
 }
-
-// topUpTransactionSignature is the transaction id of a base64 top-up, the
-// dedupe key for exactly-once crediting; "" when undecodable (the verifier
-// refuses those before any state changes).
-func topUpTransactionSignature(encoded string) string {
-	wire, err := txv1.DecodeBase64(encoded)
-	if err != nil || len(wire.Signatures) == 0 {
-		return ""
-	}
-	return wire.Signatures[0].String()
-}

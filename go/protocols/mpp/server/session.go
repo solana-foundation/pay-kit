@@ -576,8 +576,19 @@ func (s *SessionServer) ProcessTopUp(ctx context.Context, payload *intents.TopUp
 	if err != nil {
 		return ChannelState{}, err
 	}
-	signature := topUpTransactionSignature(payload.Transaction)
-	if signature != "" && containsString(state.ProcessedTopUpSignatures, signature) {
+	// The replay key is the id of the transaction that is broadcast. A
+	// sponsored top-up arrives with the sponsor's slot 0 empty, so its id
+	// exists only after the server verifies and co-signs it; keying on the
+	// client's bytes would make every later sponsored top-up a "replay".
+	prepared, err := s.PrepareTopUpTransaction(payload, state, amount)
+	if err != nil {
+		return ChannelState{}, err
+	}
+	if prepared.Tx.Signatures[0].IsZero() {
+		return ChannelState{}, fmt.Errorf("top-up transaction id is missing after co-signing")
+	}
+	signature := prepared.Tx.Signatures[0].String()
+	if containsString(state.ProcessedTopUpSignatures, signature) {
 		return state, nil
 	}
 	if s.config.VerifyTopUpTx == nil {
@@ -595,9 +606,12 @@ func creditTopUp(current *ChannelState, channelID string, amount uint64, signatu
 	if current == nil {
 		return ChannelState{}, fmt.Errorf("channel %s not found", channelID)
 	}
+	if signature == "" {
+		return ChannelState{}, fmt.Errorf("top-up credit requires the transaction id")
+	}
 	// Dedupe inside the atomic mutator: two in-flight submissions of the
 	// same top-up confirm the same landed transaction.
-	if signature != "" && containsString(current.ProcessedTopUpSignatures, signature) {
+	if containsString(current.ProcessedTopUpSignatures, signature) {
 		return current.clone(), nil
 	}
 	if current.Sealed {
@@ -612,9 +626,7 @@ func creditTopUp(current *ChannelState, channelID string, amount uint64, signatu
 	next := current.clone()
 	next.Deposit += amount
 	next.LastActivityAtMs = time.Now().UnixMilli()
-	if signature != "" {
-		next.ProcessedTopUpSignatures = append(next.ProcessedTopUpSignatures, signature)
-	}
+	next.ProcessedTopUpSignatures = append(next.ProcessedTopUpSignatures, signature)
 	return next, nil
 }
 
