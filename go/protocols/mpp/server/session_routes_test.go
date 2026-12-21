@@ -26,6 +26,10 @@ type openedSession struct {
 	challenge core.PaymentChallenge
 	client    *client.ActiveSession
 	channelID string
+	open      client.PaymentChannelOpen
+	payer     solana.PrivateKey
+	params    paymentchannels.OpenChannelParams
+	fake      *testutil.FakeRPC
 }
 
 func newOpenedSession(t *testing.T) openedSession {
@@ -51,15 +55,19 @@ func newOpenedSession(t *testing.T) openedSession {
 		t.Fatalf("open: %v", err)
 	}
 	open := opened.Action.Open
-	fake.Accounts[open.ChannelID] = channelAccount(t, paymentchannels.OpenChannelParams{
+	params := paymentchannels.OpenChannelParams{
 		Payer: payer.PublicKey(), RentPayer: payer.PublicKey(), Payee: solana.MustPublicKeyFromBase58(sessionTestRecipient),
 		Mint: solana.MustPublicKeyFromBase58(paycore.USDCDevnetMint), AuthorizedSigner: sessionKey.PublicKey(),
 		Salt: uint64(open.Salt), OpenSlot: uint64(open.OpenSlot), Deposit: 1000, GracePeriod: open.GracePeriodSeconds,
-	})
+	}
+	fake.Accounts[open.ChannelID] = channelAccount(t, params)
 	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, opened.Action), ""); err != nil {
 		t.Fatalf("verify open: %v", err)
 	}
-	return openedSession{session: session, challenge: challenge, client: opened.Session, channelID: open.ChannelID}
+	return openedSession{
+		session: session, challenge: challenge, client: opened.Session, channelID: open.ChannelID,
+		open: opened.Open, payer: payer, params: params, fake: fake,
+	}
 }
 
 func postJSON(t *testing.T, handler http.HandlerFunc, method string, body string) (int, map[string]any) {
