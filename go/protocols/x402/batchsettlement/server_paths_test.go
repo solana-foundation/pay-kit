@@ -623,3 +623,70 @@ func TestDepositCommitRefusesFailingTransactions(t *testing.T) {
 		t.Fatalf("a deposit that landed and failed: %v", err)
 	}
 }
+
+// A refund closes at the accepted cumulative only while the channel can
+// still be closed onchain and has not settled past it.
+func TestRefundFollowsTheOnchainChannel(t *testing.T) {
+	cases := map[string]func(*pcgen.Channel){
+		"finalized onchain":      func(c *pcgen.Channel) { c.Status = 9 },
+		"settled past the close": func(c *pcgen.Channel) { c.Settlement.Settled = 5000 },
+	}
+	for name, mutate := range cases {
+		o := newOpened(t)
+		o.putChannel(t, mutate)
+		refund, err := BuildRefund(o.w.payer, o.channel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := o.verify(t, refund); codeOf(t, err) != CodeCloseState {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestDepositRefusesAStaleBlockhashOrMissingAccounts(t *testing.T) {
+	ctx := context.Background()
+	deposit := func(w *world) error {
+		requirements := w.requirements()
+		_, payload, err := BuildDeposit(w.payer, requirements, w.terms(requirements), 5000, solana.Hash{}, w.openSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = w.server.VerifyPayment(ctx, w.header(requirements, payload), "0.001")
+		return err
+	}
+	w := newWorld(t, nil)
+	w.rpc.staleBlockhash = true
+	if err := deposit(w); codeOf(t, err) != CodeSettlementSimulation {
+		t.Errorf("stale blockhash: %v", err)
+	}
+	w = newWorld(t, nil)
+	payerToken, err := ata(w.payer.PublicKey(), w.mint, w.tokenPgm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(w.rpc.accounts, payerToken)
+	if err := deposit(w); codeOf(t, err) != CodeSettlementSimulation {
+		t.Errorf("payer token account missing: %v", err)
+	}
+	w = newWorld(t, nil)
+	delete(w.rpc.accounts, w.mint)
+	if err := deposit(w); err == nil {
+		t.Error("a deposit for a missing mint was accepted")
+	}
+}
+
+// A record without its complete deployment binding is completed only from
+// a confirmed channel that matches the payload's channel config.
+func TestBindingCompletionRefusesADriftedOnchainChannel(t *testing.T) {
+	o := newOpened(t)
+	o.record(t, func(r *ChannelRecord) { r.Binding = &ChannelBinding{Scheme: Scheme} })
+	o.putChannel(t, func(c *pcgen.Channel) { c.GracePeriod++ })
+	payload, err := o.channel.VoucherPayload(o.w.payer, o.terms.Amount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.w.server.VerifyAndReservePayment(context.Background(), o.w.header(o.requirements, payload), "0.001"); codeOf(t, err) != CodeChannelState {
+		t.Fatalf("binding completed from a drifted channel: %v", err)
+	}
+}

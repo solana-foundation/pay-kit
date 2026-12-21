@@ -47,6 +47,8 @@ type fakeRPC struct {
 	simulation *rpc.SimulateTransactionResult
 	// failed marks landed signatures whose transaction failed onchain.
 	failed map[solana.Signature]bool
+	// staleBlockhash makes every blockhash read as no longer live.
+	staleBlockhash bool
 }
 
 func (f *fakeRPC) GetAccountInfoWithOpts(_ context.Context, key solana.PublicKey, _ *rpc.GetAccountInfoOpts) (*rpc.GetAccountInfoResult, error) {
@@ -70,7 +72,7 @@ func (f *fakeRPC) GetLatestBlockhash(context.Context, rpc.CommitmentType) (*rpc.
 }
 
 func (f *fakeRPC) IsBlockhashValid(context.Context, solana.Hash, rpc.CommitmentType) (*rpc.IsValidBlockhashResult, error) {
-	return &rpc.IsValidBlockhashResult{Value: true}, nil
+	return &rpc.IsValidBlockhashResult{Value: !f.staleBlockhash}, nil
 }
 
 func (f *fakeRPC) GetSignatureStatuses(_ context.Context, _ bool, signatures ...solana.Signature) (*rpc.GetSignatureStatusesResult, error) {
