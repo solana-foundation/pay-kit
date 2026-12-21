@@ -426,4 +426,3 @@ func (s *SessionServer) VerifyTopUpPreBroadcast(ctx context.Context, payload *in
 	}
 	return s.PrepareTopUpTransaction(payload, state, amount)
 }
-
