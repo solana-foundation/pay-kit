@@ -165,7 +165,11 @@ that single shape.
 **Fee/protocol interaction is a rule, not a surprise:** a gate with fees and an
 explicit `accept` including x402 fails at boot
 (`ProtocolIncompatibleError`); a gate with fees and inherited `accept`
-silently narrows to MPP. Same rule, every SDK.
+silently narrows to MPP. Same rule, every SDK. The dispatcher picks the
+verifying adapter from that same narrowed list (`accepts?(protocol)`), never
+from the raw `accept`, so a client that ignores the challenge and sends an x402
+credential to a fee gate is answered with a 402, not verified as a single
+transfer to `pay_to` (harness RULINGS X4).
 
 ### Errors
 

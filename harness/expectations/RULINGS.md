@@ -106,6 +106,20 @@ validates the result is a positive integer at construction.
 the info received; it may append additional info but cannot delete or
 overwrite existing info.”
 
+**X4. A server verifies a credential only under an offer it makes for that
+route.** The 402 `accepts` is the “Array of payment requirement objects
+defining acceptable payment methods”, and a credential's `accepted` is the
+“PaymentRequirements object indicating the payment method chosen” from it. A
+server therefore MUST NOT verify a credential for a protocol it would not
+advertise for the route. In pay-kit terms: a gate whose `accept` (explicit or
+inherited) omits a protocol never hands that protocol's credential to its
+adapter, and a gate with fees is verified over x402 only by an SDK whose x402
+verifier checks every split leg; otherwise x402 is dropped from the gate and
+its adapter refuses the gate. The spec leaves dispatch to the server, so this
+is a harness reading. It is middleware selection, not a single-shot verify,
+so no vector expresses it; the SDKs pin it with unit tests (PHP
+`RequirePaymentTest`, Go `middleware_accept_test.go`). Found as PHP #366.
+
 ## x402 exact on SVM
 
 **S1. `extra.feePayer` is required; decimals are not in `extra`.** The scheme
