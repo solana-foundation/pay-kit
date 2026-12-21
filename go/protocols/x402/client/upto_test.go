@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -13,20 +14,28 @@ import (
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	x402 "github.com/solana-foundation/pay-kit/go/protocols/x402"
 )
 
-func TestRandomSalt(t *testing.T) {
-	s1, err := randomSalt()
+func TestSaltForNonce(t *testing.T) {
+	s1, err := saltForNonce("")
 	if err != nil {
-		t.Fatalf("randomSalt: %v", err)
+		t.Fatalf("saltForNonce: %v", err)
 	}
-	s2, err := randomSalt()
+	s2, err := saltForNonce("")
 	if err != nil {
-		t.Fatalf("randomSalt: %v", err)
+		t.Fatalf("saltForNonce: %v", err)
 	}
 	if s1 == s2 {
-		t.Fatal("expected different salts")
+		t.Fatal("expected different random salts")
+	}
+	// A request nonce derives the same salt every time, so a rebuild for the
+	// same request opens the same channel (same derivation as the Rust kit).
+	d1, _ := saltForNonce("request-7")
+	d2, _ := saltForNonce("request-7")
+	if d1 != d2 {
+		t.Fatalf("salt for one nonce differs: %d != %d", d1, d2)
 	}
 }
 
@@ -50,9 +59,14 @@ func uptoRequirementsWithRoles(feePayer, receiverAuthorizer solana.PublicKey) *x
 			ReceiverAuthorizer: receiverAuthorizer.String(),
 			WithdrawDelay:      x402.DefaultUptoWithdrawDelaySeconds,
 			RecentBlockhash:    "4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h",
-			RecentSlot:         "55555",
+			RecentSlot:         slotPtr(55_555),
 		},
 	}
+}
+
+func slotPtr(v uint64) *x402.Slot {
+	slot := x402.Slot(v)
+	return &slot
 }
 
 type testSigner struct{ priv solana.PrivateKey }
@@ -68,7 +82,7 @@ func TestBuildUptoPayload(t *testing.T) {
 	receiverAuthorizer := testutil.NewPrivateKey().PublicKey()
 	signer := testSigner{priv}
 	req := uptoRequirementsWithRoles(feePayer, receiverAuthorizer)
-	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoPayload: %v", err)
 	}
@@ -135,7 +149,7 @@ func TestBuildUptoPayloadUsesCanonicalChannelProgramForChannelID(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirementsWithRoles(feePayer, receiverAuthorizer)
 
-	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoPayload: %v", err)
 	}
@@ -170,8 +184,8 @@ func TestBuildUptoPayloadUsesCanonicalChannelProgramForChannelID(t *testing.T) {
 
 func mustReadOpenSalt(t *testing.T, tx *solana.Transaction) uint64 {
 	t.Helper()
-	if len(tx.Message.Instructions) != 1 {
-		t.Fatalf("instructions = %d, want 1", len(tx.Message.Instructions))
+	if len(tx.Message.Instructions) != 2 {
+		t.Fatalf("instructions = %d, want open + memo", len(tx.Message.Instructions))
 	}
 	if len(tx.Message.Instructions[0].Data) < 9 {
 		t.Fatalf("open instruction data too short: %d", len(tx.Message.Instructions[0].Data))
@@ -191,7 +205,7 @@ func TestBuildUptoPayloadRejectsBadAmount(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Amount = "abc"
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for bad amount")
 	}
@@ -202,7 +216,7 @@ func TestBuildUptoPayloadRejectsBadPayTo(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.PayTo = "not-a-pubkey"
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for bad payTo")
 	}
@@ -213,7 +227,7 @@ func TestBuildUptoPayloadRejectsBadAsset(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Asset = "not-a-pubkey"
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for bad asset")
 	}
@@ -224,7 +238,7 @@ func TestBuildUptoPayloadRejectsBadFeePayer(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Extra.FeePayer = "not-a-pubkey"
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for bad feePayer")
 	}
@@ -235,7 +249,7 @@ func TestBuildUptoPayloadRejectsBadReceiverAuthorizer(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Extra.ReceiverAuthorizer = "not-a-pubkey"
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for bad receiverAuthorizer")
 	}
@@ -246,7 +260,7 @@ func TestBuildUptoPayloadRejectsMissingRecentBlockhash(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Extra.RecentBlockhash = ""
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for missing blockhash")
 	}
@@ -257,7 +271,7 @@ func TestBuildUptoPayloadRejectsBadRecentBlockhash(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Extra.RecentBlockhash = "invalid"
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for bad blockhash")
 	}
@@ -268,7 +282,7 @@ func TestBuildUptoPayloadDefaultsTokenProgram(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Extra.TokenProgram = "" // trigger default
-	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoPayload: %v", err)
 	}
@@ -282,7 +296,7 @@ func TestBuildUptoPayloadRejectsBadTokenProgram(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Extra.TokenProgram = "invalid"
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil {
 		t.Fatal("expected error for bad token program")
 	}
@@ -293,7 +307,7 @@ func TestBuildUptoPayloadRejectsMissingWithdrawDelay(t *testing.T) {
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
 	req.Extra.WithdrawDelay = 0
-	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err == nil || !strings.Contains(err.Error(), "withdrawDelay") {
 		t.Fatalf("expected missing withdrawDelay error, got %v", err)
 	}
@@ -303,7 +317,7 @@ func TestEncodeUptoHeader(t *testing.T) {
 	priv := testutil.NewPrivateKey()
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
-	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoPayload: %v", err)
 	}
@@ -320,7 +334,7 @@ func TestBuildUptoHeader(t *testing.T) {
 	priv := testutil.NewPrivateKey()
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
-	encoded, err := BuildUptoHeader(context.Background(), signer, req, 4102444800, "n-1")
+	encoded, err := BuildUptoHeader(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoHeader: %v", err)
 	}
@@ -416,7 +430,7 @@ func TestParseUptoChallengeValidAfter(t *testing.T) {
 	req := uptoRequirements(priv.PublicKey())
 	va := int64(1000)
 	req.Extra.ValidAfter = &va
-	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1")
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoPayload: %v", err)
 	}
@@ -429,7 +443,7 @@ func TestBuildUptoPayloadAppendsDeclaredMemoAfterOpen(t *testing.T) {
 	signer := testSigner{testutil.NewPrivateKey()}
 	req := uptoRequirementsWithRoles(testutil.NewPrivateKey().PublicKey(), testutil.NewPrivateKey().PublicKey())
 	req.Extra.Memo = "x402-upto:route-a"
-	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "")
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoPayload: %v", err)
 	}
@@ -466,10 +480,10 @@ func TestBuildUptoPayloadAppendsDeclaredMemoAfterOpen(t *testing.T) {
 	}
 }
 
-func TestBuildUptoPayloadWithoutMemoIsBareOpen(t *testing.T) {
+func TestBuildUptoPayloadWithoutMemoCarriesRandomNonceMemo(t *testing.T) {
 	signer := testSigner{testutil.NewPrivateKey()}
 	req := uptoRequirementsWithRoles(testutil.NewPrivateKey().PublicKey(), testutil.NewPrivateKey().PublicKey())
-	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "")
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "", UptoBuildOptions{})
 	if err != nil {
 		t.Fatalf("BuildUptoPayload: %v", err)
 	}
@@ -477,8 +491,15 @@ func TestBuildUptoPayloadWithoutMemoIsBareOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(tx.Message.Instructions) != 1 {
-		t.Fatalf("instructions = %d, want bare open", len(tx.Message.Instructions))
+	// "Clients MUST include a Memo instruction containing either the value
+	// of extra.memo (when present) or a random nonce (at least 16 bytes,
+	// hex-encoded)".
+	if len(tx.Message.Instructions) != 2 {
+		t.Fatalf("instructions = %d, want open + nonce memo", len(tx.Message.Instructions))
+	}
+	nonce := tx.Message.Instructions[1].Data
+	if decoded, err := hex.DecodeString(string(nonce)); err != nil || len(decoded) < 16 {
+		t.Fatalf("memo %q is not a hex nonce of at least 16 bytes", nonce)
 	}
 	raw, _ := json.Marshal(req)
 	if strings.Contains(string(raw), `"memo"`) {
@@ -490,7 +511,49 @@ func TestBuildUptoPayloadRejectsOverlongMemo(t *testing.T) {
 	signer := testSigner{testutil.NewPrivateKey()}
 	req := uptoRequirementsWithRoles(testutil.NewPrivateKey().PublicKey(), testutil.NewPrivateKey().PublicKey())
 	req.Extra.Memo = strings.Repeat("x", x402.MaxUptoOpenMemoBytes+1)
-	if _, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, ""); err == nil {
+	if _, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "", UptoBuildOptions{}); err == nil {
 		t.Fatal("expected an over-long memo to be rejected")
+	}
+}
+
+func TestBuildUptoPayloadNegotiatesTheOpenVersion(t *testing.T) {
+	signer := testSigner{testutil.NewPrivateKey()}
+	req := uptoRequirementsWithRoles(testutil.NewPrivateKey().PublicKey(), testutil.NewPrivateKey().PublicKey())
+	req.Extra.TransactionVersions = json.RawMessage(`[0,1]`)
+	payload, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
+	if err != nil {
+		t.Fatalf("BuildUptoPayload: %v", err)
+	}
+	wire, _ := base64.StdEncoding.DecodeString(payload.OpenTransaction)
+	tx, err := txv1.Decode(wire)
+	if err != nil || tx.Message.Form != txv1.FormV1 {
+		t.Fatalf("want a version-1 open where [0, 1] is advertised: %v", err)
+	}
+	if limit := tx.Message.Config.ComputeUnitLimit; limit == nil || *limit != 400_000 {
+		t.Fatalf("version-1 open budget = %v, want the runtime default capped at 400000", limit)
+	}
+
+	zero := txv1.Version0
+	req.Extra.TransactionVersions = json.RawMessage(`[1]`)
+	_, err = BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{MaxTransactionVersion: &zero})
+	if x402.UptoReasonOf(err) != x402.UptoRejectUnsupportedVersion {
+		t.Fatalf("error = %v, want unsupported version", err)
+	}
+}
+
+func TestBuildUptoPayloadRefusesAnUnusableChallenge(t *testing.T) {
+	signer := testSigner{testutil.NewPrivateKey()}
+	for name, mutate := range map[string]func(*x402.UptoRequirements){
+		"memo over 256 bytes":        func(r *x402.UptoRequirements) { r.Extra.Memo = strings.Repeat("x", 257) },
+		"missing feePayer":           func(r *x402.UptoRequirements) { r.Extra.FeePayer = "" },
+		"missing receiverAuthorizer": func(r *x402.UptoRequirements) { r.Extra.ReceiverAuthorizer = "" },
+		"zero withdrawDelay":         func(r *x402.UptoRequirements) { r.Extra.WithdrawDelay = 0 },
+	} {
+		req := uptoRequirementsWithRoles(testutil.NewPrivateKey().PublicKey(), testutil.NewPrivateKey().PublicKey())
+		mutate(req)
+		_, err := BuildUptoPayload(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{})
+		if x402.UptoReasonOf(err) != x402.UptoRejectInvalidChallenge {
+			t.Fatalf("%s: error = %v, want invalid challenge", name, err)
+		}
 	}
 }

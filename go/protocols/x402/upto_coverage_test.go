@@ -23,7 +23,6 @@ import (
 	"github.com/solana-foundation/pay-kit/go/internal/testutil"
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
-	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
 	"github.com/solana-foundation/pay-kit/go/paykit"
 )
 
@@ -224,8 +223,8 @@ func TestUptoChallengeCarriesRecentSlot(t *testing.T) {
 	if len(envelope.Accepts) != 1 {
 		t.Fatalf("accepts = %d, want 1", len(envelope.Accepts))
 	}
-	if got := envelope.Accepts[0].Extra.RecentSlot; got != "55555" {
-		t.Fatalf("extra.recentSlot = %q, want \"55555\"", got)
+	if got := envelope.Accepts[0].Extra.RecentSlot; got == nil || *got != 55_555 {
+		t.Fatalf("extra.recentSlot = %v, want 55555", got)
 	}
 	if envelope.Accepts[0].Extra.RecentBlockhash == "" {
 		t.Fatal("extra.recentBlockhash missing")
@@ -256,7 +255,7 @@ func TestUptoSettleActualErrorPaths(t *testing.T) {
 			Mint: mint, TokenProgram: solana.TokenProgramID,
 			ProgramID: paymentchannels.ProgramPubkey(),
 			Deposit:   1_000_000, MaxAmount: 1_000_000,
-			ExpiresAt: time.Now().Add(time.Hour).Unix(), Network: "solana:mainnet",
+			ExpiresAt: time.Now().Add(time.Minute).Unix(), Network: "solana:mainnet",
 		}
 	}
 
@@ -384,17 +383,16 @@ func TestUptoFetchChannelErrorPaths(t *testing.T) {
 // coverageOpenEnvelope builds a PAYMENT-SIGNATURE header whose payload passes
 // VerifyUptoPayload against the engine's "1.00" requirement, with the given
 // mutation applied before encoding.
-func coverageOpenEnvelope(t *testing.T, operator solana.PublicKey, mutate func(*UptoSignatureEnvelope)) string {
+func coverageOpenEnvelope(t *testing.T, engine *X402Upto, operator solana.PublicKey, mutate func(*UptoSignatureEnvelope)) string {
 	t.Helper()
 	channel := testutil.NewPrivateKey().PublicKey()
 	envelope := UptoSignatureEnvelope{
 		X402Version: X402Version,
-		Scheme:      UptoScheme,
-		Network:     "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+		Accepted:    uptoAccepted(t, engine),
 		Payload: UptoPayload{
 			From:             testutil.NewPrivateKey().PublicKey().String(),
 			MaxAmount:        "1000000",
-			ExpiresAt:        time.Now().Add(time.Hour).Unix(),
+			ExpiresAt:        time.Now().Add(time.Minute).Unix(),
 			Nonce:            "7",
 			ChannelID:        channel.String(),
 			Deposit:          "1000000",
@@ -423,14 +421,17 @@ func TestUptoVerifyOpenRejectsMalformedChallengeBindings(t *testing.T) {
 		wantErr string
 	}{
 		{"network mismatch", func(_ *X402Upto, e *UptoSignatureEnvelope) {
-			e.Network = "solana:devnet"
-		}, "network mismatch"},
+			var accepted map[string]any
+			_ = json.Unmarshal(e.Accepted, &accepted)
+			accepted["network"] = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+			e.Accepted, _ = json.Marshal(accepted)
+		}, "does not match any offered"},
 		{"invalid channel program", func(u *X402Upto, _ *UptoSignatureEnvelope) {
 			u.cfg.ChannelProgram = "not-a-program"
 		}, "invalid channel program"},
 		{"invalid tokenProgram", func(u *X402Upto, _ *UptoSignatureEnvelope) {
 			u.cfg.TokenProgram = "not-a-token-program"
-		}, "invalid token program"},
+		}, "does not match any offered"},
 		{"invalid channelId", func(_ *X402Upto, e *UptoSignatureEnvelope) {
 			e.Payload.ChannelID = "not-a-pubkey"
 		}, "invalid channelId"},
@@ -447,7 +448,7 @@ func TestUptoVerifyOpenRejectsMalformedChallengeBindings(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := newCoverageUptoEngine(t, &operatorKey)
-			header := coverageOpenEnvelope(t, operator, func(e *UptoSignatureEnvelope) {
+			header := coverageOpenEnvelope(t, engine, operator, func(e *UptoSignatureEnvelope) {
 				tc.mutate(engine, e)
 			})
 			_, err := engine.VerifyOpen(context.Background(), header, "1.00")
@@ -458,115 +459,20 @@ func TestUptoVerifyOpenRejectsMalformedChallengeBindings(t *testing.T) {
 	}
 }
 
-func TestUptoVerifyOpenRejectsConcurrentChannelReservation(t *testing.T) {
+func TestUptoReserveChannelRejectsConcurrentReservation(t *testing.T) {
 	operatorKey := testutil.NewPrivateKey()
 	engine := newCoverageUptoEngine(t, &operatorKey)
 	channel := testutil.NewPrivateKey().PublicKey()
-	if _, err := engine.reserveChannel(channel); err != nil {
+	guard, err := engine.reserveChannel(channel)
+	if err != nil {
 		t.Fatalf("reserveChannel: %v", err)
 	}
-	header := coverageOpenEnvelope(t, operatorKey.PublicKey(), func(e *UptoSignatureEnvelope) {
-		e.Payload.ChannelID = channel.String()
-	})
-	_, err := engine.VerifyOpen(context.Background(), header, "1.00")
-	if err == nil || !strings.Contains(err.Error(), "already being processed") {
+	if _, err := engine.reserveChannel(channel); err == nil || !strings.Contains(err.Error(), "already being processed") {
 		t.Fatalf("error = %v, want in-flight conflict", err)
 	}
-}
-
-// ── open-instruction validator mismatch branches ──
-
-func TestValidateUptoOpenInstructionStructuralRejections(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	payee := testutil.NewPrivateKey().PublicKey()
-	mint := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	blockhash := solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h")
-
-	channel, _, err := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_555)
-	if err != nil {
-		t.Fatalf("FindChannelPDA: %v", err)
-	}
-	openIx, err := paymentchannels.BuildOpenInstruction(paymentchannels.OpenChannelParams{
-		Payer: payer, RentPayer: operator, Payee: payee, Mint: mint, AuthorizedSigner: operator,
-		Salt: 7, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
-		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
-	})
-	if err != nil {
-		t.Fatalf("BuildOpenInstruction: %v", err)
-	}
-	buildTx := func(instructions ...solana.Instruction) *solana.Transaction {
-		tx, err := solanatx.NewV0Transaction(instructions, blockhash, solana.TransactionPayer(payer))
-		if err != nil {
-			t.Fatalf("NewTransaction: %v", err)
-		}
-		return tx
-	}
-	validate := func(tx *solana.Transaction, program solana.PublicKey) error {
-		return validateUptoOpenInstruction(tx, program, operator, operator, payer, payee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", nil)
-	}
-
-	// More than one instruction.
-	memo, err := solanatx.BuildMemoInstruction("memo")
-	if err != nil {
-		t.Fatalf("BuildMemoInstruction: %v", err)
-	}
-	if err := validate(buildTx(openIx, memo), paymentchannels.ProgramPubkey()); err == nil ||
-		!strings.Contains(err.Error(), "exactly one instruction") {
-		t.Fatalf("error = %v, want single-instruction requirement", err)
-	}
-
-	// Wrong program target.
-	if err := validate(buildTx(openIx), testutil.NewPrivateKey().PublicKey()); err == nil ||
-		!strings.Contains(err.Error(), "unexpected program") {
-		t.Fatalf("error = %v, want unexpected-program rejection", err)
-	}
-
-	// Not the open discriminator. Clone the data first: the compiled
-	// instruction shares its byte slice with the builder-produced openIx.
-	notOpen := buildTx(openIx)
-	notOpen.Message.Instructions[0].Data = append([]byte(nil), notOpen.Message.Instructions[0].Data...)
-	notOpen.Message.Instructions[0].Data[0] = 3 // top_up
-	if err := validate(notOpen, paymentchannels.ProgramPubkey()); err == nil ||
-		!strings.Contains(err.Error(), "not a channel-open instruction") {
-		t.Fatalf("error = %v, want non-open rejection", err)
-	}
-
-	// Account mismatches at the pinned slots surface labeled errors.
-	labels := []struct {
-		slot int
-		want string
-	}{
-		{0, "payer mismatch"},
-		{1, "rent_payer mismatch"},
-		{2, "payee mismatch"},
-		{3, "mint mismatch"},
-		{4, "authorized_signer mismatch"},
-		{5, "channel mismatch"},
-		{9, "system_program mismatch"},
-		{10, "rent_sysvar mismatch"},
-		{11, "associated_token_program mismatch"},
-		{12, "event_authority mismatch"},
-		{13, "self_program mismatch"},
-	}
-	for _, tc := range labels {
-		t.Run(tc.want, func(t *testing.T) {
-			tx := buildTx(openIx)
-			ix := &tx.Message.Instructions[0]
-			// Point the slot at a different (existing) account key so only
-			// this binding breaks.
-			original := ix.Accounts[tc.slot]
-			for candidate := range tx.Message.AccountKeys {
-				if uint16(candidate) != original {
-					ix.Accounts[tc.slot] = uint16(candidate)
-					break
-				}
-			}
-			if err := validate(tx, paymentchannels.ProgramPubkey()); err == nil ||
-				!strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want substring %q", err, tc.want)
-			}
-		})
+	guard.release()
+	if _, err := engine.reserveChannel(channel); err != nil {
+		t.Fatalf("reserveChannel after release: %v", err)
 	}
 }
 
