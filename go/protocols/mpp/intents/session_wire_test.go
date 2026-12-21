@@ -308,3 +308,92 @@ func TestMeteringDirectiveSettlesAtMostTheReservation(t *testing.T) {
 		t.Error("a malformed reservation settled")
 	}
 }
+
+func TestSessionRequestRequiresItsFields(t *testing.T) {
+	var full map[string]any
+	if err := json.Unmarshal([]byte(testRequest), &full); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"amount", "currency", "recipient", "methodDetails"} {
+		request := map[string]any{}
+		for key, value := range full {
+			request[key] = value
+		}
+		delete(request, field)
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded SessionRequest
+		if err := json.Unmarshal(raw, &decoded); err == nil {
+			t.Errorf("a request without %s decoded", field)
+		}
+	}
+	for name, edit := range map[string]func(map[string]any){
+		"split without share": func(d map[string]any) { d["distributionSplits"] = []any{map[string]any{"recipient": testKey}} },
+		"split share string": func(d map[string]any) {
+			d["distributionSplits"] = []any{map[string]any{"recipient": testKey, "shareBps": "1"}}
+		},
+		"string channelVersion": func(d map[string]any) { d["channelVersion"] = "2" },
+		"huge channelVersion":   func(d map[string]any) { d["channelVersion"] = 300 },
+	} {
+		request := map[string]any{}
+		for key, value := range full {
+			request[key] = value
+		}
+		details := map[string]any{}
+		for key, value := range full["methodDetails"].(map[string]any) {
+			details[key] = value
+		}
+		edit(details)
+		request["methodDetails"] = details
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded SessionRequest
+		if err := json.Unmarshal(raw, &decoded); err == nil {
+			t.Errorf("%s: decoded", name)
+		}
+	}
+}
+
+func TestOpenPayloadNullOptionalsAreAbsent(t *testing.T) {
+	action := fullActions(t)["open"]
+	raw, err := json.Marshal(action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["authorizationPolicy"], fields["capabilities"] = nil, nil
+	raw, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded SessionAction
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Open.AuthorizationPolicy != nil || decoded.Open.Capabilities != nil {
+		t.Fatalf("null optionals kept: %s %s", decoded.Open.AuthorizationPolicy, decoded.Open.Capabilities)
+	}
+	if decoded.Open.SessionID() != testChannel {
+		t.Fatalf("session id %s", decoded.Open.SessionID())
+	}
+	if deposit, err := decoded.Open.DepositBaseUnits(); err != nil || deposit != 1000 {
+		t.Fatalf("deposit %d %v", deposit, err)
+	}
+	for _, raw := range []string{
+		`{"action":"topUp","channelId":1,"additionalAmount":"1","transaction":"t"}`,
+		`{"action":"close","channelId":["c"]}`,
+		`{"action":"use","channelId":"c","authentication":{"type":"proof","challengeId":1,"payer":"p","signature":"s"}}`,
+	} {
+		var action SessionAction
+		if err := json.Unmarshal([]byte(raw), &action); err == nil {
+			t.Errorf("a mistyped field was accepted: %s", raw)
+		}
+	}
+}
