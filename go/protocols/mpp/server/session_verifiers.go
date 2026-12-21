@@ -17,6 +17,7 @@ import (
 
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 	pcgen "github.com/solana-foundation/pay-kit/go/protocols/programs/paymentchannels"
 )
@@ -49,7 +50,7 @@ func NewOpenTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Sess
 		if err != nil {
 			return err
 		}
-		broadcastErr := broadcastAndConfirm(ctx, rpcClient, tx, "open")
+		broadcastErr := broadcastAndConfirm(ctx, rpcClient, tx.Wire(), "open")
 		channel, err := readChannelAccount(ctx, rpcClient, payload.ChannelID, validated.Params.ProgramID, 0, server.channelAccountSize())
 		if err == nil {
 			err = matchOpenedChannel(channel, validated.Params, server.distributionHash())
@@ -77,7 +78,7 @@ func NewTopUpTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Ses
 		if err != nil {
 			return err
 		}
-		if err := broadcastAndConfirm(ctx, rpcClient, tx, "top-up"); err != nil {
+		if err := broadcastAndConfirm(ctx, rpcClient, tx.Wire(), "top-up"); err != nil {
 			return err
 		}
 		status, err := waitForStatus(ctx, rpcClient, tx.Tx.Signatures[0], rpc.ConfirmationStatusFinalized, "top-up")
@@ -97,11 +98,11 @@ func NewTopUpTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Ses
 
 // broadcastAndConfirm sends a fully signed transaction and waits for
 // confirmed commitment.
-func broadcastAndConfirm(ctx context.Context, rpcClient solanatx.RPCClient, tx *SessionTransaction, label string) error {
+func broadcastAndConfirm(ctx context.Context, rpcClient solanatx.RPCClient, tx *txv1.Transaction, label string) error {
 	if err := sendSessionTransaction(ctx, rpcClient, tx); err != nil {
 		return fmt.Errorf("send %s transaction: %w", label, err)
 	}
-	_, err := waitForStatus(ctx, rpcClient, tx.Tx.Signatures[0], rpc.ConfirmationStatusConfirmed, label)
+	_, err := waitForStatus(ctx, rpcClient, tx.Signatures[0], rpc.ConfirmationStatusConfirmed, label)
 	return err
 }
 

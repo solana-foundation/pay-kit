@@ -23,6 +23,7 @@ import (
 	"github.com/gagliardetto/solana-go/rpc"
 
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
@@ -464,7 +465,15 @@ func (s *Session) closeAndSettleChannel(ctx context.Context, channelID string) (
 	if err := solanatx.SignTransaction(tx, s.signer); err != nil {
 		return "", fmt.Errorf("sign settlement transaction: %w", err)
 	}
-	if err := broadcastAndConfirm(ctx, s.rpc, &SessionTransaction{Tx: tx}, "settle"); err != nil {
+	wire, err := tx.MarshalBinary()
+	if err != nil {
+		return "", fmt.Errorf("encode settlement transaction: %w", err)
+	}
+	settlement, err := txv1.Decode(wire)
+	if err != nil {
+		return "", fmt.Errorf("encode settlement transaction: %w", err)
+	}
+	if err := broadcastAndConfirm(ctx, s.rpc, settlement, "settle"); err != nil {
 		return "", core.WrapError(core.ErrCodeRPC, "settle channel", err)
 	}
 	settled := tx.Signatures[0].String()

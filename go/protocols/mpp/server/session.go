@@ -29,6 +29,7 @@ import (
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
@@ -236,12 +237,17 @@ func (s *SessionServer) deployment() (paymentchannels.Deployment, error) {
 	return deployment, nil
 }
 
-// acceptedVersions is the accepted transaction versions, ascending.
-func (s *SessionServer) acceptedVersions() []intents.TransactionVersion {
+// acceptedVersions is the accepted transaction versions: [0] when none
+// are configured, nothing when the configured list is empty.
+func (s *SessionServer) acceptedVersions() []txv1.Version {
 	if s.config.TransactionVersions == nil {
-		return []intents.TransactionVersion{intents.TransactionVersionV0}
+		return txv1.AcceptedVersions(nil, false)
 	}
-	return s.config.TransactionVersions
+	versions := make([]txv1.Version, len(s.config.TransactionVersions))
+	for i, version := range s.config.TransactionVersions {
+		versions[i] = txv1.Version(version)
+	}
+	return txv1.AcceptedVersions(versions, true)
 }
 
 // mint resolves the configured currency to its SPL mint.

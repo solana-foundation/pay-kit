@@ -30,15 +30,6 @@ const openDataPrefixBytes = 1 + 8 + 8 + 4 + 8
 // openAccountMinimum is the account count up to the token program slot.
 const openAccountMinimum = 9
 
-func acceptsVersion(accepted []intents.TransactionVersion, version intents.TransactionVersion) bool {
-	for _, v := range accepted {
-		if v == version {
-			return true
-		}
-	}
-	return false
-}
-
 // requireBudgetPrefix requires ComputeBudget instructions to lead the
 // message, at most one of each operation, a positive unit limit, and the
 // unit limit before the unit price.
