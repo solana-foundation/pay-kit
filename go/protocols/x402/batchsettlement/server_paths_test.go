@@ -1,0 +1,410 @@
+package batchsettlement
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	solana "github.com/gagliardetto/solana-go"
+
+	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
+)
+
+// opened is a world whose channel was opened by a committed deposit of
+// 5000 at a price of 1000, so the store holds cumulative 1000.
+type opened struct {
+	w            *world
+	requirements Requirements
+	terms        Terms
+	channel      *Channel
+}
+
+func newOpened(t *testing.T) opened {
+	t.Helper()
+	w := newWorld(t, nil)
+	ctx := context.Background()
+	requirements := w.requirements()
+	terms := w.terms(requirements)
+	channel, payload, err := BuildDeposit(w.payer, requirements, terms, 5000, solana.Hash{}, w.openSlot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, err := w.server.VerifyAndReservePayment(ctx, w.header(requirements, payload), "0.001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.rpc.onSend = func([]byte) { w.openOnChain(channel, 5000) }
+	if err := w.server.MarkHandlerSucceeded(ctx, access.Outcome); err != nil {
+		t.Fatal(err)
+	}
+	response, err := w.server.FinishCommit(ctx, access.Outcome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := channel.ApplyPaymentResponse(response, requirements, *payload.Voucher); err != nil {
+		t.Fatal(err)
+	}
+	w.rpc.onSend = nil
+	return opened{w: w, requirements: requirements, terms: terms, channel: channel}
+}
+
+func (o opened) verify(t *testing.T, payload Payload) error {
+	t.Helper()
+	outcome, err := o.w.server.VerifyPayment(context.Background(), o.w.header(o.requirements, payload), "0.001")
+	if err == nil {
+		outcome.Release() // An accepted verify holds the channel's in-flight slot.
+	}
+	return err
+}
+
+func (o opened) record(t *testing.T, mutate func(*ChannelRecord)) {
+	t.Helper()
+	ctx := context.Background()
+	record, err := o.w.store.Get(ctx, o.channel.ID.String())
+	if err != nil || record == nil {
+		t.Fatalf("record: %v", err)
+	}
+	mutate(record)
+	if err := o.w.store.Put(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServerRefusesVouchersOnUnusableChannels(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*ChannelRecord)
+		code   Code
+	}{
+		{"sealed", func(r *ChannelRecord) { r.Sealed = true }, CodeCloseState},
+		{"closing", func(r *ChannelRecord) { r.CloseRequestedAtSeconds = new(int64) }, CodeChannelClosing},
+	}
+	for _, tc := range cases {
+		o := newOpened(t)
+		o.record(t, tc.mutate)
+		payload, err := o.channel.VoucherPayload(o.w.payer, o.terms.Amount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := codeOf(t, o.verify(t, payload)); got != tc.code {
+			t.Errorf("%s: code %s, want %s", tc.name, got, tc.code)
+		}
+	}
+
+	o := newOpened(t)
+	stranger := &Channel{ID: o.channel.ID, Config: o.channel.Config, Charged: 0, Deposit: 5000}
+	stranger.Config.Salt = "1"
+	id, err := DeriveChannelID(stranger.Config, o.requirements.Extra.FeePayer, paymentchannels.ProgramPubkey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stranger.ID = id
+	payload, err := stranger.VoucherPayload(o.w.payer, o.terms.Amount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.verify(t, payload); codeOf(t, err) != CodeChannelState || !strings.Contains(err.Error(), "open one with a deposit") {
+		t.Errorf("voucher for an unknown channel: %v", err)
+	}
+}
+
+func TestServerTopsUpAnOpenChannel(t *testing.T) {
+	o := newOpened(t)
+	payload, err := BuildTopUp(o.w.payer, o.channel, o.terms, 3000, solana.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := o.w.server.VerifyPayment(context.Background(), o.w.header(o.requirements, payload), "0.001")
+	if err != nil {
+		t.Fatalf("top up: %v", err)
+	}
+	if outcome.OpensChannel || outcome.MaxClaimable != 2000 {
+		t.Fatalf("top up outcome %+v", outcome)
+	}
+	outcome.Release()
+	// A top up the payer cannot fund is refused before the sponsor signs.
+	payload, err = BuildTopUp(o.w.payer, o.channel, o.terms, 2_000_000, solana.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.verify(t, payload); codeOf(t, err) != CodeSettlementSimulation {
+		t.Fatalf("unfunded top up: %v", err)
+	}
+}
+
+func TestServerRefundAcceptsOnlyTheAcceptedCumulative(t *testing.T) {
+	o := newOpened(t)
+	refund, err := BuildRefund(o.w.payer, o.channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := o.w.server.VerifyPayment(context.Background(), o.w.header(o.requirements, refund), "0.001")
+	if err != nil || outcome.MaxClaimable != 1000 {
+		t.Fatalf("refund at the accepted cumulative: %+v %v", outcome, err)
+	}
+	outcome.Release()
+
+	behind := *o.channel
+	behind.Charged = 0
+	stale, err := BuildRefund(o.w.payer, &behind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.verify(t, stale); codeOf(t, err) != CodeCloseState {
+		t.Errorf("refund below the accepted cumulative: %v", err)
+	}
+
+	withAmount := refund
+	withAmount.Amount = ptr("1")
+	if err := o.verify(t, withAmount); codeOf(t, err) != CodeCloseAmountUnsupported {
+		t.Errorf("refund naming an amount: %v", err)
+	}
+	withClose := refund
+	withClose.CloseAuthorization = &CloseAuthorization{ValidBefore: 1, Signature: "s"}
+	if err := o.verify(t, withClose); codeOf(t, err) != CodeCloseAuthorization {
+		t.Errorf("client-authored close authorization: %v", err)
+	}
+
+	o.record(t, func(r *ChannelRecord) { r.ReceiverBinding = nil })
+	if err := o.verify(t, refund); codeOf(t, err) != CodeReceiverBindingUnavailable {
+		t.Errorf("refund without a recorded binding: %v", err)
+	}
+	o.record(t, func(r *ChannelRecord) { r.ReceiverBinding = ptr(o.w.payer.PublicKey().String()) })
+	if err := o.verify(t, refund); codeOf(t, err) != CodeReceiverAuthorizerMismatch {
+		t.Errorf("refund bound to another authorizer: %v", err)
+	}
+
+	// A payer-signed request_close carries its own binding.
+	closeTx := func(edit func([]solana.Instruction) []solana.Instruction) string {
+		instructions := []solana.Instruction{
+			solana.NewInstruction(paymentchannels.ProgramPubkey(), solana.AccountMetaSlice{
+				{PublicKey: o.w.payer.PublicKey(), IsSigner: true, IsWritable: true}, {PublicKey: o.channel.ID, IsWritable: true},
+			}, []byte{requestCloseDiscriminator}),
+			memoIx(o.terms.Memo),
+		}
+		if edit != nil {
+			instructions = edit(instructions)
+		}
+		k := &setupKit{w: o.w}
+		return k.sign(t, o.terms.FeePayer, instructions)
+	}
+	signed := refund
+	signed.Transaction = ptr(closeTx(nil))
+	if err := o.verify(t, signed); err != nil {
+		t.Errorf("refund with a request_close: %v", err)
+	}
+	signed.Transaction = ptr(closeTx(func(ix []solana.Instruction) []solana.Instruction { return ix[:1] }))
+	if err := o.verify(t, signed); codeOf(t, err) != CodeRefundTransaction {
+		t.Errorf("request_close without the memo: %v", err)
+	}
+}
+
+func TestServerRefusesRefundsForUnknownChannels(t *testing.T) {
+	w := newWorld(t, nil)
+	requirements := w.requirements()
+	terms := w.terms(requirements)
+	channel, _, err := BuildDeposit(w.payer, requirements, terms, 5000, solana.Hash{}, w.openSlot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refund, err := BuildRefund(w.payer, channel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.server.VerifyPayment(context.Background(), w.header(requirements, refund), "0.001"); codeOf(t, err) != CodeChannelState {
+		t.Errorf("refund for a channel never opened: %v", err)
+	}
+	server := refund
+	server.Voucher = nil
+	server.Authorization = &Authorization{Type: "refund"}
+	if _, err := w.server.VerifyPayment(context.Background(), w.header(requirements, server), "0.001"); codeOf(t, err) != CodePayloadType {
+		t.Errorf("server-mode refund: %v", err)
+	}
+}
+
+func TestServerRefusesEnvelopeDrift(t *testing.T) {
+	o := newOpened(t)
+	payload, err := o.channel.VoucherPayload(o.w.payer, o.terms.Amount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := func(version uint64, body Payload) string {
+		raw, err := json.Marshal(PaymentPayload{X402Version: version, Accepted: o.requirements, Payload: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(raw)
+	}
+	ctx := context.Background()
+	if _, err := o.w.server.VerifyPayment(ctx, encode(1, payload), "0.001"); codeOf(t, err) != CodeX402Version {
+		t.Errorf("x402Version 1: %v", err)
+	}
+	authorization := Payload{Type: PayloadAuthorization, ChannelConfig: payload.ChannelConfig, Authorization: &Authorization{Type: "voucher"}}
+	if _, err := o.w.server.VerifyPayment(ctx, encode(X402Version, authorization), "0.001"); codeOf(t, err) != CodePayloadType {
+		t.Errorf("authorization payload: %v", err)
+	}
+	for name, header := range map[string]string{"not base64": "%%", "not JSON": base64.StdEncoding.EncodeToString([]byte("{"))} {
+		if _, err := o.w.server.VerifyPayment(ctx, header, "0.001"); !errors.Is(err, ErrInvalidPayment) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestServerRefusesDepositsThatCannotLand(t *testing.T) {
+	ctx := context.Background()
+	deposit := func(w *world, amount uint64, mutate func(*Channel, *Payload)) error {
+		t.Helper()
+		requirements := w.requirements()
+		channel, payload, err := BuildDeposit(w.payer, requirements, w.terms(requirements), amount, solana.Hash{}, w.openSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mutate != nil {
+			mutate(channel, &payload)
+		}
+		_, err = w.server.VerifyPayment(ctx, w.header(requirements, payload), "0.001")
+		return err
+	}
+
+	w := newWorld(t, nil)
+	if err := deposit(w, 2_000_000, nil); codeOf(t, err) != CodeSettlementSimulation {
+		t.Errorf("deposit above the payer balance: %v", err)
+	}
+
+	w = newWorld(t, nil)
+	payToToken, err := ata(w.payTo, w.mint, w.tokenPgm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen := tokenAccount(w.mint, w.payTo, 0)
+	frozen[tokenAccountStateOffset] = tokenAccountFrozen
+	w.rpc.put(payToToken, w.tokenPgm, frozen)
+	if err := deposit(w, 5000, nil); codeOf(t, err) != CodeSettlementSimulation || !strings.Contains(err.Error(), "frozen") {
+		t.Errorf("frozen payTo account: %v", err)
+	}
+	delete(w.rpc.accounts, payToToken)
+	if err := deposit(w, 5000, nil); codeOf(t, err) != CodeSettlementSimulation || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("missing payTo account: %v", err)
+	}
+
+	w = newWorld(t, nil)
+	w.rpc.put(w.mint, solana.SystemProgramID, make([]byte, 82))
+	if err := deposit(w, 5000, nil); codeOf(t, err) != CodeTokenProgram {
+		t.Errorf("mint owned by another program: %v", err)
+	}
+
+	w = newWorld(t, nil)
+	if err := deposit(w, 5000, func(c *Channel, p *Payload) { w.openOnChain(c, 5000) }); codeOf(t, err) != CodeChannelState {
+		t.Errorf("channel already open onchain without a record: %v", err)
+	}
+
+	w = newWorld(t, nil)
+	if err := deposit(w, 5000, func(c *Channel, p *Payload) {
+		c.Charged = 1000
+		voucher, err := c.nextVoucher(w.payer, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Voucher = &voucher
+	}); codeOf(t, err) != CodeCumulativeAmountMismatch {
+		t.Errorf("first voucher above the price: %v", err)
+	}
+
+	w = newWorld(t, nil)
+	if err := deposit(w, 5000, func(_ *Channel, p *Payload) { p.Deposit.Amount = "x" }); err == nil {
+		t.Error("a malformed deposit amount was accepted")
+	}
+	w = newWorld(t, nil)
+	if err := deposit(w, 5000, func(_ *Channel, p *Payload) { p.Deposit.Transaction = "!!" }); codeOf(t, err) != CodeSetupTransaction {
+		t.Errorf("undecodable setup: %v", err)
+	}
+}
+
+func TestUnusableSettlementAccount(t *testing.T) {
+	mint, owner, program := newKeySigner(3).PublicKey(), newKeySigner(4).PublicKey(), solana.TokenProgramID
+	extended := func(tail ...byte) []byte {
+		data := tokenAccount(mint, owner, 0)
+		data = append(data, tokenAccountTypeByte)
+		return append(data, tail...)
+	}
+	immutable := []byte{extensionImmutableOwner, 0, 0, 0}
+	cases := []struct {
+		name  string
+		owner solana.PublicKey
+		data  []byte
+		want  string
+	}{
+		{"initialized", program, tokenAccount(mint, owner, 0), ""},
+		{"immutable owner extension", program, extended(immutable...), ""},
+		{"zero padding after extensions", program, extended(append(immutable, 0, 0, 0)...), ""},
+		{"foreign program", solana.SystemProgramID, tokenAccount(mint, owner, 0), "declared token program"},
+		{"short", program, make([]byte, 10), "not an initialized token account"},
+		{"other mint", program, tokenAccount(owner, owner, 0), "holds mint"},
+		{"other owner", program, tokenAccount(mint, mint, 0), "is owned by"},
+		{"uninitialized", program, func() []byte { d := tokenAccount(mint, owner, 0); d[tokenAccountStateOffset] = 0; return d }(), "account state 0"},
+		{"not an account type", program, append(tokenAccount(mint, owner, 0), 1), "extension 1"},
+		{"transfer hook extension", program, extended(14, 0, 0, 0), "extension 14"},
+		{"truncated header", program, extended(7, 0), "extension 65535"},
+		{"overlong extension", program, extended(7, 0, 9, 0), "extension 65535"},
+		{"trailing garbage", program, extended(append(immutable, 0, 1)...), "extension 65535"},
+	}
+	for _, tc := range cases {
+		got := unusableSettlementAccount(&account{owner: tc.owner, data: tc.data}, owner, mint, program)
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDecodeChannelAccountRefusesForeignAccounts(t *testing.T) {
+	o := newOpened(t)
+	server := o.w.server
+	if _, err := server.fetchChannel(context.Background(), o.channel.ID); err != nil {
+		t.Fatalf("positive control: %v", err)
+	}
+	good, ok := o.w.rpc.accounts[o.channel.ID]
+	if !ok {
+		t.Fatal("no channel account")
+	}
+	cases := []struct {
+		name string
+		acc  account
+		want string
+	}{
+		{"foreign owner", account{owner: solana.SystemProgramID, data: good.data}, "not the configured program"},
+		{"empty", account{owner: server.programID}, "empty account data"},
+		{"other discriminator", account{owner: server.programID, data: []byte{channelAccountDiscriminator + 1}}, "discriminator"},
+		{"truncated", account{owner: server.programID, data: good.data[:8]}, "decode failed"},
+	}
+	for _, tc := range cases {
+		acc := tc.acc
+		if _, err := server.decodeChannelAccount(o.channel.ID, &acc); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+	}
+	missing := newKeySigner(9).PublicKey()
+	if _, err := server.fetchChannel(context.Background(), missing); codeOf(t, err) != CodeChannelState {
+		t.Errorf("missing channel: %v", err)
+	}
+	if observed, err := server.observeChannel(context.Background(), missing, 0); err != nil || observed.channel != nil {
+		t.Errorf("observing a missing channel: %+v %v", observed, err)
+	}
+	if _, err := server.observeChannel(context.Background(), o.channel.ID, o.w.rpc.slot+1); err == nil {
+		t.Error("a read behind the recorded slot was accepted")
+	}
+}
+
+func TestDepositCeilingRefusesOverflow(t *testing.T) {
+	o := newOpened(t)
+	o.record(t, func(r *ChannelRecord) { r.Deposit = ^uint64(0) - 10 })
+	payload, err := BuildTopUp(o.w.payer, o.channel, o.terms, 11, solana.Hash{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.verify(t, payload); codeOf(t, err) != CodeChannelState {
+		t.Errorf("deposit overflow: %v", err)
+	}
+}
