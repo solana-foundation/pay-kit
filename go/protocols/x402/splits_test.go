@@ -130,3 +130,54 @@ func TestVerifyRefusesAnExtraRequiredSigner(t *testing.T) {
 	extra := solana.NewWallet().PublicKey()
 	wantCode(t, VerifyExactTransaction(f.tx(t, memoIx("nonce", extra)), f.req(1000)), reasonUnexpectedSigner)
 }
+
+// ataCreation is a CreateIdempotent of ATA(owner, mint, program) funded by
+// funder; data overrides the instruction tag.
+func ataCreation(funder, owner, mint, program solana.PublicKey, data ...byte) solana.Instruction {
+	if len(data) == 0 {
+		data = []byte{1}
+	}
+	destination, _, _ := solana.FindProgramAddress([][]byte{owner[:], program[:], mint[:]}, solana.SPLAssociatedTokenAccountProgramID)
+	return solana.NewInstruction(solana.SPLAssociatedTokenAccountProgramID, solana.AccountMetaSlice{
+		solana.Meta(funder).WRITE().SIGNER(), solana.Meta(destination).WRITE(), solana.Meta(owner), solana.Meta(mint),
+		solana.Meta(solana.SystemProgramID), solana.Meta(program),
+	}, data)
+}
+
+// scheme_exact_svm.md §5.3: the sponsor funds only the ATA creations a leg
+// asked for, once each, under the route's token program.
+func TestSplitATACreationIsSponsoredOnlyWhenAsked(t *testing.T) {
+	f := newSplitFixture(t)
+	primary := makeTransferCheckedIx(f.src, f.mint, f.dest, f.authority, 750, solana.TokenProgramID)
+	split := makeTransferCheckedIx(f.src, f.mint, f.splitDest, f.authority, 250, solana.TokenProgramID)
+	asked := f.req()
+	asked.Legs[1].AtaCreationRequired = true
+	create := ataCreation(f.feePayer, f.split, f.mint, solana.TokenProgramID)
+	if err := VerifyExactTransaction(f.tx(t, create, primary, split), asked); err != nil {
+		t.Fatalf("requested creation: %v", err)
+	}
+	cases := map[string]struct {
+		ixs []solana.Instruction
+		req TransferRequirements
+	}{
+		"not asked":           {[]solana.Instruction{create, primary, split}, f.req()},
+		"created twice":       {[]solana.Instruction{create, create, primary, split}, asked},
+		"non-idempotent":      {[]solana.Instruction{ataCreation(f.feePayer, f.split, f.mint, solana.TokenProgramID, 0), primary, split}, asked},
+		"other program":       {[]solana.Instruction{ataCreation(f.feePayer, f.split, f.mint, solana.Token2022ProgramID), primary, split}, asked},
+		"funded by the payer": {[]solana.Instruction{ataCreation(f.authority, f.split, f.mint, solana.TokenProgramID), primary, split}, asked},
+		"other mint":          {[]solana.Instruction{ataCreation(f.feePayer, f.split, f.payTo, solana.TokenProgramID), primary, split}, asked},
+	}
+	for name, tc := range cases {
+		if err := VerifyExactTransaction(f.tx(t, tc.ixs...), tc.req); !errIsVerify(err, ReasonSplitATACreationUnauthorized) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	feePayerMemo := memoIx("nonce", f.feePayer)
+	tx := buildValidTx(t, []solana.Instruction{
+		makeComputeBudgetIx(2, []byte{200, 0, 0, 0}), makeComputeBudgetIx(3, []byte{1, 0, 0, 0, 0, 0, 0, 0}),
+		primary, split, feePayerMemo,
+	}, f.feePayer)
+	if err := VerifyExactTransaction(tx, f.req()); err == nil {
+		t.Error("a memo naming the fee payer after the legs was accepted")
+	}
+}

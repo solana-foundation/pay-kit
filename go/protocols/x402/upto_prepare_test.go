@@ -39,6 +39,8 @@ type preflightFixture struct {
 	version    txv1.Version
 	unsigned   bool
 	payload    func(map[string]any)
+	// openEdit, when set, rewrites the built open instruction.
+	openEdit func(solana.Instruction) solana.Instruction
 }
 
 func newPreflightFixture() *preflightFixture {
@@ -76,6 +78,9 @@ func (f *preflightFixture) openWire(t *testing.T) []byte {
 	})
 	if err != nil {
 		t.Fatalf("BuildOpenInstruction: %v", err)
+	}
+	if f.openEdit != nil {
+		open = f.openEdit(open)
 	}
 	instructions := append(append(append([]solana.Instruction{}, f.prefix...), open), f.suffix...)
 	blockhash := solana.MustHashFromBase58("11111111111111111111111111111111")
@@ -131,11 +136,16 @@ func (f *preflightFixture) header(t *testing.T) string {
 
 func (f *preflightFixture) verify(t *testing.T, rpcClient solanatx.RPCClient) error {
 	t.Helper()
+	return f.verifyAt(t, rpcClient, preflightOpenSlot)
+}
+
+// verifyAt verifies with the challenged recentSlot at slot.
+func (f *preflightFixture) verifyAt(t *testing.T, rpcClient solanatx.RPCClient, slot uint64) error {
+	t.Helper()
 	requirements, err := f.route.Requirements()
 	if err != nil {
 		t.Fatalf("Requirements: %v", err)
 	}
-	slot := preflightOpenSlot
 	_, err = VerifyUptoOpenPreflight(context.Background(), rpcClient, f.header(t), []UptoRequirements{requirements},
 		signerSigner{f.feePayer}, UptoOpenPolicy{
 			ReceiverAuthorizer: f.receiver.PublicKey(), AcceptedVersions: f.route.AcceptedVersions(),
