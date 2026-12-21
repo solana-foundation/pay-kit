@@ -15,24 +15,6 @@ interop = ["mpp:charge:client", "mpp:charge:server", "x402:exact:client", "x402:
 # Cross-checked against the testee `capabilities` op.
 honours_clock = true
 
-[[unsupported]]
-reason = "Go session wire types are on the superseded draft, not mpp-specs e702dd8: intents.OpenPayload carries recentSlot instead of openSlot and SignedVoucher nests the voucher under data instead of voucher (go/protocols/mpp/intents/session.go)"
-ids = [
-  "vector/session-wire-action-close-frozen",
-  "vector/session-wire-action-open-draft-slot-echo-reject",
-  "vector/session-wire-action-open-frozen",
-  "vector/session-wire-action-unknown-tag-reject",
-  "vector/session-wire-action-voucher-frozen",
-  "vector/session-wire-action-voucher-legacy-inner-data-reject",
-  "vector/session-wire-request-new-channel-frozen",
-  "vector/session-wire-request-resume-frozen",
-  "vector/session-wire-request-superseded-draft-reject",
-  "vector/session-v2-wire-request-hooked-frozen",
-  "vector/session-v2-wire-request-version-string-reject",
-  "vector/session-v2-wire-request-hook-entrypoint-length-reject",
-  "vector/session-v2-wire-request-hook-signer-flag-reject",
-]
-
 [[known_failing]]
 ids = [
   "interop/charge-client-wrong-network/go/rust",
@@ -91,18 +73,6 @@ tracking = "FINDINGS.md#x402-replay-route-missing"
 
 # Transaction versions (SIMD-0385; mpp-specs-txv1, x402-txv1).
 
-[[unsupported]]
-reason = "unsupported-mode: Go session wire types are on the superseded draft, not mpp-specs e702dd8: intents.OpenPayload carries recentSlot instead of openSlot and SignedVoucher nests the voucher under data instead of voucher (go/protocols/mpp/intents/session.go)"
-ids = [
-  "vector/session-wire-transaction-versions-both-golden",
-  "vector/session-wire-transaction-versions-v1-only-golden",
-  "vector/session-wire-transaction-versions-v0-golden",
-  "vector/session-wire-transaction-versions-legacy-reject",
-  "vector/session-wire-transaction-versions-unknown-reject",
-  "vector/session-wire-transaction-versions-string-entry-reject",
-]
-
-
 # Cross-verification of the transaction-version builds.
 
 [[known_failing]]
@@ -113,82 +83,6 @@ ids = [
 ]
 reason = "accepts a version-0 charge build the Rust verifier refuses: version 0 for a challenge advertising [1] only, or over the 1232-byte version-0 limit (mpp-specs-txv1 Transaction Versions)"
 tracking = "FINDINGS.md#txv1-go"
-
-[[unsupported]]
-reason = "the runner's session verify path drives only the SDK's voucher verifier (input.sessionVoucherVerify); it has no path to the session server's open checks (input.sessionOpenVerify, input.sessionServerVerify)"
-pattern = "vector/session-open-*"
-
-# draft-solana-session-00 server, client build and strict wire vectors
-# (rust/crates/conformance/src/cases/session_server.rs).
-
-[[unsupported]]
-reason = "the runner's session verify path drives only the SDK's voucher verifier (input.sessionVoucherVerify); it has no path to a session server's voucher, topUp or close processing over stored channel state (input.sessionServerVerify)"
-pattern = "vector/session-voucher-verify-*"
-
-[[unsupported]]
-reason = "the runner's session verify path drives only the SDK's voucher verifier (input.sessionVoucherVerify); it has no path to a session server's voucher, topUp or close processing over stored channel state (input.sessionServerVerify)"
-pattern = "vector/session-topup-*"
-
-[[unsupported]]
-reason = "the runner's session verify path drives only the SDK's voucher verifier (input.sessionVoucherVerify); it has no path to a session server's voucher, topUp or close processing over stored channel state (input.sessionServerVerify)"
-pattern = "vector/session-close-*"
-
-[[unsupported]]
-reason = "the runner's session verify path drives only the SDK's voucher verifier (input.sessionVoucherVerify); it has no path to a session server's use processing over stored channel state (input.sessionServerVerify), and the Go session server has no use action (it models operator mode as delegated settlement, go/protocols/mpp/server/session.go)"
-pattern = "vector/session-use-*"
-
-[[unsupported]]
-reason = "the runner has no path to the SDK's session client open builder (input.sessionOpenBuild)"
-pattern = "vector/session-build-*"
-
-[[unsupported]]
-reason = "Go session wire types are on the superseded draft, not mpp-specs e702dd8 (go/protocols/mpp/intents/session.go); the runner skips session wire and bearer-proof message vectors"
-ids = [
-  "vector/session-wire-action-open-bump-reject",
-  "vector/session-wire-action-open-initial-voucher-reject",
-  "vector/session-wire-action-open-numeric-open-slot-reject",
-  "vector/session-wire-action-open-numeric-salt-reject",
-  "vector/session-wire-action-open-missing-transaction-reject",
-  "vector/session-wire-action-voucher-missing-channel-id-reject",
-  "vector/session-wire-action-voucher-signature-type-reject",
-  "vector/session-wire-action-voucher-numeric-cumulative-reject",
-  "vector/session-wire-action-voucher-missing-signature-type-reject",
-  "vector/session-wire-action-topup-frozen",
-  "vector/session-wire-action-topup-missing-amount-reject",
-  "vector/session-wire-action-use-frozen",
-  "vector/session-wire-action-use-proof-type-reject",
-  "vector/session-wire-action-close-operator-frozen",
-  "vector/session-wire-request-operator-sponsored-frozen",
-  "vector/session-wire-request-missing-network-reject",
-  "vector/session-wire-request-numeric-recent-slot-reject",
-  "vector/session-wire-request-voucher-signer-unknown-reject",
-  "vector/session-wire-request-missing-channel-program-reject",
-  "vector/session-wire-authentication-message-frozen",
-]
-
-# V2 channel profile (payment-channels#102; mpp-specs-v2): the Go runner
-# reports the session verify and client build inputs unsupported.
-
-[[unsupported]]
-reason = "unsupported-mode: session verify input"
-ids = [
-  "vector/session-v2-server-open-hooked-accept",
-  "vector/session-v2-server-open-empty-hooks-accept",
-  "vector/session-v2-server-open-v1-discriminator-reject",
-  "vector/session-v2-server-open-plain-open-reject",
-  "vector/session-v2-server-open-hook-bundle-dropped-reject",
-  "vector/session-v2-server-open-hook-account-substituted-reject",
-  "vector/session-v2-server-open-hook-config-altered-reject",
-  "vector/session-v2-server-v1-rejects-hooked-open",
-]
-
-[[unsupported]]
-reason = "unsupported-mode: no session client open builder path (input.sessionOpenBuild)"
-ids = [
-  "vector/session-v2-build-hooked-open",
-  "vector/session-v2-build-hooks-without-version-reject",
-  "vector/session-v2-build-unsupported-version-reject",
-]
 
 [[known_failing]]
 ids = [
@@ -210,3 +104,32 @@ tracking = "FINDINGS.md#exact-prefunded-ata"
 ids = [
   "cross/x402-split-build-prefunded-primary-ata/swift/go",
 ]
+
+# draft-solana-session-00 server, client build and strict wire vectors
+# (rust/crates/conformance/src/cases/session_server.rs).
+
+[[known_failing]]
+ids = [
+  "vector/session-build-v1-advertised",
+  "vector/session-build-v1-only-advertised",
+  "vector/session-build-v1-sponsored",
+]
+reason = "the session client builds version 0 opens only (go/protocols/mpp/client/session_challenge.go highestBuildableTransactionVersion): it opens [0, 1] challenges at version 0 where the reference builds version 1 (mpp-specs-txv1: \"SHOULD build the highest one their signer can produce\") and refuses [1]-only challenges"
+tracking = "FINDINGS.md#txv1-go"
+
+[[unsupported]]
+reason = "the Go session server accepts transaction version 0 only: go/paycore/solanatx decodes legacy and version 0 messages, so a server configured with transactionVersions [0, 1] is not expressible"
+ids = [
+  "vector/session-open-v1-advertised-accept",
+  "vector/session-open-v0-with-v1-advertised-accept",
+  "vector/session-open-legacy-reject",
+  "vector/session-open-v1-compute-budget-instruction-reject",
+  "vector/session-open-v1-missing-compute-unit-limit-reject",
+  "vector/session-open-v1-priority-fee-over-cap-reject",
+]
+
+# V2 channel profile (payment-channels#102; mpp-specs-v2).
+
+[[unsupported]]
+reason = "the Go session client refuses to build a V2 hooked open (go/protocols/mpp/client ErrChannelVersionNotBuildable)"
+ids = ["vector/session-v2-build-hooked-open"]
