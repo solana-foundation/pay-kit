@@ -21,6 +21,7 @@ from solana_pay_kit.client import (
     PermissionConfigurationError,
     PermissionDeniedError,
     PermissionedPaymentTransport,
+    PermissionRejection,
     usd,
 )
 from solana_pay_kit.protocols.mpp.core.base64url import encode_json
@@ -645,7 +646,14 @@ def _usdc_mpp_challenge(amount: str) -> PaymentChallenge:
 
 @pytest.mark.parametrize(
     "error",
-    [httpx.ReadTimeout("paid response lost"), httpx.ReadError("connection closed"), RuntimeError("transport failed")],
+    [
+        httpx.ReadTimeout("paid response lost"),
+        httpx.ReadError("connection closed"),
+        RuntimeError("transport failed"),
+        # A nested paying transport can deny the paid retry; that denial is
+        # not this offer's, so it must not be collected and fall back to x402.
+        PermissionDeniedError((PermissionRejection("amount_exceeds_limit", "nested transport denied"),)),
+    ],
 )
 @pytest.mark.parametrize("protocols", [("mpp",), ("mpp", "x402")])
 async def test_paid_mpp_retry_transport_error_propagates_without_x402_fallback(
