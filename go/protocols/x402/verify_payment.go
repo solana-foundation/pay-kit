@@ -9,7 +9,9 @@ import (
 	"strconv"
 
 	solana "github.com/gagliardetto/solana-go"
+	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 )
 
 // Canonical reason codes for the envelope-level checks VerifyPaymentHeader
@@ -31,6 +33,10 @@ type ExactRoute struct {
 	Network                  string
 	Requirements             TransferRequirements
 	RequirePaymentIdentifier bool
+	// TransactionVersions are the message versions the sponsor accepts, as
+	// its offers advertise them in extra.transactionVersions; nil is absent
+	// (accepted set [0]). A legacy message is policed as version 0.
+	TransactionVersions *[]paycore.TxVersion
 }
 
 // ExactRouteConfig is the operator-facing description of an exact route.
@@ -44,6 +50,16 @@ type ExactRouteConfig struct {
 	FeePayer                 string
 	ExpectedMemo             string
 	RequirePaymentIdentifier bool
+	// TransactionVersions are the message versions the route accepts and
+	// advertises in extra.transactionVersions; nil leaves it absent ([0]).
+	TransactionVersions *[]paycore.TxVersion
+	// Splits and AtaCreationRequired are the route's extra.splits and
+	// extra.ataCreationRequired as the operator writes them (nil: absent).
+	Splits              json.RawMessage
+	AtaCreationRequired json.RawMessage
+	// SplitPolicy is the sponsor's commitment: how many splits it accepts
+	// and whether it funds ATA rent. The zero value accepts none.
+	SplitPolicy SplitPolicy
 }
 
 // NewExactRoute parses an ExactRouteConfig and resolves the asset's token
@@ -69,6 +85,17 @@ func NewExactRoute(ctx context.Context, rpc solanatx.RPCClient, cfg ExactRouteCo
 	if err != nil {
 		return ExactRoute{}, fmt.Errorf("x402: read route mint %s: %w", mint, err)
 	}
+	// Split terms are validated once, against the sponsor's commitments,
+	// when the route is configured; a route the sponsor cannot honour is
+	// refused here rather than on every payment.
+	terms := SplitTerms{PayTo: cfg.PayTo, Amount: cfg.Amount, Asset: cfg.Asset,
+		Splits: cfg.Splits, AtaCreationRequired: cfg.AtaCreationRequired}
+	var legs []PaymentLeg
+	if terms.UsesSplitTerms() {
+		if legs, err = terms.ValidatePolicy(cfg.SplitPolicy); err != nil {
+			return ExactRoute{}, err
+		}
+	}
 	return ExactRoute{
 		Network: cfg.Network,
 		Requirements: TransferRequirements{
@@ -76,17 +103,20 @@ func NewExactRoute(ctx context.Context, rpc solanatx.RPCClient, cfg ExactRouteCo
 			Mint:         mint,
 			TokenProgram: info.TokenProgram,
 			Amount:       amount,
+			Decimals:     info.Decimals,
 			FeePayer:     feePayer,
 			ExpectedMemo: cfg.ExpectedMemo,
+			Legs:         legs,
 		},
 		RequirePaymentIdentifier: cfg.RequirePaymentIdentifier,
+		TransactionVersions:      cfg.TransactionVersions,
 	}, nil
 }
 
 // VerifiedPayment is a credential that passed every pre-broadcast check.
 type VerifiedPayment struct {
 	Credential  Credential
-	Transaction *solana.Transaction
+	Transaction *txv1.Transaction
 	// RawTransaction is the decoded wire transaction, ready to cosign.
 	RawTransaction []byte
 }
@@ -143,21 +173,18 @@ func VerifyPaymentHeader(header string, route ExactRoute) (*VerifiedPayment, err
 	if err != nil {
 		return nil, VerifyFail(ReasonInvalidPayload, fmt.Sprintf("invalid payload: transaction base64: %v", err))
 	}
-	tx, err := solanatx.DecodeTransaction(rawTx)
+	tx, err := admitTransaction(rawTx, route)
 	if err != nil {
-		return nil, VerifyFail(ReasonInvalidPayload, fmt.Sprintf("invalid payload: transaction decode: %v", err))
+		return nil, err
 	}
-	if len(tx.Signatures) == 0 {
-		return nil, VerifyFail(ReasonInvalidPayload, "invalid payload: transaction carries no signatures")
-	}
-	if err := VerifyExactTransaction(tx, route.Requirements); err != nil {
+	if err := VerifyExactVersionedTransaction(tx, route.Requirements); err != nil {
 		return nil, err
 	}
 	// The client's signatures must verify over this message before the
 	// server co-signs or sends it; only the facilitator's fee-payer slot
 	// (account zero) may be empty (RULINGS SIG1).
 	feePayer := route.Requirements.FeePayer
-	if err := solanatx.VerifyClientSignatures(tx, &feePayer); err != nil {
+	if err := tx.VerifyClientSignatures(&feePayer); err != nil {
 		return nil, VerifyFail(ReasonInvalidPayload, fmt.Sprintf("invalid payload: %v", err))
 	}
 	return &VerifiedPayment{Credential: credential, Transaction: tx, RawTransaction: rawTx}, nil
@@ -187,4 +214,26 @@ func verifyAccepted(accepted *AcceptsEntry, network string, req TransferRequirem
 		return mismatch(fmt.Errorf("currency mismatch: expected %s, got %s", req.Mint, accepted.Asset))
 	}
 	return nil
+}
+
+// admitTransaction decodes a credential's wire transaction of any version
+// and admits it before any instruction is inspected (scheme_exact_svm.md
+// §1.5): a version outside the route's accepted set is
+// unsupported_transaction_version; then no address lookup tables and the
+// version's wire limits. A legacy message is policed as version 0.
+func admitTransaction(rawTx []byte, route ExactRoute) (*txv1.Transaction, error) {
+	tx, err := txv1.Decode(rawTx)
+	if err != nil {
+		return nil, VerifyFail(ReasonInvalidPayload, fmt.Sprintf("invalid payload: transaction decode: %v", err))
+	}
+	if len(tx.Signatures) == 0 {
+		return nil, VerifyFail(ReasonInvalidPayload, "invalid payload: transaction carries no signatures")
+	}
+	if _, err := txv1.CheckEnvelope(tx, txv1.Accepted(route.TransactionVersions)); err != nil {
+		if errors.Is(err, txv1.ErrVersionNotAccepted) {
+			return nil, VerifyFail(ReasonUnsupportedTransactionVersion, ReasonUnsupportedTransactionVersion+": "+err.Error())
+		}
+		return nil, VerifyFail(reasonTransaction, reasonTransaction+": "+err.Error())
+	}
+	return tx, nil
 }

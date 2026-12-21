@@ -15,6 +15,7 @@ import (
 	"github.com/gagliardetto/solana-go/rpc"
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/paykit"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	proto "github.com/solana-foundation/pay-kit/go/protocols/x402"
@@ -365,11 +366,11 @@ func (a *Adapter) reconcilePending(ctx context.Context, gate *paykit.Gate, repla
 // transaction whose every signature verifies against its message: a forged
 // signature is refused before anything is claimed or sent.
 func transactionReplayKey(wire []byte) (string, error) {
-	tx, err := solanatx.DecodeTransaction(wire)
+	tx, err := txv1.Decode(wire)
 	if err != nil {
 		return "", fmt.Errorf("transaction decode: %w", err)
 	}
-	signature, err := solanatx.VerifiedSignature(tx)
+	signature, err := tx.VerifiedSignature()
 	if err != nil {
 		return "", err
 	}
@@ -496,12 +497,13 @@ func (a *Adapter) transferRequirements(gate *paykit.Gate) (proto.TransferRequire
 		Mint:         mint,
 		TokenProgram: tokenProgram,
 		Amount:       amount,
+		Decimals:     proto.StablecoinDecimals,
 		FeePayer:     feePayer,
 		ExpectedMemo: gate.Desc,
 	}, nil
 }
 
-func (a *Adapter) cosign(ctx context.Context, tx *solana.Transaction, rawTx []byte) ([]byte, error) {
+func (a *Adapter) cosign(ctx context.Context, tx *txv1.Transaction, rawTx []byte) ([]byte, error) {
 	operator, err := solana.PublicKeyFromBase58(string(a.signer.Pubkey()))
 	if err != nil {
 		return nil, fmt.Errorf("operator pubkey: %w", err)
@@ -518,25 +520,20 @@ func (a *Adapter) cosign(ctx context.Context, tx *solana.Transaction, rawTx []by
 	if cosignIdx < 0 {
 		return rawTx, nil
 	}
-	msgBytes, err := tx.Message.MarshalBinary()
-	if err != nil {
-		return nil, fmt.Errorf("marshal message: %w", err)
-	}
-	signature, err := a.signer.Sign(ctx, msgBytes)
+	// The bytes this transaction's version signs: a version-1 message is
+	// signed over its 0x81 encoding.
+	signature, err := a.signer.Sign(ctx, tx.Message.SignedBytes())
 	if err != nil {
 		return nil, fmt.Errorf("operator sign: %w", err)
 	}
 	if len(signature) != 64 {
 		return nil, fmt.Errorf("operator signature length %d, want 64", len(signature))
 	}
-	offset := 1 + cosignIdx*64
-	if offset+64 > len(rawTx) {
-		return nil, errors.New("signature slot offset out of range")
+	cosigned, err := tx.WithSignature(cosignIdx, solana.SignatureFromBytes(signature))
+	if err != nil {
+		return nil, err
 	}
-	wire := make([]byte, len(rawTx))
-	copy(wire, rawTx)
-	copy(wire[offset:offset+64], signature)
-	return wire, nil
+	return cosigned.Bytes(), nil
 }
 
 func (a *Adapter) awaitConfirmation(ctx context.Context, signature solana.Signature) error {
