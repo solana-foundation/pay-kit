@@ -41,9 +41,9 @@ overrides:
   'picomatch@2.3.1': '2.3.2'
   postcss: '8.5.23'
   source-map-js: '1.2.2'
-  # GHSA-587h-7wmj-h5pm and siblings (launch-editor, fs.allow, custom
-  # middleware), patched in 8.1.6. Reaches us via vitest.
-  vite: '>=8.1.6 <9'
+  # GHSA-587h-7wmj-h5pm and siblings, patched in 8.1.6, and the network-exposed
+  # dev server RCE, patched in 8.3.7. Reaches us via vitest.
+  vite: '~8.3.7'
   # GHSA-g7r4-m6w7-qqqr: dev-server file read on Windows, patched in 0.28.1.
   # Reaches us via tsx, tsup and vite.
   esbuild: '>=0.28.1 <0.29'
