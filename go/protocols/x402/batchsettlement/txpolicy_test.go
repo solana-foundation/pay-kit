@@ -85,9 +85,10 @@ func memoIx(data string) solana.Instruction {
 func budgetIx(tag byte, value uint64, size int) solana.Instruction {
 	data := make([]byte, size)
 	data[0] = tag
-	if size == 5 {
+	switch size {
+	case 5:
 		binary.LittleEndian.PutUint32(data[1:], uint32(value))
-	} else if size == 9 {
+	case 9:
 		binary.LittleEndian.PutUint64(data[1:], value)
 	}
 	return solana.NewInstruction(txv1.ComputeBudgetProgram, solana.AccountMetaSlice{}, data)
@@ -432,7 +433,7 @@ func TestSetupPolicyBoundsVersionOneHeaders(t *testing.T) {
 	k := newSetupKit(t)
 	expected := k.expectations()
 	expected.AcceptedVersions = []txv1.Version{txv1.V0, txv1.V1}
-	limit, loaded := uint32(200_000), uint32(txv1.MaxLoadedAccountsDataSizeBytes)
+	limit, loaded := uint32(200_000), txv1.MaxLoadedAccountsDataSizeBytes
 	valid := txv1.Config{ComputeUnitLimit: &limit, LoadedAccountsDataSizeLimit: &loaded}
 	if _, err := ValidateSetupTransaction(k.signV1(t, k.openSet(t), valid), SetupOpen, expected, setupDeposit, &k.slot); err != nil {
 		t.Fatalf("version-1 open: %v", err)

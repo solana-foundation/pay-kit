@@ -21,7 +21,7 @@ func (failingSigner) Sign([]byte) (solana.Signature, error) {
 func cosignable(t *testing.T) (*Transaction, testSigner, testSigner) {
 	t.Helper()
 	payer, sponsor := newSigner(7), newSigner(9)
-	loaded := uint32(MaxLoadedAccountsDataSizeBytes)
+	loaded := MaxLoadedAccountsDataSizeBytes
 	limit := uint32(50_000)
 	config := Config{ComputeUnitLimit: &limit, LoadedAccountsDataSizeLimit: &loaded}
 	tx, err := BuildPartiallySigned(V1, sponsor.PublicKey(),
