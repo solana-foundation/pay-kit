@@ -507,16 +507,18 @@ func TestOpenerBuildsVersionOneWhenAdvertised(t *testing.T) {
 	if err != nil {
 		t.Fatalf("not a version 1 transaction: %v", err)
 	}
-	config := tx.Config
+	if tx.Message.Format != txv1.FormatV1 {
+		t.Fatalf("format = %d, want version 1", tx.Message.Format)
+	}
+	config := tx.Message.Config
 	if config.ComputeUnitLimit == nil || *config.ComputeUnitLimit != openComputeUnitLimit ||
-		config.LoadedAccountsDataSizeLimitBytes == nil || *config.LoadedAccountsDataSizeLimitBytes != txv1.MaxLoadedAccountsDataSizeBytes {
+		config.LoadedAccountsDataSizeLimit == nil || *config.LoadedAccountsDataSizeLimit != txv1.MaxLoadedAccountsDataSizeBytes {
 		t.Fatalf("config = %+v", config)
 	}
 	if len(tx.Message.Instructions) != 1 {
 		t.Fatalf("instructions = %d, want the open alone (no ComputeBudget)", len(tx.Message.Instructions))
 	}
-	message, _ := tx.MessageBytes()
-	if !tx.Signatures[0].Verify(payer.PublicKey(), message) {
+	if !tx.Signatures[0].Verify(payer.PublicKey(), tx.Message.SignedBytes()) {
 		t.Fatal("the payer's signature does not cover the version 1 message")
 	}
 }
