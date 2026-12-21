@@ -687,6 +687,14 @@ def _session_server(
         optional["idle_timeout_seconds"] = _u64(server["idleTimeoutSeconds"], "idleTimeoutSeconds")
     if server.get("voucherSigner") is not None:
         optional["voucher_signer"] = server["voucherSigner"]
+    if server.get("channelProgram") is not None:
+        optional["channel_program"] = server["channelProgram"]
+    if server.get("channelVersion") is not None:
+        optional["channel_version"] = server["channelVersion"]
+    if "channelHooks" in server and server["channelHooks"] is not None:
+        from solana_pay_kit._paycore.paymentchannels_v2 import ChannelHooks
+
+        optional["channel_hooks"] = ChannelHooks.from_dict(server["channelHooks"])
     config = SessionConfig(
         operator=server["operator"],
         recipient=server["recipient"],
@@ -942,7 +950,8 @@ _SESSION_REJECT_PATTERNS: list[tuple[str, str]] = [
 
 # Client refusals of an out-of-spec challenge (mirrors ``build_code_for``).
 _SESSION_BUILD_REJECT = (
-    r"challenge|network|program|tokenprogram|feepayerkey|operator|spl token|graceperiod|decimals|invalid"
+    r"challenge|network|program|tokenprogram|feepayerkey|operator|spl token|graceperiod|decimals|invalid|"
+    r"channelhooks|channel version|channel abi|v2 channel"
 )
 
 

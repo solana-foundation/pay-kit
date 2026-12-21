@@ -25,7 +25,11 @@ from solders.keypair import Keypair  # type: ignore[import-untyped]
 from solders.pubkey import Pubkey  # type: ignore[import-untyped]
 
 from solana_pay_kit._paycore.mints import resolve_stablecoin_mint
-from solana_pay_kit._paycore.paymentchannels import PROGRAM_ID
+from solana_pay_kit._paycore.paymentchannels_v2 import (
+    ChannelHooks,
+    build_open_instruction_with_hooks,
+    resolve_channel_deployment,
+)
 from solana_pay_kit._paycore.solana import (
     TOKEN_2022_PROGRAM,
     TOKEN_PROGRAM,
@@ -141,6 +145,10 @@ class PaymentChannelOpen:
     token_program: Pubkey
     #: On-chain program that owns the channel account.
     program_id: Pubkey
+    #: Channel ABI version selected by the challenge (1 = V1 open, 2 = hooked).
+    channel_version: int = 1
+    #: Hook policy committed by a V2 open; ``None`` on a V1 channel.
+    channel_hooks: ChannelHooks | None = None
 
     def open_channel_params(self) -> OpenChannelParams:
         """Return the instruction-builder params for this open.
@@ -327,6 +335,12 @@ def derive_payment_channel_open(
             Distribution(recipient=_parse_pubkey(split.recipient, "split recipient"), bps=split.share_bps)
             for split in details.distribution_splits
         ]
+    deployment = resolve_channel_deployment(
+        channel_program=program_id,
+        channel_version=details.channel_version,
+        channel_hooks=details.channel_hooks,
+        network=network,
+    )
     salt = options.salt if options.salt is not None else unique_salt()
     open_slot = options.open_slot
     if open_slot is not None:
@@ -355,6 +369,8 @@ def derive_payment_channel_open(
         recipients=recipients,
         token_program=token_program,
         program_id=program_id,
+        channel_version=deployment.version,
+        channel_hooks=deployment.channel_hooks,
     )
 
 
@@ -376,8 +392,18 @@ def validate_session_challenge(request: SessionRequest) -> None:
         raise ValueError(f"session challenge tokenProgram {details.token_program} is neither SPL Token nor Token-2022")
     if details.grace_period_seconds is not None and details.grace_period_seconds <= 0:
         raise ValueError("session challenge gracePeriodSeconds must be greater than zero")
-    if _parse_pubkey(details.channel_program, "channelProgram") != PROGRAM_ID:
-        raise ValueError(f"session challenge names an unknown channel program {details.channel_program}")
+    try:
+        resolve_channel_deployment(
+            channel_program=details.channel_program,
+            channel_version=details.channel_version,
+            channel_hooks=details.channel_hooks,
+            network=details.network,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if "unknown channel program" in message:
+            raise ValueError(f"session challenge names an unknown channel program {details.channel_program}") from exc
+        raise
 
 
 async def verify_open_blockhash(rpc: BlockhashValidator, request: SessionRequest) -> Hash:
@@ -556,7 +582,13 @@ async def _build_open_payment_channel_tx(
     open_params = open_.open_channel_params()
     # rentPayer is pinned to the operator / fee payer already in scope.
     open_params.rent_payer = fee_payer
-    ix = build_open_instruction(open_params)
+    # A V2 challenge opens a hooked channel: ``openWithHooks`` (10) with the
+    # challenged hook policy encoded after the V1 payload and the funding
+    # pair's callback bundle appended to the V1 accounts.
+    if open_.channel_version == 2:
+        ix = build_open_instruction_with_hooks(open_params, open_.channel_hooks or ChannelHooks())
+    else:
+        ix = build_open_instruction(open_params)
     config = v1_config(min(runtime_default_unit_limit(1), _OPEN_MAX_COMPUTE_UNIT_LIMIT), 0) if version == 1 else None
     try:
         wire = await build_partially_signed_transaction(
