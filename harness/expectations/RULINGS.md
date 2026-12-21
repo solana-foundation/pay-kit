@@ -478,6 +478,29 @@ Vectors: `charge-verify-forged-client-signature-reject`,
 `x402-exact-verify-truncated-signatures-reject`. Upstream: state the check in
 both specs' verification steps.
 
+## Paying clients (both protocols)
+
+**PAY1. A client that sent a credential never pays that request again over
+another rail.** Neither spec covers a client that accepts both protocols. MPP
+has the client pick one challenge (“clients SHOULD select one based on their
+capabilities and user preferences”) and send one credential (“Clients MUST
+send only one Payment credential in the subsequent request”). x402 warns that
+a failed settlement can still land (“the transaction may still confirm on
+chain”) and that the caller must “reconcile on chain before deciding whether
+to retry”. Read together: once the paid retry has left the client, its outcome
+is final for that request. A transport error, timeout, cancellation or any
+error the send raises goes to the caller, and a 402 or 5xx answer is returned
+to the caller unchanged. The client never takes either as a reason to build a
+credential for the other protocol, because the first one may already be
+settled. Falling back is allowed only before anything is sent, when the
+preferred offer is denied or cannot be built. A vector cannot express this
+(it is a send, a failure and a second decision), so every auto-paying client
+covers it with unit tests: Python `test_paykit_client_permissions.py`
+(`test_paid_*`), TypeScript `client.test.ts` (`paid MPP retry`), Kotlin
+`StackedInterceptorsTest`. Rust, Go and Swift clients send at most one paid
+retry and have no fallback. Upstream: state the rule in the core spec's
+client section and in x402 §9.
+
 ## Harness consequences
 
 - Where the specs leave a verdict to the implementation (a sponsor's
