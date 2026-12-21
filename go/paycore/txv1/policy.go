@@ -3,6 +3,7 @@ package txv1
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -39,6 +40,12 @@ type Error struct {
 }
 
 func (e *Error) Error() string { return e.Message }
+
+// IsKind reports whether err is, or wraps, a policy refusal of kind.
+func IsKind(err error, kind ErrorKind) bool {
+	var policy *Error
+	return errors.As(err, &policy) && policy.Kind == kind
+}
 
 func fail(kind ErrorKind, format string, args ...any) *Error {
 	return &Error{Kind: kind, Message: fmt.Sprintf(format, args...)}

@@ -230,7 +230,7 @@ func admitTransaction(rawTx []byte, route ExactRoute) (*txv1.Transaction, error)
 		return nil, VerifyFail(ReasonInvalidPayload, "invalid payload: transaction carries no signatures")
 	}
 	if _, err := txv1.CheckEnvelope(tx, txv1.Accepted(route.TransactionVersions)); err != nil {
-		if errors.Is(err, txv1.ErrVersionNotAccepted) {
+		if txv1.IsKind(err, txv1.KindUnsupportedVersion) {
 			return nil, VerifyFail(ReasonUnsupportedTransactionVersion, ReasonUnsupportedTransactionVersion+": "+err.Error())
 		}
 		return nil, VerifyFail(reasonTransaction, reasonTransaction+": "+err.Error())

@@ -155,8 +155,7 @@ func setupFormOf(tx *txv1.Transaction, programID solana.PublicKey) (SetupForm, e
 func checkEnvelope(tx *txv1.Transaction, expected TransactionExpectations, label string) (solana.PublicKey, error) {
 	message := &tx.Message
 	if version, err := txv1.CheckEnvelope(tx, expected.AcceptedVersions); err != nil {
-		var policy *txv1.Error
-		if errors.As(err, &policy) && policy.Kind == txv1.KindUnsupportedVersion {
+		if txv1.IsKind(err, txv1.KindUnsupportedVersion) {
 			return solana.PublicKey{}, fail(CodeUnsupportedTxVersion,
 				fmt.Sprintf("%s transaction is version %d, which this sponsor does not accept", label, version))
 		}

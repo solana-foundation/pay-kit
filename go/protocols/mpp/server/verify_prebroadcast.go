@@ -1,8 +1,6 @@
 package server
 
 import (
-	"errors"
-
 	solana "github.com/gagliardetto/solana-go"
 
 	"github.com/solana-foundation/pay-kit/go/paycore"
@@ -112,7 +110,7 @@ func verifyChargeEnvelope(tx *txv1.Transaction, currency string, details paycore
 			"legacy transaction version is not accepted; servers MUST reject a legacy message")
 	}
 	if _, err := txv1.CheckEnvelope(tx, accepted); err != nil {
-		if errors.Is(err, txv1.ErrVersionNotAccepted) {
+		if txv1.IsKind(err, txv1.KindUnsupportedVersion) {
 			return core.WrapError(paycore.ErrCodeUnsupportedTxVersion, "unsupported transaction version", err)
 		}
 		return core.WrapError(core.ErrCodeInvalidPayload, "invalid payload", err)
