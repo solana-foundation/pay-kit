@@ -192,6 +192,16 @@ function withHeader(request: Request, name: string, value: string): Request {
 }
 
 /**
+ * Sends the single paid retry of an MPP credential. Callers invoke it outside
+ * any `try`: once the credential leaves the client the server may settle it
+ * even if the response is lost, so whatever this throws must reach the caller
+ * and never fall back to paying over x402.
+ */
+async function sendPaid(request: Request, authorization: string): Promise<Response> {
+    return await nativeFetch(withHeader(request, 'Authorization', authorization));
+}
+
+/**
  * Creates a PayKit client: a `fetch` that pays `402`s over x402 or MPP,
  * dispatched by the server's challenge. The client counterpart to
  * {@link import('../paykit.js').createPayKit}.
@@ -305,6 +315,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                 );
                 const mint = resolveStablecoinMint(challenge.request.currency, challengeNetwork);
                 if (mint) {
+                    let authorizationHeader: string | undefined;
                     try {
                         const amount = challengeAmount(challenge.request.amount);
                         const authorization = permissions.authorize({
@@ -326,11 +337,13 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                             rpcUrl: options.rpcUrl,
                             signer: options.signer,
                         });
-                        const authorizationHeader = await method.createCredential({ challenge });
-                        return await nativeFetch(withHeader(request, 'Authorization', authorizationHeader));
+                        authorizationHeader = await method.createCredential({ challenge });
                     } catch (error) {
                         if (!(error instanceof PermissionDeniedError)) throw error;
                         rejections.push(...error.rejections);
+                    }
+                    if (authorizationHeader !== undefined) {
+                        return await sendPaid(request, authorizationHeader);
                     }
                 }
             } else if (intent === 'subscription') {
@@ -339,6 +352,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                 );
                 const subscriptionTerms = subscriptionRequest(subscriptionChallenge?.request);
                 if (subscriptionChallenge && subscriptionTerms) {
+                    let authorizationHeader: string | undefined;
                     try {
                         const challengeNetwork = normalizeNetwork(
                             subscriptionTerms.methodDetails.network ?? 'mainnet',
@@ -360,13 +374,15 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                             rpcUrl: options.rpcUrl,
                             signer: options.signer,
                         });
-                        const authorizationHeader = await method.createCredential({
+                        authorizationHeader = await method.createCredential({
                             challenge: subscriptionChallenge as never,
                         });
-                        return await nativeFetch(withHeader(request, 'Authorization', authorizationHeader));
                     } catch (error) {
                         if (!(error instanceof PermissionDeniedError)) throw error;
                         rejections.push(...error.rejections);
+                    }
+                    if (authorizationHeader !== undefined) {
+                        return await sendPaid(request, authorizationHeader);
                     }
                 }
             }

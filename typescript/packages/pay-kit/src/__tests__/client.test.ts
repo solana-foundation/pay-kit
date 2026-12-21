@@ -495,6 +495,91 @@ describe('createPayKitClient', () => {
         });
     });
 
+    describe('paid MPP retry', () => {
+        /** A 402 offering a payable MPP charge and an x402 `exact` alternative. */
+        async function dualOffer(): Promise<Response> {
+            const mint = resolveStablecoinMint('USDC', 'mainnet');
+            if (!mint) throw new Error('missing mainnet USDC mint');
+            const merchant = await generateKeyPairSigner();
+            const challenge = Challenge.serialize({
+                id: 'paid-retry',
+                intent: 'charge',
+                method: 'solana',
+                realm: 'test',
+                request: {
+                    amount: '1000',
+                    currency: mint,
+                    methodDetails: {
+                        decimals: 6,
+                        network: 'mainnet',
+                        recentBlockhash: 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N',
+                        tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                    },
+                    recipient: merchant.address,
+                },
+            });
+            const paymentRequired = btoa(
+                JSON.stringify({
+                    accepts: [
+                        {
+                            amount: '1000',
+                            asset: mint,
+                            extra: { feePayer: merchant.address },
+                            maxTimeoutSeconds: 60,
+                            network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                            payTo: merchant.address,
+                            scheme: 'exact',
+                        },
+                    ],
+                    x402Version: 2,
+                }),
+            );
+            return response(402, { 'payment-required': paymentRequired, 'www-authenticate': challenge });
+        }
+
+        /** Answers the probe with `offer`, then settles the paid retry with `paid`. */
+        function serve(offer: Response, paid: () => Promise<Response>): Request[] {
+            const sent: Request[] = [];
+            mockFetch.mockImplementation((input: RequestInfo | URL) => {
+                if (!(input instanceof Request)) throw new Error('client sent a non-Request');
+                sent.push(input);
+                return sent.length === 1 ? Promise.resolve(offer) : paid();
+            });
+            return sent;
+        }
+
+        // Once the MPP credential is sent the server may settle it even when
+        // the response is lost, so no error on that send may fall back to x402.
+        it.each([
+            ['a network error', new TypeError('fetch failed')],
+            ['an abort', new DOMException('aborted', 'AbortError')],
+            [
+                'a nested payer denial',
+                new PermissionDeniedError([{ code: 'amount_exceeds_limit', message: 'nested fetch denied' }]),
+            ],
+        ])('propagates %s on the paid retry without paying over x402', async (_name, error) => {
+            const sent = serve(await dualOffer(), () => Promise.reject(error));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            await expect(client.fetch('https://api.test/paid')).rejects.toBe(error);
+
+            expect(sent).toHaveLength(2);
+            expect(sent[1]!.headers.get('authorization')).toMatch(/^Payment /);
+            expect(sent[1]!.headers.get('payment-signature')).toBeNull();
+        });
+
+        it.each([402, 500])('returns a %i answer to the paid retry without paying over x402', async status => {
+            const paid = response(status);
+            const sent = serve(await dualOffer(), () => Promise.resolve(paid));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect(await client.fetch('https://api.test/paid')).toBe(paid);
+
+            expect(sent).toHaveLength(2);
+            expect(sent[1]!.headers.get('authorization')).toMatch(/^Payment /);
+        });
+    });
+
     it('denies an MPP split to a recipient outside the allowlist before signing', async () => {
         const mint = resolveStablecoinMint('USDC', 'mainnet');
         if (!mint) throw new Error('missing mainnet USDC mint');
