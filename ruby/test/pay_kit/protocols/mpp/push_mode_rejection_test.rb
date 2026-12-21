@@ -42,6 +42,24 @@ class PushModeRejectionTest < Minitest::Test
     end
   end
 
+  # A fee-sponsored route rejects every push credential, so opting in beside
+  # a fee payer is refused when the method is built, not at the first payment.
+  def test_charge_refuses_push_opt_in_beside_a_fee_payer
+    options = {recipient: pubkey(1), currency: "SOL", rpc: Object.new, fee_payer: Object.new}
+
+    error = assert_raises(PayKit::Protocols::Mpp::Error) do
+      PayKit::Protocols::Mpp::Protocol::Solana.charge(**options, accept_push_mode: true)
+    end
+    assert_match(/accept_push_mode cannot be combined with a fee payer/, error.message)
+
+    # Positive controls: the fee payer alone, and a non-boolean flag (which
+    # never opts in), both build a method.
+    [{}, {accept_push_mode: false}, {accept_push_mode: "true"}].each do |flags|
+      method = PayKit::Protocols::Mpp::Protocol::Solana.charge(**options, **flags)
+      refute_nil method.fee_payer, flags.inspect
+    end
+  end
+
   private
 
   def stub_credential(payload:)
