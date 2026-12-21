@@ -21,4 +21,3 @@ func TestTxVersionsParseStrictly(t *testing.T) {
 		t.Fatalf("marshal = %s %v", out, err)
 	}
 }
-
