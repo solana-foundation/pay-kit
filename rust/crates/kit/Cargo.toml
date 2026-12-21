@@ -60,6 +60,10 @@ confidential = [
 # Single confidential-settlement worker run-loop (tokio actor) + the orphan
 # sweeper. Needs the server (tokio) + confidential settlement primitives.
 worker = ["confidential", "server"]
+# Post-quantum signers (SIMD-0759 ML-DSA-44 typed signers): seed-derived
+# keys, version-2 transactions, ML-DSA payment-channel vouchers. Experimental:
+# targets edgenet and the payment-channels `pq` channel only.
+pq = ["dep:ml-dsa"]
 # Settlement test/demo harness (open real channels, fund, drive + observe).
 testkit = []
 # Generated program-client account fetch helpers (RPC). Off by default — the
@@ -178,6 +182,8 @@ getrandom = "0.3"
 # Crypto (HMAC challenge IDs + SHA-256 distribution hash + voucher verification)
 hmac = "0.12"
 sha2 = "0.10"
+# FIPS 204 ML-DSA (RustCrypto), the crate the SIMD-0759 reference SDK uses.
+ml-dsa = { version = "0.1.3", default-features = false, optional = true }
 ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "batch"] }
 # Direct dep only to pre-filter degenerate (small-order R) batch-verify inputs
 # the same way ed25519-dalek's own `verify_strict` does internally; version
