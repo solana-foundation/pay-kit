@@ -18,6 +18,7 @@ testkit = ["solana-pay-kit/testkit"]
 otel = ["solana-pay-kit/otel"]
 confidential = ["solana-pay-kit/confidential"]
 worker = ["solana-pay-kit/worker"]
+pq = ["solana-pay-kit/pq"]
 
 [dependencies]
 solana-pay-kit = { path = "../kit", features = ["mpp", "x402", "server", "client"] }
@@ -54,6 +55,11 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 reqwest = { version = "0.12.28", default-features = false, features = ["json"] }
 solana-account = "^4"
 solana-commitment-config = { version = "3.0", default-features = false }
+# Post-quantum session e2e (feature `pq`): Ed25519 merchant keys and seeds.
+ed25519-dalek = "2"
+sha2 = "0.10"
+base64 = "0.22"
+solana-hash = { version = "4.4", default-features = false }
 
 [[test]]
 name = "settlement_onchain"
@@ -69,3 +75,8 @@ required-features = ["confidential", "worker"]
 name = "credit_provider_session_surfnet"
 path = "tests/credit_provider_session_surfnet.rs"
 required-features = ["testkit"]
+
+[[test]]
+name = "pq_session_edgenet"
+path = "tests/pq_session_edgenet.rs"
+required-features = ["pq"]
