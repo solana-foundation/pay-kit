@@ -70,10 +70,19 @@ state the order.
 **C7. Push mode is opt-in on Pay Kit servers.** “Push mode does not require
 the on-chain transaction to carry a challenge-specific marker.” A signature
 can therefore match more than one challenge. Pay Kit rejects signature
-credentials by default, before fetching the transaction. This is an SDK
-policy. Opting in still cannot override the fee sponsorship restriction.
-The TypeScript and Ruby server tests share `test/fixtures/charge-push-policy.json`
-because the offline transaction verifier does not receive server settings.
+credentials by default, before fetching the transaction or claiming the
+signature, and only the boolean `true` opts in (a string such as `"false"`
+does not). This is an SDK policy: the spec lists `type="signature"` as a
+fallback and never requires a server to accept it. Opting in still cannot
+override the fee sponsorship restriction (“Servers MUST reject
+`type="signature"` credentials when the challenge specifies `feePayer:
+true`.”), so a server that configures both refuses to start (TypeScript and
+Ruby; the other servers reject each such credential at verification).
+No vector expresses this rule: a charge verify vector carries a
+`transaction` and no server configuration, so the testee cannot be told
+whether push mode is on. The TypeScript, Ruby, Python and Lua server tests
+share `test/fixtures/charge-push-policy.json` instead; Rust, Go and PHP take
+a typed boolean and test their default in their own suites.
 
 ## MPP core
 
