@@ -41,6 +41,15 @@ const openInstructionDiscriminator = 1
 // enum currently drops the IDL's explicit discriminators and starts at zero.
 const channelAccountDiscriminator = 1
 
+// channelAccountV1SizeBytes is the V1 channel account size. The Go session
+// server has no channelVersion configuration and builds only the V1 open
+// (discriminator 1), so it is V1-only: a hooked V2 account (1121 bytes,
+// version 2, opened by discriminator 10) is refused rather than decoded.
+const channelAccountV1SizeBytes = 256
+
+// channelAccountV1Version is the version byte of a V1 channel account.
+const channelAccountV1Version = 1
+
 // VerifyOpenTxExpected carries the challenge-side values a client-submitted
 // open transaction is validated against.
 type VerifyOpenTxExpected struct {
@@ -380,16 +389,16 @@ func readConfirmedOpenChannel(ctx context.Context, expected VerifyOpenTxExpected
 		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account has invalid program ownership")
 	}
 	data := info.Value.Data.GetBinary()
-	// The generated decoder targets the pinned v1 program's 256-byte layout;
-	// decoding a different header or trailing extension as v1 is unsafe.
-	if len(data) != 256 {
-		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account has unsupported size %d", len(data))
+	// The generated decoder targets the V1 layout; decoding a V2 header or a
+	// trailing hook configuration as V1 is unsafe.
+	if len(data) != channelAccountV1SizeBytes {
+		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account has unsupported size %d (this server verifies only V1 channels)", len(data))
 	}
 	var channel pcgen.Channel
 	if err := channel.UnmarshalWithDecoder(bin.NewBorshDecoder(data)); err != nil {
 		return VerifyOpenTxResult{}, fmt.Errorf("decode confirmed channel: %w", err)
 	}
-	if channel.Discriminator != channelAccountDiscriminator || channel.Version != 1 {
+	if channel.Discriminator != channelAccountDiscriminator || channel.Version != channelAccountV1Version {
 		return VerifyOpenTxResult{}, fmt.Errorf("confirmed channel account has unsupported discriminator or version")
 	}
 	if channel.Status != uint8(pcgen.ChannelStatus_Open) || channel.ClosureStartedAt != 0 || channel.PayerWithdrawnAt != 0 ||

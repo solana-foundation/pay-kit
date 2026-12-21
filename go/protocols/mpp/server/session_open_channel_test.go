@@ -121,6 +121,15 @@ func TestOpenRequiresConfirmedMatchingChannel(t *testing.T) {
 		{name: "wrong discriminator", mutate: func(c *pcgen.Channel) { c.Discriminator++ }},
 		{name: "zero discriminator", mutate: func(c *pcgen.Channel) { c.Discriminator = 0 }},
 		{name: "unsupported version", mutate: func(c *pcgen.Channel) { c.Version++ }},
+		// A hooked V2 account at the same address: version 2, 1121 bytes.
+		{name: "v2 hooked layout", mutate: func(c *pcgen.Channel) { c.Version = 2 }, changeRPC: func(r *sessionChannelRPC) {
+			v2 := make([]byte, 1121)
+			copy(v2, r.account.Data.GetBinary())
+			r.account.Data = rpc.DataBytesOrJSONFromBytes(v2)
+		}},
+		{name: "v1 header with trailing bytes", changeRPC: func(r *sessionChannelRPC) {
+			r.account.Data = rpc.DataBytesOrJSONFromBytes(append(r.account.Data.GetBinary(), 0))
+		}},
 		{name: "closed channel", mutate: func(c *pcgen.Channel) { c.Status++ }},
 		{name: "wrong bump", mutate: func(c *pcgen.Channel) { c.Bump-- }},
 		{name: "wrong payer", mutate: func(c *pcgen.Channel) { c.Payer = testutil.NewPrivateKey().PublicKey() }},
