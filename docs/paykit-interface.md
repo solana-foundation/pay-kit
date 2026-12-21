@@ -260,6 +260,16 @@ resp.payment                                # Payment receipt, same noun as serv
 Python's current `x402_async_client(signer, rpc)` is protocol-named and
 x402-only; it becomes `pay_kit.client(...)` with protocol selection driven by
 the server's `accepts[]`, preferring the first entry the client can satisfy.
+
+When a server offers both protocols, a client that accepts both pays over
+x402. Its own `accept` list is ordered the same way as the server's, with
+`[x402, mpp]` as the default, and a caller who wants MPP first lists it first
+(Kotlin: `preference(ProtocolPreference.MPP_FIRST)`). The client moves to the
+next protocol only before anything is sent, when the earlier one's offer is
+missing, denied by the client's permissions or cannot be built, and never
+after a credential was sent (RULINGS PAY1). Registration order of
+per-protocol handlers never decides.
+
 The protocol-level builders (`parse_challenge`, `build_payment_header`,
 `build_credential_header`) remain available under `protocols/` for power users.
 

@@ -520,8 +520,10 @@ preferred offer is denied or cannot be built. A vector cannot express this
 (it is a send, a failure and a second decision), so every auto-paying client
 covers it with unit tests: Python `test_paykit_client_permissions.py`
 (`test_paid_*`), TypeScript `client.test.ts` (`paid MPP retry`), Kotlin
-`StackedInterceptorsTest`. Rust, Go and Swift clients send at most one paid
-retry and have no fallback. Upstream: state the rule in the core spec's
+`StackedInterceptorsTest`. Rust sends at most one paid retry and falls back
+only on a permission denial, before signing; Go and Swift clients answer one
+protocol each and have no fallback. Every client that accepts both tries x402
+first unless the caller orders MPP first (docs/paykit-interface.md). Upstream: state the rule in the core spec's
 client section and in x402 §9.
 
 ## Harness consequences
