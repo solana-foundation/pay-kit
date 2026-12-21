@@ -495,9 +495,13 @@ describe('createPayKitClient', () => {
         });
     });
 
-    describe('paid MPP retry', () => {
-        /** A 402 offering a payable MPP charge and an x402 `exact` alternative. */
-        async function dualOffer(): Promise<Response> {
+    describe('rail selection and the paid retry', () => {
+        const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+
+        type Offer = { mpp?: boolean; x402?: boolean; x402Network?: string };
+
+        /** A 402 offering a payable MPP charge and/or an x402 `exact` alternative. */
+        async function dualOffer(offer: Offer = { mpp: true, x402: true }): Promise<Response> {
             const mint = resolveStablecoinMint('USDC', 'mainnet');
             if (!mint) throw new Error('missing mainnet USDC mint');
             const merchant = await generateKeyPairSigner();
@@ -526,7 +530,7 @@ describe('createPayKitClient', () => {
                             asset: mint,
                             extra: { feePayer: merchant.address },
                             maxTimeoutSeconds: 60,
-                            network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                            network: offer.x402Network ?? 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
                             payTo: merchant.address,
                             scheme: 'exact',
                         },
@@ -534,19 +538,153 @@ describe('createPayKitClient', () => {
                     x402Version: 2,
                 }),
             );
-            return response(402, { 'payment-required': paymentRequired, 'www-authenticate': challenge });
+            const headers: Record<string, string> = {};
+            if (offer.mpp === true) headers['www-authenticate'] = challenge;
+            if (offer.x402 === true) headers['payment-required'] = paymentRequired;
+            return response(402, headers);
         }
 
-        /** Answers the probe with `offer`, then settles the paid retry with `paid`. */
+        /** The JSON-RPC answers the x402 builder needs: the mint account and a blockhash. */
+        function rpcAnswer(init: RequestInit | undefined): Response {
+            const { id, method } = JSON.parse(String(init?.body)) as { id: number; method: string };
+            const mintData = new Uint8Array(82);
+            mintData[44] = 6;
+            mintData[45] = 1;
+            const result =
+                method === 'getAccountInfo'
+                    ? {
+                          context: { slot: 1 },
+                          value: {
+                              data: [Buffer.from(mintData).toString('base64'), 'base64'],
+                              executable: false,
+                              lamports: 1_461_600,
+                              owner: TOKEN_PROGRAM,
+                              rentEpoch: 0,
+                              space: 82,
+                          },
+                      }
+                    : {
+                          context: { slot: 1 },
+                          value: { blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 100 },
+                      };
+            return Response.json({ id, jsonrpc: '2.0', result });
+        }
+
+        /**
+         * Answers the probe with `offer`, then settles the paid retry with
+         * `paid`. Returns the requests sent to the resource (RPC calls are
+         * answered and left out).
+         */
         function serve(offer: Response, paid: () => Promise<Response>): Request[] {
             const sent: Request[] = [];
-            mockFetch.mockImplementation((input: RequestInfo | URL) => {
+            mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = input instanceof Request ? input.url : String(input);
+                if (url.startsWith(RPC_URL)) return Promise.resolve(rpcAnswer(init));
                 if (!(input instanceof Request)) throw new Error('client sent a non-Request');
                 sent.push(input);
                 return sent.length === 1 ? Promise.resolve(offer) : paid();
             });
             return sent;
         }
+
+        /** The rail the single paid retry used. */
+        function paidRail(sent: Request[]): 'mpp' | 'x402' {
+            expect(sent).toHaveLength(2);
+            const authorization = sent[1]!.headers.get('authorization');
+            const signature = sent[1]!.headers.get('payment-signature');
+            if (authorization !== null && signature === null) {
+                expect(authorization).toMatch(/^Payment /);
+                return 'mpp';
+            }
+            if (signature !== null && authorization === null) return 'x402';
+            throw new Error('the paid retry must carry exactly one credential');
+        }
+
+        it('pays over x402 by default when both are offered', async () => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('x402');
+        });
+
+        it('falls back to MPP when permissions deny the x402 offer', async () => {
+            // Default permissions pin mainnet; the x402 offer names devnet.
+            const sent = serve(
+                await dualOffer({ mpp: true, x402: true, x402Network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1' }),
+                () => Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it('reports the x402 denial when no rail can pay', async () => {
+            const sent = serve(
+                await dualOffer({ x402: true, x402Network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1' }),
+                () => Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ rpcUrl: RPC_URL, signer });
+
+            await expect(client.fetch('https://api.test/paid')).rejects.toBeInstanceOf(PermissionDeniedError);
+            expect(sent).toHaveLength(1);
+        });
+
+        it('pays over MPP when accept lists it first', async () => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it('pays over MPP when the request forces it', async () => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid', undefined, { protocol: 'mpp' })).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it.each(['mpp', 'x402'] as const)('pays the only offered rail, %s', async rail => {
+            const sent = serve(await dualOffer({ [rail]: true }), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe(rail);
+        });
+
+        it.each([[['mpp', 'mpp']], [['x402', 'sol']]])('refuses accept %j', accept => {
+            expect(() => createPayKitClient({ accept: accept as never, rpcUrl: RPC_URL, signer })).toThrow(
+                ConfigurationError,
+            );
+        });
+
+        // Once the x402 credential is sent the server may settle it even when
+        // the response is lost, so no error on that send may fall back to MPP.
+        it('propagates a network error on the paid x402 retry without paying over MPP', async () => {
+            const error = new TypeError('fetch failed');
+            const sent = serve(await dualOffer(), () => Promise.reject(error));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            await expect(client.fetch('https://api.test/paid')).rejects.toBe(error);
+            expect(paidRail(sent)).toBe('x402');
+        });
+
+        it.each([402, 500])('returns a %i answer to the paid x402 retry without paying over MPP', async status => {
+            const paid = response(status);
+            const sent = serve(await dualOffer(), () => Promise.resolve(paid));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect(await client.fetch('https://api.test/paid')).toBe(paid);
+            expect(paidRail(sent)).toBe('x402');
+        });
 
         // Once the MPP credential is sent the server may settle it even when
         // the response is lost, so no error on that send may fall back to x402.
@@ -557,9 +695,14 @@ describe('createPayKitClient', () => {
                 'a nested payer denial',
                 new PermissionDeniedError([{ code: 'amount_exceeds_limit', message: 'nested fetch denied' }]),
             ],
-        ])('propagates %s on the paid retry without paying over x402', async (_name, error) => {
+        ])('propagates %s on the paid MPP retry without paying over x402', async (_name, error) => {
             const sent = serve(await dualOffer(), () => Promise.reject(error));
-            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
 
             await expect(client.fetch('https://api.test/paid')).rejects.toBe(error);
 
@@ -568,10 +711,15 @@ describe('createPayKitClient', () => {
             expect(sent[1]!.headers.get('payment-signature')).toBeNull();
         });
 
-        it.each([402, 500])('returns a %i answer to the paid retry without paying over x402', async status => {
+        it.each([402, 500])('returns a %i answer to the paid MPP retry without paying over x402', async status => {
             const paid = response(status);
             const sent = serve(await dualOffer(), () => Promise.resolve(paid));
-            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
 
             expect(await client.fetch('https://api.test/paid')).toBe(paid);
 

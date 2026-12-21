@@ -257,9 +257,13 @@ const res = await client.fetch('https://api.example/paid')
 ```
 
 `client.fetch` is a `fetch`-shaped helper: on a 402 it pays with the
-matching protocol (MPP or x402) and retries the request with the
-`Authorization: Payment` credential. Pass a third argument
-(`'x402'` / `'mpp'`) to force a rail when an endpoint offers both.
+matching protocol (x402 or MPP) and retries the request once with that
+protocol's credential. When an endpoint offers both, the client pays over
+x402. It tries MPP only when the x402 offer is missing or denied by
+permissions, and never after an x402 credential was sent. To prefer MPP,
+build the client with `accept: ['mpp', 'x402']` (builder:
+`.accept(['mpp', 'x402'])`); to force one rail for a single request, pass
+`'mpp'` or `'x402'` as the third argument.
 
 The default policy allows known stablecoins on mainnet from any HTTP(S)
 origin, capped at $1 per payment. Unknown assets and other networks are

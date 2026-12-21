@@ -47,12 +47,35 @@ import {
 
 export * from './permissions.js';
 
+/**
+ * The protocols a client answers when `accept` is omitted, in preference
+ * order (docs/paykit-interface.md: "order is the advertised preference
+ * order"). x402 comes first.
+ */
+const DEFAULT_ACCEPT: readonly Protocol[] = Object.freeze(['x402', 'mpp'] as const);
+
+/** One 402 being answered: what each rail reads, and the rejections every rail adds to. */
+type PaymentAttempt = {
+    readonly origin: string;
+    readonly paymentIdentifier: string | undefined;
+    readonly probe: Response;
+    readonly rejections: PermissionRejection[];
+    readonly request: Request;
+    readonly resource: string;
+};
+
 /** Capture the caller's fetch implementation once for challenge probes and retries. */
 const nativeFetch: typeof fetch = globalThis.fetch.bind(globalThis);
 
 /** Options for {@link createPayKitClient}. */
 export type PayKitClientOptions = {
-    /** Protocols the client will pay with. Defaults to `['x402', 'mpp']`. */
+    /**
+     * Protocols the client will pay with, in preference order. When a server
+     * offers more than one, the first that can be paid is used; the next is
+     * tried only when the earlier one's offer is absent, denied by
+     * `permissions` or cannot be built, never after a credential was sent.
+     * Defaults to `['x402', 'mpp']`; pass `['mpp', 'x402']` to prefer MPP.
+     */
     readonly accept?: readonly Protocol[];
     /**
      * Highest Solana transaction message version the signer can sign.
@@ -84,7 +107,7 @@ export type PayKitFetchOptions = {
      * client generates a fresh `pay_` id when the server requires one.
      */
     readonly paymentIdentifier?: string;
-    /** Force a protocol when the server offers more than one (e.g. `'x402'`); otherwise MPP is preferred. */
+    /** Pay with this protocol only, even when the server offers more than one (e.g. `'mpp'`); otherwise the `accept` order applies, x402 first by default. */
     readonly protocol?: Protocol;
 };
 
@@ -93,9 +116,10 @@ export type PayKitClient = {
     /**
      * Like `fetch`, but transparently settles a `402`: reads the challenge,
      * pays with the matching protocol, and retries. Non-402 responses pass
-     * through untouched. When the server offers more than one protocol, pass
-     * a `protocol` (or {@link PayKitFetchOptions}) to force one (e.g.
-     * `'x402'`); otherwise MPP is preferred. x402 is answered in the version
+     * through untouched. When the server offers more than one protocol, the
+     * client's `accept` order decides (x402 first by default); pass a
+     * `protocol` (or {@link PayKitFetchOptions}) to force one (e.g. `'mpp'`).
+     * x402 is answered in the version
      * the server challenges with: a v2 `PAYMENT-REQUIRED` header gets a
      * `PAYMENT-SIGNATURE`, a legacy v1 JSON body (`x402Version: 1`) an
      * `X-PAYMENT` header.
@@ -135,7 +159,7 @@ export class PayKitClientBuilder {
         return this;
     }
 
-    /** Restrict the protocols this client may answer. */
+    /** Restrict the protocols this client may answer, in preference order; see {@link PayKitClientOptions.accept}. */
     accept(protocols: readonly Protocol[]): this {
         this.#accept = protocols;
         return this;
@@ -216,10 +240,12 @@ async function sendPaid(request: Request, authorization: string): Promise<Respon
  * @returns The client instance
  */
 export function createPayKitClient(options: PayKitClientOptions): Promise<PayKitClient> {
-    const accept = options.accept ?? ['x402', 'mpp'];
+    const accept = options.accept ?? DEFAULT_ACCEPT;
     if (accept.length === 0) throw new ConfigurationError('PayKitClient must accept at least one protocol');
+    if (new Set(accept).size !== accept.length || accept.some(rail => rail !== 'x402' && rail !== 'mpp')) {
+        throw new ConfigurationError(`accept must list x402 and/or mpp once each, got ${JSON.stringify(accept)}`);
+    }
     const acceptsX402 = accept.includes('x402');
-    const acceptsMpp = accept.includes('mpp');
     const onProgress = options.onProgress;
     const network = options.network ?? 'mainnet';
     const permissions =
@@ -292,170 +318,191 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
             ]);
         }
 
-        // `protocol` (optional) forces a rail when the server offers both;
-        // otherwise MPP is preferred (richer progress, canonical for
-        // charge/subscription), with x402 used when it's the only offer.
-        const useMpp = acceptsMpp && protocol !== 'x402';
-        const useX402 = acceptsX402 && protocol !== 'mpp';
-        const origin = new URL(probe.url || resource).origin;
-        const rejections: PermissionRejection[] = [];
-
-        if (useMpp && probe.headers.get('www-authenticate')) {
-            const intent = mppIntent(probe.headers.get('www-authenticate'));
-            if (intent === 'session') {
-                throw new ConfigurationError(
-                    'Session payments are streaming; use the dedicated session client (createSessionFetch), not client.fetch.',
-                );
-            }
-            const challenge = selectSolanaChargeChallengeFromResponse(probe);
-            if (challenge) {
-                const challengeNetwork = normalizeNetwork(
-                    challenge.request.methodDetails.network ?? 'mainnet',
-                    network,
-                );
-                const mint = resolveStablecoinMint(challenge.request.currency, challengeNetwork);
-                if (mint) {
-                    let authorizationHeader: string | undefined;
-                    try {
-                        const amount = challengeAmount(challenge.request.amount);
-                        const authorization = permissions.authorize({
-                            amount,
-                            destinations: chargeDestinations(
-                                challenge.request.recipient,
-                                amount,
-                                challenge.request.methodDetails.splits,
-                            ),
-                            mint,
-                            network: challengeNetwork,
-                            origin,
-                        });
-                        const method = solana.charge({
-                            expectedNetwork: challengeNetwork,
-                            maxAmount: authorization.maxAmountAtomic,
-                            maxTransactionVersion,
-                            onProgress: forward,
-                            rpcUrl: options.rpcUrl,
-                            signer: options.signer,
-                        });
-                        authorizationHeader = await method.createCredential({ challenge });
-                    } catch (error) {
-                        if (!(error instanceof PermissionDeniedError)) throw error;
-                        rejections.push(...error.rejections);
-                    }
-                    if (authorizationHeader !== undefined) {
-                        return await sendPaid(request, authorizationHeader);
-                    }
-                }
-            } else if (intent === 'subscription') {
-                const subscriptionChallenge = Challenge.fromResponseList(probe).find(
-                    candidate => candidate.method === 'solana' && candidate.intent === 'subscription',
-                );
-                const subscriptionTerms = subscriptionRequest(subscriptionChallenge?.request);
-                if (subscriptionChallenge && subscriptionTerms) {
-                    let authorizationHeader: string | undefined;
-                    try {
-                        const challengeNetwork = normalizeNetwork(
-                            subscriptionTerms.methodDetails.network ?? 'mainnet',
-                            network,
-                        );
-                        const amount = challengeAmount(subscriptionTerms.amount);
-                        permissions.authorize({
-                            amount,
-                            destinations: [{ amount, recipient: subscriptionTerms.recipient }],
-                            mint: subscriptionTerms.currency,
-                            network: challengeNetwork,
-                            origin,
-                        });
-                        const method = solana.subscription({
-                            onAuthentication: access => {
-                                subscriptionCredentials.set(resource, serializeSubscriptionAccessCredential(access));
-                            },
-                            onProgress: forward,
-                            rpcUrl: options.rpcUrl,
-                            signer: options.signer,
-                        });
-                        authorizationHeader = await method.createCredential({
-                            challenge: subscriptionChallenge as never,
-                        });
-                    } catch (error) {
-                        if (!(error instanceof PermissionDeniedError)) throw error;
-                        rejections.push(...error.rejections);
-                    }
-                    if (authorizationHeader !== undefined) {
-                        return await sendPaid(request, authorizationHeader);
-                    }
-                }
-            }
+        const attempt: PaymentAttempt = {
+            origin: new URL(probe.url || resource).origin,
+            paymentIdentifier,
+            probe,
+            rejections: [],
+            request,
+            resource,
+        };
+        // `accept` is the preference order (x402 first by default); a
+        // per-request `protocol` narrows it to that one rail. A rail whose
+        // offer is absent, denied by permissions or cannot be built yields
+        // `undefined` before anything is sent, so the next rail may answer.
+        // Once a rail sends its credential, its response is final (RULINGS
+        // PAY1): the loop returns it and never tries another rail.
+        const order = protocol === undefined ? accept : accept.filter(rail => rail === protocol);
+        for (const rail of order) {
+            const paid = rail === 'x402' ? await payX402(attempt) : await payMpp(attempt);
+            if (paid !== undefined) return paid;
         }
 
-        const required = useX402 && http ? await x402PaymentRequired(http, probe) : undefined;
-        if (http && required) {
-            // Parse the challenge → build + sign the payment → encode the
-            // `PAYMENT-SIGNATURE` (v2) or `X-PAYMENT` (v1) header → retry.
-            // (`handlePaymentRequired` is only a pre-payment hook dispatcher;
-            // the payload is built explicitly.) Emit the same progress
-            // vocabulary as the MPP path so callers get a uniform flow
-            // (challenge → signing → paying → paid) on both rails.
-            const permitted: (PaymentRequirements | PaymentRequirementsV1)[] = [];
-            for (const requirement of required.accepts ?? []) {
-                try {
-                    const amount = challengeAmount(requirementAmount(requirement));
-                    permissions.authorize({
-                        amount,
-                        destinations: x402Destinations(requirement, amount, options.signer.address),
-                        mint: requirement.asset,
-                        network: normalizeNetwork(requirement.network, network),
-                        origin,
-                    });
-                    permitted.push(requirement);
-                } catch (error) {
-                    if (!(error instanceof PermissionDeniedError)) throw error;
-                    rejections.push(...error.rejections);
-                }
-            }
-            if (permitted.length === 0) {
-                if (rejections.length > 0) throw new PermissionDeniedError(rejections);
-                return probe;
-            }
-            const permittedRequired = { ...required, accepts: permitted } as PaymentRequired;
-            const requirement = permitted[0];
-            // Decimals are intentionally omitted: the x402 requirement carries
-            // only the asset address, not its precision. Hardcoding 6 would
-            // misreport non-6-decimal assets, so leave it to the consumer to
-            // resolve from asset metadata.
-            onProgress?.({
-                amount: requirement && requirementAmount(requirement),
-                currency: requirement?.asset,
-                recipient: requirement?.payTo,
-                type: 'challenge',
-            });
-            onProgress?.({ type: 'signing' });
-            const created = await http.createPaymentPayload(permittedRequired);
-            // A caller-chosen id replaces the one the extension generated
-            // (x402 v1 has no extensions, so this is a v2-only no-op there).
-            const payload =
-                paymentIdentifier === undefined
-                    ? created
-                    : withPaymentIdentifier(created, permittedRequired, paymentIdentifier);
-            const payHeaders = http.encodePaymentSignatureHeader(payload);
-            const headers = new Headers(request.headers);
-            for (const [name, value] of Object.entries(payHeaders)) headers.set(name, value);
-            onProgress?.({ type: 'paying' });
-            const response = await nativeFetch(new Request(request.clone(), { headers }));
-            if (response.ok) {
-                try {
-                    const settle = http.getPaymentSettleResponse(name => response.headers.get(name));
-                    onProgress?.({ signature: settle.transaction ?? '', type: 'paid' });
-                } catch {
-                    // No settle response to surface; the flow rests at "broadcast".
-                }
-            }
-            return response;
-        }
-
-        if (rejections.length > 0) throw new PermissionDeniedError(rejections);
+        if (attempt.rejections.length > 0) throw new PermissionDeniedError(attempt.rejections);
 
         return probe;
+    }
+
+    /**
+     * Answers the 402 over MPP `charge` or `subscription`, or returns
+     * `undefined` without sending when the challenge is absent, denied or
+     * not buildable. A `session` challenge throws: it needs the streaming
+     * client.
+     */
+    async function payMpp(attempt: PaymentAttempt): Promise<Response | undefined> {
+        const { origin, probe, rejections, request } = attempt;
+        const header = probe.headers.get('www-authenticate');
+        if (!header) return undefined;
+        const intent = mppIntent(header);
+        if (intent === 'session') {
+            throw new ConfigurationError(
+                'Session payments are streaming; use the dedicated session client (createSessionFetch), not client.fetch.',
+            );
+        }
+        const challenge = selectSolanaChargeChallengeFromResponse(probe);
+        if (challenge) {
+            const challengeNetwork = normalizeNetwork(challenge.request.methodDetails.network ?? 'mainnet', network);
+            const mint = resolveStablecoinMint(challenge.request.currency, challengeNetwork);
+            if (!mint) return undefined;
+            let authorizationHeader: string | undefined;
+            try {
+                const amount = challengeAmount(challenge.request.amount);
+                const authorization = permissions.authorize({
+                    amount,
+                    destinations: chargeDestinations(
+                        challenge.request.recipient,
+                        amount,
+                        challenge.request.methodDetails.splits,
+                    ),
+                    mint,
+                    network: challengeNetwork,
+                    origin,
+                });
+                const method = solana.charge({
+                    expectedNetwork: challengeNetwork,
+                    maxAmount: authorization.maxAmountAtomic,
+                    maxTransactionVersion,
+                    onProgress: forward,
+                    rpcUrl: options.rpcUrl,
+                    signer: options.signer,
+                });
+                authorizationHeader = await method.createCredential({ challenge });
+            } catch (error) {
+                if (!(error instanceof PermissionDeniedError)) throw error;
+                rejections.push(...error.rejections);
+            }
+            if (authorizationHeader === undefined) return undefined;
+            return await sendPaid(request, authorizationHeader);
+        }
+        return intent === 'subscription' ? await payMppSubscription(attempt) : undefined;
+    }
+
+    /** The `subscription` half of {@link payMpp}: same contract. */
+    async function payMppSubscription(attempt: PaymentAttempt): Promise<Response | undefined> {
+        const { origin, probe, rejections, request, resource } = attempt;
+        const subscriptionChallenge = Challenge.fromResponseList(probe).find(
+            candidate => candidate.method === 'solana' && candidate.intent === 'subscription',
+        );
+        const subscriptionTerms = subscriptionRequest(subscriptionChallenge?.request);
+        if (!subscriptionChallenge || !subscriptionTerms) return undefined;
+        let authorizationHeader: string | undefined;
+        try {
+            const challengeNetwork = normalizeNetwork(subscriptionTerms.methodDetails.network ?? 'mainnet', network);
+            const amount = challengeAmount(subscriptionTerms.amount);
+            permissions.authorize({
+                amount,
+                destinations: [{ amount, recipient: subscriptionTerms.recipient }],
+                mint: subscriptionTerms.currency,
+                network: challengeNetwork,
+                origin,
+            });
+            const method = solana.subscription({
+                onAuthentication: access => {
+                    subscriptionCredentials.set(resource, serializeSubscriptionAccessCredential(access));
+                },
+                onProgress: forward,
+                rpcUrl: options.rpcUrl,
+                signer: options.signer,
+            });
+            authorizationHeader = await method.createCredential({
+                challenge: subscriptionChallenge as never,
+            });
+        } catch (error) {
+            if (!(error instanceof PermissionDeniedError)) throw error;
+            rejections.push(...error.rejections);
+        }
+        if (authorizationHeader === undefined) return undefined;
+        return await sendPaid(request, authorizationHeader);
+    }
+
+    /**
+     * Answers the 402 over x402 (`exact`/`upto`, v2 or legacy v1), or returns
+     * `undefined` without sending when there is no x402 challenge or every
+     * requirement is denied by permissions.
+     */
+    async function payX402(attempt: PaymentAttempt): Promise<Response | undefined> {
+        const { origin, paymentIdentifier, probe, rejections, request } = attempt;
+        if (!http) return undefined;
+        const required = await x402PaymentRequired(http, probe);
+        if (!required) return undefined;
+        // Parse the challenge → build + sign the payment → encode the
+        // `PAYMENT-SIGNATURE` (v2) or `X-PAYMENT` (v1) header → retry.
+        // (`handlePaymentRequired` is only a pre-payment hook dispatcher;
+        // the payload is built explicitly.) Emit the same progress
+        // vocabulary as the MPP path so callers get a uniform flow
+        // (challenge → signing → paying → paid) on both rails.
+        const permitted: (PaymentRequirements | PaymentRequirementsV1)[] = [];
+        for (const requirement of required.accepts ?? []) {
+            try {
+                const amount = challengeAmount(requirementAmount(requirement));
+                permissions.authorize({
+                    amount,
+                    destinations: x402Destinations(requirement, amount, options.signer.address),
+                    mint: requirement.asset,
+                    network: normalizeNetwork(requirement.network, network),
+                    origin,
+                });
+                permitted.push(requirement);
+            } catch (error) {
+                if (!(error instanceof PermissionDeniedError)) throw error;
+                rejections.push(...error.rejections);
+            }
+        }
+        if (permitted.length === 0) return undefined;
+        const permittedRequired = { ...required, accepts: permitted } as PaymentRequired;
+        const requirement = permitted[0];
+        // Decimals are intentionally omitted: the x402 requirement carries
+        // only the asset address, not its precision. Hardcoding 6 would
+        // misreport non-6-decimal assets, so leave it to the consumer to
+        // resolve from asset metadata.
+        onProgress?.({
+            amount: requirement && requirementAmount(requirement),
+            currency: requirement?.asset,
+            recipient: requirement?.payTo,
+            type: 'challenge',
+        });
+        onProgress?.({ type: 'signing' });
+        const created = await http.createPaymentPayload(permittedRequired);
+        // A caller-chosen id replaces the one the extension generated
+        // (x402 v1 has no extensions, so this is a v2-only no-op there).
+        const payload =
+            paymentIdentifier === undefined
+                ? created
+                : withPaymentIdentifier(created, permittedRequired, paymentIdentifier);
+        const payHeaders = http.encodePaymentSignatureHeader(payload);
+        const headers = new Headers(request.headers);
+        for (const [name, value] of Object.entries(payHeaders)) headers.set(name, value);
+        onProgress?.({ type: 'paying' });
+        const response = await nativeFetch(new Request(request.clone(), { headers }));
+        if (response.ok) {
+            try {
+                const settle = http.getPaymentSettleResponse(name => response.headers.get(name));
+                onProgress?.({ signature: settle.transaction ?? '', type: 'paid' });
+            } catch {
+                // No settle response to surface; the flow rests at "broadcast".
+            }
+        }
+        return response;
     }
 
     return Promise.resolve({ fetch: payFetch });
