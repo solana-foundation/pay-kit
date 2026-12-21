@@ -137,6 +137,22 @@ func (m *Message) ProgramID(ix Instruction) (solana.PublicKey, bool) {
 	return m.AccountKeys[ix.ProgramIDIndex], true
 }
 
+// IsSigner reports whether the account at index is a required signer.
+func (m *Message) IsSigner(index int) bool {
+	return index >= 0 && index < int(m.Header.NumRequiredSignatures)
+}
+
+// checkHeader refuses a header whose counts do not fit the static keys, so
+// IsSigner and IsWritable are meaningful on every decoded message.
+func (m *Message) checkHeader() error {
+	signers := int(m.Header.NumRequiredSignatures)
+	if signers > len(m.AccountKeys) || int(m.Header.NumReadonlySignedAccounts) > signers ||
+		int(m.Header.NumReadonlyUnsignedAccounts) > len(m.AccountKeys)-signers {
+		return errors.New("invalid transaction header: signer counts exceed the account keys")
+	}
+	return nil
+}
+
 // IsWritable reports whether the account at index is writable under the
 // message header.
 func (m *Message) IsWritable(index int) bool {
@@ -157,22 +173,48 @@ type Transaction struct {
 // Bytes returns the canonical wire bytes.
 func (t *Transaction) Bytes() []byte { return t.wire }
 
+// VerifySignatures checks every required signature against the signed
+// message bytes; a zeroed (not yet co-signed) slot fails.
+func (t *Transaction) VerifySignatures() error {
+	required := int(t.Message.Header.NumRequiredSignatures)
+	if len(t.Signatures) != required || len(t.Message.AccountKeys) < required {
+		return fmt.Errorf("message requires %d signatures, transaction carries %d", required, len(t.Signatures))
+	}
+	for i, signature := range t.Signatures {
+		if !signature.Verify(t.Message.AccountKeys[i], t.Message.signed) {
+			return fmt.Errorf("invalid signature for required signer %s", t.Message.AccountKeys[i])
+		}
+	}
+	return nil
+}
+
 // Decode decodes a legacy, version-0 or version-1 wire transaction in
 // canonical encoding: re-encoding must reproduce the bytes exactly, so
 // trailing bytes and non-canonical lengths are refused. A first byte with
 // the high bit set is a version-1 prefix (legacy and version-0 wires open
-// with the compact-u16 signature count, always below 0x80).
+// with the compact-u16 signature count, always below 0x80). The header's
+// signer counts must fit the static keys.
 func Decode(raw []byte) (*Transaction, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("empty transaction")
 	}
+	var tx *Transaction
+	var err error
 	if raw[0]&messageVersionPrefix != 0 {
 		if raw[0] != v1Prefix {
 			return nil, fmt.Errorf("unsupported transaction version prefix %#x", raw[0])
 		}
-		return decodeV1(raw)
+		tx, err = decodeV1(raw)
+	} else {
+		tx, err = decodeSolanaGo(raw)
 	}
-	return decodeSolanaGo(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Message.checkHeader(); err != nil {
+		return nil, err
+	}
+	return tx, nil
 }
 
 // DecodeBase64 decodes a standard-base64 wire transaction through Decode.

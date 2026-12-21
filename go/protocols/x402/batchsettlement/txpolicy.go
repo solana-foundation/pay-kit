@@ -154,12 +154,12 @@ func setupFormOf(tx *txv1.Transaction, programID solana.PublicKey) (SetupForm, e
 // payer, signer set and the payer's signature, and returns the channel payer.
 func checkEnvelope(tx *txv1.Transaction, expected TransactionExpectations, label string) (solana.PublicKey, error) {
 	message := &tx.Message
-	version := message.PolicyVersion()
-	if !versionAccepted(expected.AcceptedVersions, version) {
-		return solana.PublicKey{}, fail(CodeUnsupportedTxVersion,
-			fmt.Sprintf("%s transaction is version %d, which this sponsor does not accept", label, version))
-	}
-	if _, err := txv1.CheckEnvelope(tx, expected.AcceptedVersions); err != nil {
+	if version, err := txv1.CheckEnvelope(tx, expected.AcceptedVersions); err != nil {
+		var policy *txv1.Error
+		if errors.As(err, &policy) && policy.Kind == txv1.KindUnsupportedVersion {
+			return solana.PublicKey{}, fail(CodeUnsupportedTxVersion,
+				fmt.Sprintf("%s transaction is version %d, which this sponsor does not accept", label, version))
+		}
 		return solana.PublicKey{}, setupErr("%s transaction: %v", label, err)
 	}
 	if err := txv1.CheckV1BudgetCaps(message, OpenMaxComputeUnitLimit, x402.MaxComputeUnitPriceMicroLamports, txv1.LoadedPresent); err != nil {
@@ -192,15 +192,6 @@ func checkEnvelope(tx *txv1.Transaction, expected TransactionExpectations, label
 		return payer, setupErr("%s transaction is missing a valid channel-payer signature", label)
 	}
 	return payer, nil
-}
-
-func versionAccepted(accepted []txv1.Version, version txv1.Version) bool {
-	for _, v := range accepted {
-		if v == version {
-			return true
-		}
-	}
-	return false
 }
 
 func memoText(data []byte, label string) (string, error) {
