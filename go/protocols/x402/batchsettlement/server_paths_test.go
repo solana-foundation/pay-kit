@@ -1,6 +1,7 @@
 package batchsettlement
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -8,9 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	bin "github.com/gagliardetto/binary"
 	solana "github.com/gagliardetto/solana-go"
 
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
+	pcgen "github.com/solana-foundation/pay-kit/go/protocols/programs/paymentchannels"
 )
 
 // opened is a world whose channel was opened by a committed deposit of
@@ -407,4 +410,112 @@ func TestDepositCeilingRefusesOverflow(t *testing.T) {
 	if err := o.verify(t, payload); codeOf(t, err) != CodeChannelState {
 		t.Errorf("deposit overflow: %v", err)
 	}
+}
+
+// One voucher has one outcome across retries: in progress while its lease
+// is held, resumable once its handler succeeded, replayed once committed.
+func TestVoucherRetriesFollowTheReservationStages(t *testing.T) {
+	o := newOpened(t)
+	ctx := context.Background()
+	payload, err := o.channel.VoucherPayload(o.w.payer, o.terms.Amount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := o.w.header(o.requirements, payload)
+	first, err := o.w.server.VerifyAndReservePayment(ctx, header, "0.001")
+	if err != nil || first.Kind != AccessServe {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	first.Outcome.Release() // a crash before the handler finished: the lease stays durable
+	retry, err := o.w.server.VerifyAndReservePayment(ctx, header, "0.001")
+	if err != nil || retry.Kind != AccessInProgress {
+		t.Fatalf("retry while the lease is held: %+v %v", retry, err)
+	}
+	if err := o.w.server.MarkHandlerSucceeded(ctx, first.Outcome); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := o.w.server.VerifyAndReservePayment(ctx, header, "0.001")
+	if err != nil || resumed.Kind != AccessResume {
+		t.Fatalf("retry after the handler succeeded: %+v %v", resumed, err)
+	}
+	response, err := o.w.server.FinishCommit(ctx, resumed.Outcome)
+	if err != nil || response.Extra == nil || *response.Extra.ChargedAmount != "1000" {
+		t.Fatalf("finish: %+v %v", response, err)
+	}
+	replay, err := o.w.server.VerifyAndReservePayment(ctx, header, "0.001")
+	if err != nil || replay.Kind != AccessReplay || replay.Response == nil {
+		t.Fatalf("retry after commit: %+v %v", replay, err)
+	}
+	if err := o.w.server.MarkHandlerSucceeded(ctx, &Outcome{ChannelID: o.channel.ID.String()}); codeOf(t, err) != CodePayloadType {
+		t.Fatalf("marking an unreserved outcome: %v", err)
+	}
+}
+
+func TestReservationFollowsTheOnchainChannel(t *testing.T) {
+	ctx := context.Background()
+	voucher := func(o opened) string {
+		payload, err := o.channel.VoucherPayload(o.w.payer, o.terms.Amount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o.w.header(o.requirements, payload)
+	}
+
+	// An aged snapshot is refreshed from chain before anything is reserved.
+	stale := func(r *ChannelRecord) { r.ObservedAtSeconds = 0 }
+	o := newOpened(t)
+	o.record(t, stale)
+	delete(o.w.rpc.accounts, o.channel.ID)
+	if _, err := o.w.server.VerifyAndReservePayment(ctx, voucher(o), "0.001"); err == nil {
+		t.Fatal("a voucher on a channel gone from chain was reserved")
+	}
+
+	o = newOpened(t)
+	o.record(t, stale)
+	o.putChannel(t, func(c *pcgen.Channel) { c.ClosureStartedAt = 77 })
+	if _, err := o.w.server.VerifyAndReservePayment(ctx, voucher(o), "0.001"); codeOf(t, err) != CodeChannelClosing {
+		t.Fatalf("a channel closing onchain: %v", err)
+	}
+	record, err := o.w.store.Get(ctx, o.channel.ID.String())
+	if err != nil || record.CloseRequestedAtSeconds == nil || *record.CloseRequestedAtSeconds != 77 {
+		t.Fatalf("the onchain close was not fenced into the record: %+v %v", record, err)
+	}
+
+	o = newOpened(t)
+	o.record(t, func(r *ChannelRecord) { r.ObservedAtSeconds, r.ObservedSlot = 0, o.w.rpc.slot+5 })
+	if _, err := o.w.server.VerifyAndReservePayment(ctx, voucher(o), "0.001"); err == nil {
+		t.Fatal("a read behind the recorded slot authorized a voucher")
+	}
+
+	o = newOpened(t)
+	o.record(t, func(r *ChannelRecord) { r.GracePeriodSeconds = new(uint32) })
+	if _, err := o.w.server.VerifyAndReservePayment(ctx, voucher(o), "0.001"); err == nil {
+		t.Fatal("a channel with another grace period was reserved")
+	}
+
+	o = newOpened(t)
+	o.record(t, func(r *ChannelRecord) { r.Binding = &ChannelBinding{Scheme: Scheme} })
+	if _, err := o.w.server.VerifyAndReservePayment(ctx, voucher(o), "0.001"); err != nil {
+		t.Fatalf("a partial binding completed from chain: %v", err)
+	}
+	record, err = o.w.store.Get(ctx, o.channel.ID.String())
+	if err != nil || record.Binding == nil || !record.Binding.IsComplete() {
+		t.Fatalf("binding after completion: %+v %v", record, err)
+	}
+}
+
+// putChannel rewrites the channel account the open created.
+func (o opened) putChannel(t *testing.T, mutate func(*pcgen.Channel)) {
+	t.Helper()
+	acc := o.w.rpc.accounts[o.channel.ID]
+	var channel pcgen.Channel
+	if err := channel.UnmarshalWithDecoder(bin.NewBorshDecoder(acc.data)); err != nil {
+		t.Fatal(err)
+	}
+	mutate(&channel)
+	var buf bytes.Buffer
+	if err := channel.MarshalWithEncoder(bin.NewBorshEncoder(&buf)); err != nil {
+		t.Fatal(err)
+	}
+	o.w.rpc.put(o.channel.ID, acc.owner, buf.Bytes())
 }
