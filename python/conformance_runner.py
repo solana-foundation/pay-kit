@@ -902,6 +902,7 @@ _SESSION_REJECT_PATTERNS: list[tuple[str, str]] = [
         r"authentication|does not authenticate|only valid for (an )?operator-signed|only valid for a client-signed",
         "authentication-invalid",
     ),
+    (r"payer must differ from the sponsored fee payer", "fee-payer-not-authority"),
     (r"fee payer does not match|fee payer must be", "fee-payer-mismatch"),
     (
         r"does not match (the )?derived channel pda|action channelid .*does not match|"
