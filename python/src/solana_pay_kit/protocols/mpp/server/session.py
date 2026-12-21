@@ -37,6 +37,7 @@ from solana_pay_kit._paycore.paymentchannels import (
     OpenChannelParams,
     find_channel_pda,
 )
+from solana_pay_kit._paycore.paymentchannels_v2 import ChannelHooks, resolve_channel_deployment
 from solana_pay_kit._paycore.solana import default_token_program_for_currency
 from solana_pay_kit._paycore.txv1 import DEFAULT_ACCEPTED_VERSIONS
 from solana_pay_kit._paycore.txv1 import accepted_versions as accepted_tx_versions
@@ -183,6 +184,12 @@ class SessionConfig:
 
     # Exact payment-channel program advertised under methodDetails.
     channel_program: str = ""
+
+    # Channel ABI version advertised as methodDetails.channelVersion. ``None``
+    # or 1 is the V1 instruction set; 2 selects the hooked family.
+    channel_version: int | None = None
+    # Immutable lifecycle-hook policy of a V2 channel. Requires channelVersion 2.
+    channel_hooks: ChannelHooks | None = None
 
     token_program: str | None = None
     suggested_deposit: int | None = None
@@ -416,9 +423,17 @@ class SessionServer:
         time.
         """
         blockhash, slot = await self._challenge_open_transaction_context()
+        deployment = resolve_channel_deployment(
+            channel_program=self._config.channel_program or str(PROGRAM_ID),
+            channel_version=self._config.channel_version,
+            channel_hooks=self._config.channel_hooks,
+            network=self._config.network,
+        )
         details = SessionMethodDetails(
             network=self._config.network,
             channel_program=self._config.channel_program or str(PROGRAM_ID),
+            channel_version=None if deployment.version == 1 else deployment.version,
+            channel_hooks=deployment.channel_hooks,
             recent_blockhash=blockhash,
             recent_slot=slot,
             decimals=self._config.decimals,

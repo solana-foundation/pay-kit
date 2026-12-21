@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from solana_keychain import SolanaSigner
 
+from solana_pay_kit._paycore.paymentchannels_v2 import ChannelHooks
 from solana_pay_kit._paycore.txv1 import parse_transaction_versions
 from solana_pay_kit.protocols.mpp.intents.charge import parse_units
 
@@ -36,6 +37,7 @@ __all__ = [
     "CommitStatus",
     "SessionSplit",
     "SessionMethodDetails",
+    "ChannelHooks",
     "SessionRequest",
     "SessionAction",
     "OpenPayload",
@@ -215,6 +217,11 @@ class SessionMethodDetails:
 
     network: str
     channel_program: str
+    # Channel account/instruction ABI. Absent means V1, not auto-detection.
+    # A JSON integer on the wire; strings and other types are refused.
+    channel_version: int | None = None
+    # Immutable lifecycle callbacks approved when opening a V2 channel.
+    channel_hooks: ChannelHooks | None = None
     channel_id: str | None = None
     # Base58 blockhash the client MUST use as the open transaction's recent
     # blockhash, and the RPC context slot from the same getLatestBlockhash
@@ -245,6 +252,10 @@ class SessionMethodDetails:
             "network": self.network,
             "channelProgram": self.channel_program,
         }
+        if self.channel_version is not None:
+            data["channelVersion"] = self.channel_version
+        if self.channel_hooks is not None:
+            data["channelHooks"] = self.channel_hooks.to_dict()
         optional = {
             "channelId": self.channel_id,
             "recentBlockhash": self.recent_blockhash,
@@ -282,6 +293,8 @@ class SessionMethodDetails:
         return cls(
             network=_string_from_wire(data.get("network"), "methodDetails.network"),
             channel_program=_string_from_wire(data.get("channelProgram"), "methodDetails.channelProgram"),
+            channel_version=_channel_version_from_wire(data.get("channelVersion")),
+            channel_hooks=_channel_hooks_from_wire(data.get("channelHooks")),
             channel_id=data.get("channelId"),
             recent_blockhash=data.get("recentBlockhash"),
             recent_slot=_u64_from_wire(data.get("recentSlot"), "recentSlot"),
@@ -386,6 +399,21 @@ def _string_from_wire(value: Any, label: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be a string")
     return value
+
+
+def _channel_version_from_wire(value: Any) -> int | None:
+    """``methodDetails.channelVersion`` is a JSON integer; absent is V1."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("channelVersion must be a JSON integer")
+    return value
+
+
+def _channel_hooks_from_wire(value: Any) -> ChannelHooks | None:
+    if value is None:
+        return None
+    return ChannelHooks.from_dict(value)
 
 
 @dataclass

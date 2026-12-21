@@ -38,6 +38,7 @@ from solana_pay_kit._paycore.errors import (
     payment_required_response,
 )
 from solana_pay_kit._paycore.mints import resolve_stablecoin_mint
+from solana_pay_kit._paycore.paymentchannels_v2 import ChannelHooks
 from solana_pay_kit._paycore.solana import MAX_SPLITS
 from solana_pay_kit._paycore.txv1 import parse_transaction_versions
 from solana_pay_kit.protocols.mpp._paymentchannels import PROGRAM_ID
@@ -127,6 +128,10 @@ class SessionOptions:
     realm: str = ""
     # Payment-channel program advertised under methodDetails.channelProgram.
     channel_program: Pubkey | None = None
+    # Channel ABI version advertised as methodDetails.channelVersion.
+    channel_version: int | None = None
+    # Immutable lifecycle-hook policy of a V2 channel.
+    channel_hooks: ChannelHooks | None = None
     token_program: str | None = None
     suggested_deposit: int | None = None
     minimum_deposit: int | None = None
@@ -732,6 +737,8 @@ def new_session(options: SessionOptions) -> Session:
         decimals=decimals,
         network=network,
         channel_program=str(channel_program),
+        channel_version=options.channel_version,
+        channel_hooks=options.channel_hooks,
         token_program=options.token_program,
         suggested_deposit=options.suggested_deposit,
         minimum_deposit=options.minimum_deposit,

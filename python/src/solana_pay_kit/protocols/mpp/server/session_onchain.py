@@ -26,6 +26,16 @@ from solders.pubkey import Pubkey  # type: ignore[import-untyped]
 from solders.signature import Signature  # type: ignore[import-untyped]
 
 from solana_pay_kit._paycore.errors import PaymentError
+from solana_pay_kit._paycore.paymentchannels_v2 import (
+    OPEN_WITH_HOOKS_DISCRIMINATOR,
+    ChannelHooks,
+    build_distribute_instruction_with_hooks,
+    build_open_instruction_with_hooks,
+    build_top_up_instruction_with_hooks,
+    decode_channel_v2,
+    resolve_channel_deployment,
+    same_channel_hooks,
+)
 from solana_pay_kit._paycore.solana import default_token_program_for_currency, resolve_mint
 from solana_pay_kit._paycore.transaction import (
     SignatureCheckError,
@@ -115,6 +125,8 @@ class OpenVerifierConfig(Protocol):
     grace_period_seconds: int | None
     fee_payer: bool
     fee_payer_key: str | None
+    channel_version: int | None
+    channel_hooks: ChannelHooks | None
 
 
 @dataclass
@@ -139,6 +151,11 @@ class VerifyOpenTxExpected:
     recent_blockhash: str = ""
     # Transaction versions the server accepts (``SessionConfig.transaction_versions``).
     accepted_versions: tuple[int, ...] = DEFAULT_ACCEPTED_VERSIONS
+    # Advertised channel ABI version; 2 expects ``openWithHooks`` (10).
+    channel_version: int | None = None
+    # Advertised hook policy. The open's compact configuration and callback
+    # bundle must encode exactly this.
+    channel_hooks: ChannelHooks | None = None
 
 
 @dataclass
@@ -320,6 +337,19 @@ async def verify_open_tx(
             code="invalid-payload",
         )
 
+    try:
+        deployment = resolve_channel_deployment(
+            channel_program=program_id,
+            channel_version=expected.channel_version,
+            channel_hooks=expected.channel_hooks,
+            network=expected.network or None,
+        )
+    except ValueError as exc:
+        raise PaymentError(str(exc), code="invalid-config") from exc
+    # A V2 server expects the hooked open (10); the V1 tag never opens a
+    # hooked channel and the hooked tag never lands on a V1 server.
+    open_discriminator = OPEN_WITH_HOOKS_DISCRIMINATOR if deployment.version == 2 else _OPEN_INSTRUCTION_DISCRIMINATOR
+
     def account_at(indices: list[int], slot: int, label: str) -> Pubkey:
         if slot >= len(indices) or indices[slot] >= len(account_keys):
             raise PaymentError(
@@ -343,8 +373,8 @@ async def verify_open_tx(
         if instruction_program != str(program_id):
             raise PaymentError("open transaction contains an unexpected instruction", code="invalid-payload")
         data = bytes(ix.data)
-        if len(data) < 1 or data[0] != _OPEN_INSTRUCTION_DISCRIMINATOR or open_ix is not None:
-            raise PaymentError("open transaction must contain exactly one open instruction", code="invalid-payload")
+        if len(data) < 1 or data[0] != open_discriminator or open_ix is not None:
+            raise PaymentError("open transaction contains an unexpected instruction", code="invalid-payload")
         open_ix = ix
     if open_ix is None:
         raise PaymentError("no payment-channels open instruction found", code="invalid-payload")
@@ -421,24 +451,27 @@ async def verify_open_tx(
             f"openPayload.channelId {payload.channel_id} != transaction channel {channel}",
             code="invalid-payload",
         )
-    expected_instruction = build_open_instruction(
-        OpenChannelParams(
-            payer=payer,
-            rent_payer=rent_payer,
-            payee=payee,
-            mint=mint,
-            authorized_signer=authorized_signer,
-            salt=salt,
-            deposit=deposit,
-            grace_period=grace_period,
-            open_slot=open_slot,
-            recipients=[
-                Distribution(recipient=Pubkey.from_string(split.recipient), bps=split.share_bps)
-                for split in payload.distribution_splits
-            ],
-            token_program=token_program,
-            program_id=program_id,
-        )
+    open_params = OpenChannelParams(
+        payer=payer,
+        rent_payer=rent_payer,
+        payee=payee,
+        mint=mint,
+        authorized_signer=authorized_signer,
+        salt=salt,
+        deposit=deposit,
+        grace_period=grace_period,
+        open_slot=open_slot,
+        recipients=[
+            Distribution(recipient=Pubkey.from_string(split.recipient), bps=split.share_bps)
+            for split in payload.distribution_splits
+        ],
+        token_program=token_program,
+        program_id=program_id,
+    )
+    expected_instruction = (
+        build_open_instruction_with_hooks(open_params, expected.channel_hooks or ChannelHooks())
+        if deployment.version == 2
+        else build_open_instruction(open_params)
     )
     actual_accounts = [Pubkey.from_string(account_keys[index]) for index in accounts]
     if actual_accounts != [meta.pubkey for meta in expected_instruction.accounts] or bytes(open_ix.data) != bytes(
@@ -573,6 +606,8 @@ def open_tx_expected(config: OpenVerifierConfig, payload: OpenPayload, recent_bl
         recipient=config.recipient,
         recent_blockhash=recent_blockhash,
         accepted_versions=tuple(sorted(set(versions))) if versions is not None else DEFAULT_ACCEPTED_VERSIONS,
+        channel_version=getattr(config, "channel_version", None),
+        channel_hooks=getattr(config, "channel_hooks", None),
     )
 
 
@@ -641,6 +676,8 @@ def new_open_tx_verifier(
                     "payer": payload.payer,
                     "rent_payer": fee_payer,
                     "salt": payload.salt,
+                    "channel_version": getattr(config, "channel_version", None),
+                    "channel_hooks": getattr(config, "channel_hooks", None),
                 },
             )
         except Exception as verify_error:
@@ -690,15 +727,19 @@ async def prepare_topup_transaction(
         config.token_program or default_token_program_for_currency(config.currency, config.network)
     )
     program_id = Pubkey.from_string(config.channel_program or str(PROGRAM_ID))
-    expected = build_top_up_instruction(
-        TopUpParams(
-            payer=payer,
-            channel=channel,
-            mint=Pubkey.from_string(mint_address),
-            amount=amount,
-            token_program=token_program,
-            program_id=program_id,
-        ),
+    top_up_params = TopUpParams(
+        payer=payer,
+        channel=channel,
+        mint=Pubkey.from_string(mint_address),
+        amount=amount,
+        token_program=token_program,
+        program_id=program_id,
+    )
+    channel_version = getattr(config, "channel_version", None)
+    expected = (
+        build_top_up_instruction_with_hooks(top_up_params, getattr(config, "channel_hooks", None) or ChannelHooks())
+        if channel_version == 2
+        else build_top_up_instruction(top_up_params)
     )
     try:
         raw = base64.b64decode(payload.transaction, validate=True)
@@ -815,7 +856,10 @@ def new_top_up_tx_verifier(
             rpc_client,
             state.channel_id,
             program_id=program_id,
-            expected={},
+            expected={
+                "channel_version": getattr(config, "channel_version", None),
+                "channel_hooks": getattr(config, "channel_hooks", None),
+            },
             commitment="finalized",
             min_context_slot=slot,
             minimum_deposit=state.deposit + amount,
@@ -868,8 +912,17 @@ async def _verify_channel_account(
         raise PaymentError("confirmed channel account was not found", code="transaction-not-found")
     if str(info.owner) != str(program_id):
         raise PaymentError("channel account is owned by the wrong program", code="invalid-payload")
+    raw_account = bytes(info.data)
+    expected_hooks = expected.pop("channel_hooks", None)
+    channel_version = expected.pop("channel_version", None)
     try:
-        channel = decode_channel_account(bytes(info.data))
+        if channel_version == 2:
+            decoded = decode_channel_v2(raw_account, program_id)
+            channel = decoded.channel
+            if decoded.guard != 0 or not same_channel_hooks(decoded.hooks, expected_hooks):
+                raise ValueError("channel hook configuration does not match the advertised policy")
+        else:
+            channel = decode_channel_account(raw_account)
     except ValueError as exc:
         raise PaymentError("invalid channel account data", code="invalid-payload") from exc
     actual = {
@@ -1030,20 +1083,27 @@ async def settle_and_seal_channel(
         raise PaymentError(
             f"channel {state.channel_id} payer is unknown; cannot derive the refund account", code="invalid-config"
         )
-    distribute = build_distribute_instruction(
-        channel=channel,
-        payer=Pubkey.from_string(payer_address),
-        payee=Pubkey.from_string(config.recipient),
-        mint=Pubkey.from_string(mint_address),
-        recipients=[Distribution(recipient=Pubkey.from_string(s.recipient), bps=s.bps) for s in config.splits],
-        token_program=Pubkey.from_string(default_token_program_for_currency(config.currency, config.network)),
-        program_id=program_id,
+    distribute_kwargs = {
+        "channel": channel,
+        "payer": Pubkey.from_string(payer_address),
+        "payee": Pubkey.from_string(config.recipient),
+        "mint": Pubkey.from_string(mint_address),
+        "recipients": [Distribution(recipient=Pubkey.from_string(s.recipient), bps=s.bps) for s in config.splits],
+        "token_program": Pubkey.from_string(default_token_program_for_currency(config.currency, config.network)),
+        "program_id": program_id,
         # rentPayer recovers the channel/escrow rent at distribute (or via
         # reclaim). The on-chain program pins it to the account recorded at
         # open (the fee payer, or the payer in non-gasless configs) — building
         # with any other account makes the settle bundle revert forever.
-        rent_payer=Pubkey.from_string(state.rent_payer) if state.rent_payer else None,
-    )
+        "rent_payer": Pubkey.from_string(state.rent_payer) if state.rent_payer else None,
+    }
+    if getattr(config, "channel_version", None) == 2:
+        distribute = build_distribute_instruction_with_hooks(
+            **distribute_kwargs,
+            hooks=getattr(config, "channel_hooks", None) or ChannelHooks(),
+        )
+    else:
+        distribute = build_distribute_instruction(**distribute_kwargs)
 
     blockhash = Hash.from_string((await rpc.get_latest_blockhash()).value.blockhash)
     wire = await build_partially_signed_v0_transaction([*settle, distribute], merchant_pubkey, blockhash, merchant)
