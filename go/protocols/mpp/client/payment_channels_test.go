@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
@@ -105,20 +107,21 @@ func TestNegotiateOpenVersion(t *testing.T) {
 		name       string
 		advertised *[]intents.TransactionVersion
 		max        *intents.TransactionVersion
-		want       string // "" is a version 0 build, else an error substring
+		version    intents.TransactionVersion
+		want       string // "" is a build at version, else an error substring
 	}{
-		{"absent is version 0", nil, nil, ""},
-		{"both builds version 0", &[]intents.TransactionVersion{v0, v1}, nil, ""},
-		{"signer capped at 0", &[]intents.TransactionVersion{v0, v1}, &v0, ""},
-		{"empty advertisement", &[]intents.TransactionVersion{}, nil, "advertises no transaction version"},
-		{"signer cannot sign", &[]intents.TransactionVersion{v1}, &v0, "signs up to version 0"},
-		{"client cannot build", &[]intents.TransactionVersion{v1}, nil, "this client builds up to version 0"},
+		{"absent is version 0", nil, nil, v0, ""},
+		{"both builds version 1", &[]intents.TransactionVersion{v0, v1}, nil, v1, ""},
+		{"version 1 only", &[]intents.TransactionVersion{v1}, nil, v1, ""},
+		{"signer capped at 0", &[]intents.TransactionVersion{v0, v1}, &v0, v0, ""},
+		{"empty advertisement", &[]intents.TransactionVersion{}, nil, v0, "advertises no transaction version"},
+		{"signer cannot sign", &[]intents.TransactionVersion{v1}, &v0, v0, "signs up to version 0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			version, err := negotiateOpenVersion(tc.advertised, tc.max)
 			if tc.want == "" {
-				if err != nil || version != v0 {
+				if err != nil || version != tc.version {
 					t.Fatalf("version %d err %v", version, err)
 				}
 				return
@@ -485,5 +488,35 @@ func TestNewEphemeralSessionSignerGeneratesDistinctKeys(t *testing.T) {
 	}
 	if first.PublicKey() == second.PublicKey() {
 		t.Fatal("ephemeral signers must differ")
+	}
+}
+
+func TestOpenerBuildsVersionOneWhenAdvertised(t *testing.T) {
+	request := testSessionRequest(testutil.NewPrivateKey().PublicKey())
+	request.MethodDetails.TransactionVersions = &[]intents.TransactionVersion{intents.TransactionVersionV0, intents.TransactionVersionV1}
+	payer := testutil.NewPrivateKey()
+	opened, err := openFor(t, request, payer, testutil.NewPrivateKey(), ClientSignedOpen(1000), PaymentChannelSessionOpenOptions{})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	wire, err := base64.StdEncoding.DecodeString(opened.Action.Open.Transaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := txv1.Decode(wire)
+	if err != nil {
+		t.Fatalf("not a version 1 transaction: %v", err)
+	}
+	config := tx.Config
+	if config.ComputeUnitLimit == nil || *config.ComputeUnitLimit != openComputeUnitLimit ||
+		config.LoadedAccountsDataSizeLimitBytes == nil || *config.LoadedAccountsDataSizeLimitBytes != txv1.MaxLoadedAccountsDataSizeBytes {
+		t.Fatalf("config = %+v", config)
+	}
+	if len(tx.Message.Instructions) != 1 {
+		t.Fatalf("instructions = %d, want the open alone (no ComputeBudget)", len(tx.Message.Instructions))
+	}
+	message, _ := tx.MessageBytes()
+	if !tx.Signatures[0].Verify(payer.PublicKey(), message) {
+		t.Fatal("the payer's signature does not cover the version 1 message")
 	}
 }

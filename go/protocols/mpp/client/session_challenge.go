@@ -22,10 +22,6 @@ import (
 // maxMintDecimals is the largest decimals an SPL mint carries.
 const maxMintDecimals uint8 = 9
 
-// highestBuildableTransactionVersion is the newest message version this
-// client builds; version 1 (SIMD-0385) is not implemented yet.
-const highestBuildableTransactionVersion = intents.TransactionVersionV0
-
 // invalidChallenge is a challenge refusal, carrying the structured code
 // callers branch on.
 func invalidChallenge(format string, args ...any) error {
@@ -176,13 +172,9 @@ func negotiateOpenVersion(
 		return 0, fmt.Errorf("the server accepts transaction versions [%s] but the signer signs up to version %d",
 			joinVersions(accepted), *maxSignable)
 	}
-	for _, version := range signable {
-		if version <= highestBuildableTransactionVersion {
-			return version, nil
-		}
-	}
-	return 0, fmt.Errorf("the server accepts transaction versions [%s] but this client builds up to version %d",
-		joinVersions(accepted), highestBuildableTransactionVersion)
+	// The client builds every version the wire admits (0 and 1), so the
+	// highest signable one is the highest it can produce.
+	return signable[0], nil
 }
 
 // joinVersions renders versions for an error message.

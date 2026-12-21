@@ -162,7 +162,9 @@ Client side:
   RPC confirms it (`VerifyOpenBlockhash`), opens at `recentSlot`, locks
   the caller's deposit (`ClientSignedOpen`/`OperatorSignedOpen`, never the
   challenge's `suggestedDeposit`) and leaves the `feePayerKey` slot empty
-  for the server when it sponsors fees; version 0 opens only,
+  for the server when it sponsors fees; it builds the highest advertised
+  message version its signer signs (version 1 carries its budget in the
+  header config),
 - `ActiveSession` voucher, `use`, `topUp` and close actions
   (`PaymentChannelOpen.BuildTopUpTransaction` builds the top-up),
   with the prepare/record watermark
@@ -183,7 +185,8 @@ over the rust `SessionServer` core):
   Idempotency-Key, and a re-drivable close until a settlement signature
   is recorded,
 - fail-closed funding verification: every open and top-up transaction
-  must be a version 0 message with static accounts over the challenged
+  must be an advertised message version (0, or 1 when configured) with
+  static accounts over the challenged
   blockhash, name the expected fee payer, contain exactly the declared
   channel instruction (V1 or the hooked V2 profile) plus bounded
   ComputeBudget instructions, grant no unused account privilege and carry
@@ -201,7 +204,7 @@ over the rust `SessionServer` core):
   merchant-signed transaction), settled on-chain when a merchant
   `Signer` is configured.
 
-Out of scope: version 1 transactions (SIMD-0385) and a `SessionFetch`-style drop-in fetch wrapper. The TypeScript
+Out of scope: a `SessionFetch`-style drop-in fetch wrapper. The TypeScript
 `SessionFetchClient` semantics that wrapper would own (per-channel
 commit watermark reset on re-open, failed-commit retryability without
 latching) therefore have no Go counterpart; the `ActiveSession`

@@ -12,6 +12,7 @@ package client
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
@@ -391,16 +393,15 @@ func buildOpen(
 	if err != nil {
 		return PaymentChannelOpen{}, PaymentChannelOpenTransaction{}, err
 	}
-	// Version 0 is the only version negotiateOpenVersion returns today; a
-	// version 1 builder slots in here.
-	if version != intents.TransactionVersionV0 {
-		panic("client: negotiated a transaction version this client does not build")
-	}
 	ix, err := open.openInstruction(feePayer)
 	if err != nil {
 		return PaymentChannelOpen{}, PaymentChannelOpenTransaction{}, err
 	}
-	encoded, err := signPayerTransaction(ix, payer, feePayer, blockhash)
+	sign := signPayerTransaction
+	if version == intents.TransactionVersionV1 {
+		sign = signPayerTransactionV1
+	}
+	encoded, err := sign(ix, payer, feePayer, blockhash)
 	if err != nil {
 		return PaymentChannelOpen{}, PaymentChannelOpenTransaction{}, fmt.Errorf("payment-channel open: %w", err)
 	}
@@ -444,6 +445,53 @@ func signPayerTransaction(
 		return "", fmt.Errorf("serialize transaction: %w", err)
 	}
 	return encoded, nil
+}
+
+// openComputeUnitLimit is the version-1 open's header unit limit: the
+// runtime default for one instruction, within the server's 200,000 cap.
+const openComputeUnitLimit uint32 = 200_000
+
+// signPayerTransactionV1 builds a single-instruction version-1 transaction
+// whose budget lives in the header (the open's unit limit, no priority fee,
+// the maximum loaded-accounts data size, never ComputeBudget
+// instructions), signs the payer's slot and leaves a sponsor's slot empty.
+func signPayerTransactionV1(
+	ix solana.Instruction,
+	payer solanatx.Signer,
+	feePayer solana.PublicKey,
+	blockhash OpenBlockhash,
+) (string, error) {
+	if blockhash.hash.IsZero() {
+		return "", fmt.Errorf("blockhash must come from VerifyOpenBlockhash or OpenBlockhashFromClientCluster")
+	}
+	limit, loaded, fee := openComputeUnitLimit, txv1.MaxLoadedAccountsDataSizeBytes, uint64(0)
+	tx, err := txv1.Compile([]solana.Instruction{ix}, feePayer, blockhash.hash, txv1.Config{
+		PriorityFeeLamports: &fee, ComputeUnitLimit: &limit, LoadedAccountsDataSizeLimitBytes: &loaded,
+	})
+	if err != nil {
+		return "", fmt.Errorf("build version 1 transaction: %w", err)
+	}
+	message, err := tx.MessageBytes()
+	if err != nil {
+		return "", fmt.Errorf("serialize version 1 transaction: %w", err)
+	}
+	signed := false
+	for index := range tx.Signatures {
+		if tx.Message.AccountKeys[index].Equals(payer.PublicKey()) {
+			if tx.Signatures[index], err = payer.Sign(message); err != nil {
+				return "", fmt.Errorf("payer signing failed: %w", err)
+			}
+			signed = true
+		}
+	}
+	if !signed {
+		return "", fmt.Errorf("payer signing failed: payer is not a transaction signer")
+	}
+	wire, err := tx.MarshalBinary()
+	if err != nil {
+		return "", fmt.Errorf("serialize version 1 transaction: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(wire), nil
 }
 
 // resolveAuthorizedSigner is the session signer, or the challenge's operator
