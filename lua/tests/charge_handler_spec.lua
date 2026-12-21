@@ -558,6 +558,46 @@ end)
 
 -- ─── Push mode ────────────────────────────────────────────────────────────
 
+-- The push-mode policy table the TypeScript, Ruby and Python servers run too
+-- (RULINGS C7): only the boolean true opts in, so a flag read from the
+-- environment as the string "false" leaves push mode off.
+local function push_policies()
+  local f = assert(io.open('../harness/test/fixtures/charge-push-policy.json', 'r'))
+  local text = f:read('*a')
+  f:close()
+  return require('pay_kit.util.json').decode(text)
+end
+
+t.test('settle accepts a signature only on an explicit opt-in (shared policy table)', function()
+  local policies = push_policies()
+  t.assert_true(#policies >= 4, 'the shared policy table must not be empty')
+  for _, policy in ipairs(policies) do
+    local replay = store.memory()
+    local rpc = fake_rpc({
+      getTransaction = { { result = { meta = { err = nil }, transaction = { 'on-chain-b64', 'base64' }, blockTime = os.time() } } },
+    })
+    local handler = charge_handler.new({
+      rpc = rpc,
+      network = 'localnet',
+      replay_store = replay,
+      transaction_verifier = function() end,
+      accept_push_mode = policy.acceptPushMode,
+      confirmation_attempts = 1,
+      confirmation_delay_seconds = 0,
+      sleep = function() end,
+    })
+    local ok, err = pcall(function() return handler:settle({ type = 'signature', signature = 'sig-policy' }, {}) end)
+    t.assert_equal(ok, policy.allowed, policy.name)
+    local _v, consumed = replay:get('solana:consumed-signature:sig-policy')
+    t.assert_equal(consumed == true, policy.allowed, policy.name .. ': consumed')
+    if not policy.allowed then
+      local text = type(err) == 'table' and err.message or tostring(err)
+      t.assert_true(text:find('Push-mode credentials are disabled', 1, true) ~= nil, policy.name .. ': ' .. text)
+      t.assert_equal(#rpc.calls, 0, policy.name .. ': a refused push credential must not reach the RPC')
+    end
+  end
+end)
+
 t.test('settle_push happy path: fetch → verify → consume', function()
   local replay = store.memory()
   local verify_called = false

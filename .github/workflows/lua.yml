@@ -28,6 +28,7 @@ jobs:
           filters: |
             code:
               - 'lua/**'
+              - 'harness/test/fixtures/**'
               - 'html/**'
               - '.github/**'
 
