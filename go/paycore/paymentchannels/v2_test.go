@@ -107,3 +107,60 @@ func TestHooksRefuseSelfTargetAndAliasing(t *testing.T) {
 		t.Fatal("duplicate hook account accepted")
 	}
 }
+
+func TestBuildDistributeWithHooksAppendsTheDistributionBundle(t *testing.T) {
+	hooks := testHooks(t)
+	programID := solana.MustPublicKeyFromBase58(ProgramID)
+	params := DistributeParams{
+		Channel:      solana.NewWallet().PublicKey(),
+		Payer:        solana.NewWallet().PublicKey(),
+		RentPayer:    solana.NewWallet().PublicKey(),
+		Payee:        solana.NewWallet().PublicKey(),
+		Mint:         solana.NewWallet().PublicKey(),
+		Recipients:   []Distribution{{Recipient: solana.NewWallet().PublicKey(), Bps: 2_500}},
+		TokenProgram: solana.TokenProgramID,
+	}
+	v1, err := BuildDistributeInstruction(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooked, err := BuildDistributeWithHooksInstruction(params, hooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Data, _ := v1.Data()
+	data, _ := hooked.Data()
+	if data[0] != DistributeWithHooksDiscriminator || !bytes.Equal(data[1:], v1Data[1:]) {
+		t.Fatal("hooked distribute data is not the V1 data with tag 12")
+	}
+	accounts := hooked.Accounts()
+	base := len(v1.Accounts())
+	// postDistribute only (preFund is a fund-phase hook): target and its
+	// phase-3 callback authority, no extras.
+	if len(accounts) != base+2 {
+		t.Fatalf("accounts = %d, V1 = %d", len(accounts), base)
+	}
+	for i, meta := range v1.Accounts() {
+		if *accounts[i] != *meta {
+			t.Fatalf("V1 account %d changed", i)
+		}
+	}
+	hash, _ := hooks.ConfigHash()
+	target := solana.MustPublicKeyFromBase58(hooks.PostDistribute.ProgramID)
+	authority, err := FindCallbackAuthority(params.Channel, hash, 3, target, programID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !accounts[base].PublicKey.Equals(target) || !accounts[base+1].PublicKey.Equals(authority) {
+		t.Fatal("distribution bundle is not the postDistribute target and its phase-3 authority")
+	}
+	for _, meta := range accounts[base:] {
+		if meta.IsSigner || meta.IsWritable {
+			t.Fatal("a hook target or authority acquired privileges")
+		}
+	}
+	fund, err := FundPhaseHookAccounts(params.Channel, hooks, programID)
+	if err != nil || len(fund) != 4 {
+		t.Fatalf("fund-phase bundle = %d accounts, %v; want the preFund bundle of 4", len(fund), err)
+	}
+}

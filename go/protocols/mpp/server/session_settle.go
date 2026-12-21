@@ -2,7 +2,7 @@ package server
 
 // Settlement of a close-pending channel: settle_and_seal over the stored
 // watermark (after the Ed25519 precompile when a voucher was accepted) plus
-// distribute, in one merchant-signed transaction.
+// distribute (distributeWithHooks on a hooked V2 channel), in one merchant-signed transaction.
 
 import (
 	"context"
@@ -123,7 +123,7 @@ func (s *SessionServer) settlementInstructionsForState(state ChannelState, chann
 	}
 	recipients := s.distribution()
 
-	distribute, err := paymentchannels.BuildDistributeInstruction(paymentchannels.DistributeParams{
+	distribute, err := s.distributeInstruction(paymentchannels.DistributeParams{
 		Channel:      channel,
 		Payer:        payer,
 		RentPayer:    rentPayer,
@@ -138,4 +138,19 @@ func (s *SessionServer) settlementInstructionsForState(state ChannelState, chann
 		return nil, err
 	}
 	return append(instructions, distribute), nil
+}
+
+// distributeInstruction is the configured profile's distribute: the V1
+// distribute, or for a hooked V2 channel distributeWithHooks carrying the
+// committed distribution-phase hooks, which are mandatory on every
+// distribution (a V1 distribute never operates on a V2 account).
+func (s *SessionServer) distributeInstruction(params paymentchannels.DistributeParams) (solana.Instruction, error) {
+	deployment, err := s.deployment()
+	if err != nil {
+		return nil, err
+	}
+	if deployment.Version() == paymentchannels.ChannelVersion2 {
+		return paymentchannels.BuildDistributeWithHooksInstruction(params, *s.config.ChannelHooks)
+	}
+	return paymentchannels.BuildDistributeInstruction(params)
 }

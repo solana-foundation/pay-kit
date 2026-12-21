@@ -30,6 +30,8 @@ const (
 	OpenWithHooksDiscriminator byte = 10
 	// TopUpWithHooksDiscriminator is the V2 hooked topUp tag.
 	TopUpWithHooksDiscriminator byte = 11
+	// DistributeWithHooksDiscriminator is the V2 hooked distribute tag.
+	DistributeWithHooksDiscriminator byte = 12
 
 	// HookDescriptorSize is one slot of the fixed on-account hook layout.
 	HookDescriptorSize = 206
@@ -39,9 +41,12 @@ const (
 	ChannelVersion2 uint8 = 2
 
 	callbackAuthoritySeed = "channel_hook"
-	// fundPhaseCount is the number of fund-phase hook slots (preFund,
-	// postFund) an open or topUp carries.
-	fundPhaseCount = 2
+	// fundPhases are the hook slots (preFund, postFund) an open or topUp
+	// carries; distributePhases those (preDistribute, postDistribute) a
+	// distribute carries.
+	fundPhaseFirst       = 0
+	distributePhaseFirst = 2
+	phasesPerOperation   = 2
 )
 
 // Deployment is a known payment-channels program bound to an explicit ABI
@@ -166,6 +171,21 @@ func FindCallbackAuthority(channel solana.PublicKey, configHash [32]byte, phase 
 // the V1 accounts: per enabled fund-phase slot the target program and its
 // callback authority (read-only, never signers), then the hook's extras.
 func FundPhaseHookAccounts(channel solana.PublicKey, hooks ChannelHooks, programID solana.PublicKey) ([]*solana.AccountMeta, error) {
+	return phaseHookAccounts(channel, hooks, programID, fundPhaseFirst)
+}
+
+// DistributePhaseHookAccounts are the accounts a hooked distribute appends
+// after the recipient accounts: the preDistribute and postDistribute
+// bundles, laid out as FundPhaseHookAccounts lays out the fund phases.
+func DistributePhaseHookAccounts(channel solana.PublicKey, hooks ChannelHooks, programID solana.PublicKey) ([]*solana.AccountMeta, error) {
+	return phaseHookAccounts(channel, hooks, programID, distributePhaseFirst)
+}
+
+// phaseHookAccounts is the bundle of the two hook slots starting at first.
+func phaseHookAccounts(channel solana.PublicKey, hooks ChannelHooks, programID solana.PublicKey, first int) ([]*solana.AccountMeta, error) {
+	if first != fundPhaseFirst && first != distributePhaseFirst {
+		return nil, fmt.Errorf("payment-channel ABI: invalid hook phase pair %d", first)
+	}
 	if err := hooks.ValidateForProgram(programID); err != nil {
 		return nil, err
 	}
@@ -175,12 +195,14 @@ func FundPhaseHookAccounts(channel solana.PublicKey, hooks ChannelHooks, program
 	}
 	var out []*solana.AccountMeta
 	slots := hooks.Slots()
-	for phase, hook := range slots[:fundPhaseCount] {
+	for offset, hook := range slots[first : first+phasesPerOperation] {
 		if hook == nil {
 			continue
 		}
+		// The callback authority is seeded with the absolute slot index.
+		phase := uint8(first + offset)
 		target := solana.MustPublicKeyFromBase58(hook.ProgramID)
-		authority, err := FindCallbackAuthority(channel, hash, uint8(phase), target, programID)
+		authority, err := FindCallbackAuthority(channel, hash, phase, target, programID)
 		if err != nil {
 			return nil, err
 		}
@@ -225,6 +247,19 @@ func BuildTopUpWithHooksInstruction(params TopUpParams, hooks ChannelHooks) (sol
 	return withHooks(topUp, TopUpWithHooksDiscriminator, params.Channel, hooks, resolveProgram(params.ProgramID))
 }
 
+// BuildDistributeWithHooksInstruction builds the V2 hooked distribute: the
+// V1 distribute with discriminator 12 and the distribution-phase hook
+// accounts after the recipient accounts. The hooks are mandatory on every
+// distribution of a V2 channel, including a zero refund; a plain V1
+// distribute never operates on a V2 account.
+func BuildDistributeWithHooksInstruction(params DistributeParams, hooks ChannelHooks) (solana.Instruction, error) {
+	distribute, err := BuildDistributeInstruction(params)
+	if err != nil {
+		return nil, err
+	}
+	return withHooks(distribute, DistributeWithHooksDiscriminator, params.Channel, hooks, resolveProgram(params.ProgramID))
+}
+
 // withHooks rewrites a V1 instruction into its hooked V2 form.
 func withHooks(base solana.Instruction, discriminator byte, channel solana.PublicKey, hooks ChannelHooks, programID solana.PublicKey) (solana.Instruction, error) {
 	data, err := base.Data()
@@ -242,7 +277,11 @@ func withHooks(base solana.Instruction, discriminator byte, channel solana.Publi
 		}
 		hooked = append(hooked, suffix...)
 	}
-	extra, err := FundPhaseHookAccounts(channel, hooks, programID)
+	first := fundPhaseFirst
+	if discriminator == DistributeWithHooksDiscriminator {
+		first = distributePhaseFirst
+	}
+	extra, err := phaseHookAccounts(channel, hooks, programID, first)
 	if err != nil {
 		return nil, err
 	}
