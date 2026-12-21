@@ -41,6 +41,8 @@ type preflightFixture struct {
 	payload    func(map[string]any)
 	// openEdit, when set, rewrites the built open instruction.
 	openEdit func(solana.Instruction) solana.Instruction
+	// accepted, when set, rewrites the echoed accepted requirement.
+	accepted func(map[string]any)
 }
 
 func newPreflightFixture() *preflightFixture {
@@ -127,7 +129,20 @@ func (f *preflightFixture) header(t *testing.T) string {
 	if f.payload != nil {
 		f.payload(payload)
 	}
-	raw, err := json.Marshal(map[string]any{"x402Version": 2, "accepted": requirements, "payload": payload})
+	var accepted any = requirements
+	if f.accepted != nil {
+		encoded, err := json.Marshal(requirements)
+		if err != nil {
+			t.Fatalf("marshal requirements: %v", err)
+		}
+		var edited map[string]any
+		if err := json.Unmarshal(encoded, &edited); err != nil {
+			t.Fatalf("decode requirements: %v", err)
+		}
+		f.accepted(edited)
+		accepted = edited
+	}
+	raw, err := json.Marshal(map[string]any{"x402Version": 2, "accepted": accepted, "payload": payload})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
