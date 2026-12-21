@@ -168,6 +168,9 @@ type VectorInput struct {
 	// X402ServerRequiresPaymentIdentifier makes verify reject envelopes
 	// whose echoed extensions carry no valid payment-identifier id.
 	X402ServerRequiresPaymentIdentifier bool `json:"x402ServerRequiresPaymentIdentifier"`
+
+	// subscription inputs (subscription.go).
+	subscriptionInput
 }
 
 // buildKnobs are the vector-only build options carried next to the charge
@@ -430,7 +433,7 @@ func main() {
 
 // claimedIntents are the intents this runner implements; pkc checks them against
 // harness/expectations/go.toml.
-var claimedIntents = []string{"charge", "x402-exact", "session"}
+var claimedIntents = []string{"charge", "x402-exact", "session", "subscription"}
 
 // serve speaks testee ABI v2 (harness/README.md): newline JSON
 // {id, op, input} in, {id, ok, result | error} out, one long-lived process.
@@ -504,6 +507,9 @@ func run() error {
 func runVector(vector Vector) RunnerResult {
 	if vector.Intent == "x402-exact" {
 		return runX402(vector)
+	}
+	if vector.Intent == "subscription" {
+		return runSubscription(vector)
 	}
 	if vector.Intent == "session" && vector.Mode == "verify-transaction" {
 		if vector.Input.SessionVoucherVerify == nil {
