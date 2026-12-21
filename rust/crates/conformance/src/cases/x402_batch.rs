@@ -219,6 +219,9 @@ fn refund_spec(quote: &str) -> SpecRef {
 fn withdraw_spec() -> SpecRef {
     s("4.1 PaymentRequirements (in PAYMENT-REQUIRED.accepts[])", "MUST be an integer from `900` through `2592000` (15 minutes through 30 days), MUST be `>= maxTimeoutSeconds`")
 }
+fn corrective_resync_spec() -> SpecRef {
+    s("4.6 Corrective PaymentRequired", "When the server has no accepted voucher for the channel, it omits `voucherState` and the client resynchronizes from onchain state instead.")
+}
 fn corrective_spec() -> SpecRef {
     s("4.6 Corrective PaymentRequired", "The client MUST reject the snapshot when the signature does not verify or when `channelState.chargedCumulativeAmount` exceeds `voucherState.signedMaxClaimable`.")
 }
@@ -727,19 +730,39 @@ fn corrective_input(
 }
 
 fn corrective_case(id: &str, description: &str, input: Value, expect: Expect) -> Case {
+    corrective_case_spec(id, corrective_spec(), description, input, expect)
+}
+
+fn corrective_case_spec(
+    id: &str,
+    spec: SpecRef,
+    description: &str,
+    input: Value,
+    expect: Expect,
+) -> Case {
     case(
         id,
         "batch-corrective.json",
         Mode::VerifyTransaction,
         Role::Client,
         BugType::Settlement,
-        corrective_spec(),
+        spec,
         description,
         input,
         expect,
     )
     .requirements(&[CORRECTIVE_VERIFY, CORRECTIVE_REJECT])
     .build()
+}
+
+/// A corrective snapshot that says its whole charge is already settled
+/// onchain (`chargedCumulativeAmount == totalClaimed`), the shape a server
+/// that holds no voucher reports. Only `proof` differs between the pair.
+fn corrective_settled_input(proof: bool) -> Value {
+    let mut input = corrective_input(3_000, 3_000, 0, fx::PAYER_SEED, None, proof);
+    input["batchCorrective"]["requirements"]["extra"]["channelState"]["totalClaimed"] =
+        json!("3000");
+    input
 }
 
 fn close_digest(
@@ -1351,6 +1374,20 @@ crate::registry! {
         "batch-corrective-without-proof-reject",
         "A corrective snapshot without voucherState proves nothing: the client must not adopt its chargedCumulativeAmount (it resynchronizes from onchain state instead).",
         corrective_input(3_000, 3_000, 0, fx::PAYER_SEED, None, false),
+        rej(RejectCode::CumulativeAmountMismatch),
+    );
+    batch_corrective_settled_adopt_own_signature => corrective_case_spec(
+        "batch-corrective-settled-adopt-own-signature",
+        corrective_resync_spec(),
+        "The snapshot says 3000 is charged and already claimed onchain, and proves it with the client's own voucher signature at 3000: the client adopts 3000. Pairs with batch-corrective-settled-without-proof-reject.",
+        corrective_settled_input(true),
+        Expect::Accept(Pin::Outcome),
+    );
+    batch_corrective_settled_without_proof_reject => corrective_case_spec(
+        "batch-corrective-settled-without-proof-reject",
+        corrective_resync_spec(),
+        "The same snapshot without voucherState. chargedCumulativeAmount == totalClaimed looks like settled chain state, but both numbers are the server's word: adopting them lets a server name the base of the client's next voucher, up to the whole deposit. The client must not adopt the snapshot; it resynchronizes from the channel account onchain instead.",
+        corrective_settled_input(false),
         rej(RejectCode::CumulativeAmountMismatch),
     );
     batch_corrective_other_channel_reject => corrective_case(
