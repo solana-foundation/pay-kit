@@ -22,7 +22,9 @@ import {
     createNoopSigner,
     createTransactionMessage,
     getAddressDecoder,
+    getBase16Decoder,
     getBase64EncodedWireTransaction,
+    getBase64Encoder,
     getTransactionEncoder,
     type Instruction,
     partiallySignTransactionMessageWithSigners,
@@ -115,7 +117,7 @@ function isConfirmedTokenAccount(
     owner: Address,
 ): boolean {
     if (account === null || account.owner !== tokenProgram || account.data[1] !== 'base64') return false;
-    const data = Buffer.from(account.data[0], 'base64');
+    const data = getBase64Encoder().encode(account.data[0]);
     if (data.byteLength < TOKEN_ACCOUNT_SIZE_BYTES) return false;
     const decoder = getAddressDecoder();
     const accountMint = decoder.decode(
@@ -216,7 +218,7 @@ function memoInstruction(requirements: PaymentRequirements): Instruction {
         if (data.byteLength > MAX_MEMO_BYTES) throw new Error(`extra.memo exceeds maximum ${MAX_MEMO_BYTES} bytes`);
     } else {
         const nonce = crypto.getRandomValues(new Uint8Array(16));
-        data = new TextEncoder().encode(Buffer.from(nonce).toString('hex'));
+        data = new TextEncoder().encode(getBase16Decoder().decode(nonce));
     }
     return { accounts: [], data, programAddress: address(MEMO_PROGRAM_ADDRESS) };
 }
