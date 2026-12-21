@@ -992,6 +992,26 @@ async function buildExpectedOpenInstruction(args: {
 
 const RENT_SYSVAR_ADDRESS = 'SysvarRent111111111111111111111111111111111';
 
+/**
+ * SHA-256 of the canonical distribution preimage the channel commits: the u32
+ * LE recipient count, then each recipient's 32 address bytes and u16 LE bps.
+ * Mirrors `distribution_hash` in Rust.
+ */
+async function distributionHash(
+    splits: readonly { readonly recipient: string; readonly shareBps: number }[],
+): Promise<Uint8Array> {
+    const entryBytes = 34;
+    const preimage = new Uint8Array(4 + entryBytes * splits.length);
+    const view = new DataView(preimage.buffer);
+    view.setUint32(0, splits.length, true);
+    splits.forEach((split, index) => {
+        const offset = 4 + entryBytes * index;
+        preimage.set(getAddressEncoder().encode(address(split.recipient)), offset);
+        view.setUint16(offset + 32, split.shareBps, true);
+    });
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', preimage));
+}
+
 function bytesEqual(left: ReadonlyUint8Array, right: ReadonlyUint8Array): boolean {
     return left.length === right.length && left.every((byte, index) => byte === right[index]);
 }
@@ -1439,8 +1459,13 @@ export async function submitOpenTx(args: SubmitOpenTxArgs): Promise<SubmitOpenTx
             args.expected.mint ??
             resolveStablecoinMint(args.expected.currency, args.expected.network ?? 'mainnet') ??
             args.expected.currency;
+        // A channel the client opened earlier at the same PDA with another
+        // distribution matches every other field, so a broadcast that fails
+        // with "already in use" would otherwise be credited.
+        const expectedDistributionHash = await distributionHash(args.expected.splits);
         if (
             channel.status !== Number(ChannelStatus.Open) ||
+            !bytesEqual(Uint8Array.from(channel.distributionHash), expectedDistributionHash) ||
             channel.deposit !== verified.deposit ||
             channel.salt !== verified.salt ||
             channel.openSlot !== verified.openSlot ||
