@@ -460,6 +460,13 @@ func canonicalAccepted(e *proto.AcceptsEntry) ([]byte, error) {
 }
 
 func (a *Adapter) transferRequirements(gate *paykit.Gate) (proto.TransferRequirements, error) {
+	// The exact scheme verifies one transfer of Total() to PayTo. The
+	// middleware never routes a fee gate here (Gate.AcceptedProtocols), but
+	// the adapter is public API: a direct caller must not verify a fee gate
+	// without its fee legs.
+	if gate.HasFees() {
+		return proto.TransferRequirements{}, paykit.ErrSchemeIncompatible
+	}
 	coin := a.settlementCoin(gate)
 	label := a.cfg.Network.MintsLabel()
 	mintStr := paycore.ResolveMint(coin, label)
