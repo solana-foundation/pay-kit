@@ -24,6 +24,8 @@ pub mod mints;
 #[cfg(feature = "otel")]
 pub mod otel;
 pub mod payment_channel;
+#[cfg(feature = "pq")]
+pub mod pq;
 // Preserve the original public paths for existing SDK consumers.
 pub use payment_channel::{v1 as payment_channels, v2 as payment_channels_v2};
 pub mod rpc;
