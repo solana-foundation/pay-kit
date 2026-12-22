@@ -34,14 +34,14 @@ func TestOperatorUseRefusesUnusableChannelsAndKeys(t *testing.T) {
 		if tc.target != "" {
 			target = tc.target
 		}
-		_, err := fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: target, Authentication: auth}, fixtureChallengeID, tc.key)
+		_, err := fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: target, Authentication: auth}, fixtureChallengeID, tc.key, fx.config.Amount)
 		requireRejected(t, name, err, tc.want)
 	}
 
 	fx := newSessionFixture(t, func(fx *sessionFixture) { fx.operatorMode() })
 	state := fx.seedChannel(t, nil)
 	fx.config.OperatorSigner = nil
-	_, err := fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: state.ChannelID, Authentication: *state.Authentication}, fixtureChallengeID, "k")
+	_, err := fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: state.ChannelID, Authentication: *state.Authentication}, fixtureChallengeID, "k", fx.config.Amount)
 	requireRejected(t, "no operator signer", err, "configured operator signer")
 }
 
@@ -78,7 +78,7 @@ func TestOperatorUsesKeepABoundedHistory(t *testing.T) {
 	server := fx.server()
 	use := &intents.UsePayload{ChannelID: state.ChannelID, Authentication: *state.Authentication}
 	for i := 0; i < MaxProcessedUses+2; i++ {
-		if _, err := server.ProcessUse(ctx, use, fixtureChallengeID, fmt.Sprintf("key-%d", i)); err != nil {
+		if _, err := server.ProcessUse(ctx, use, fixtureChallengeID, fmt.Sprintf("key-%d", i), fx.config.Amount); err != nil {
 			t.Fatalf("use %d: %v", i, err)
 		}
 	}

@@ -183,7 +183,8 @@ func runSessionServerVerify(vector Vector) RunnerResult {
 	return result
 }
 
-// sessionUse charges a use: the challenged price through ProcessUse, or the
+// sessionUse charges a use: the vector's server price (its challenge carries
+// no amount of its own, as for vouchers) through ProcessUse, or the
 // vector's meteredAmount through AuthenticateUse then
 // ChargeOperatorRequest; the result is read back from the store, so a
 // voucher the SDK returns but does not persist fails.
@@ -194,7 +195,7 @@ func sessionUse(ctx context.Context, sdk *server.SessionServer, store server.Cha
 	}
 	var charge server.OperatorCharge
 	if metered == nil {
-		charge, err = sdk.ProcessUse(ctx, use, params.Challenge.ID, params.IdempotencyKey)
+		charge, err = sdk.ProcessUse(ctx, use, params.Challenge.ID, params.IdempotencyKey, sdk.Config().Amount)
 	} else {
 		var authenticated server.AuthenticatedUse
 		authenticated, err = sdk.AuthenticateUse(ctx, use, params.Challenge.ID, params.IdempotencyKey)

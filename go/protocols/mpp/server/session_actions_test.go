@@ -254,15 +254,15 @@ func TestOperatorUseChargesOncePerIdempotencyKey(t *testing.T) {
 	state := fx.seedChannel(t, nil)
 	server := fx.server()
 	use := &intents.UsePayload{ChannelID: state.ChannelID, Authentication: *state.Authentication}
-	charge, err := server.ProcessUse(ctx, use, fixtureChallengeID, "key-1")
+	charge, err := server.ProcessUse(ctx, use, fixtureChallengeID, "key-1", fx.config.Amount)
 	if err != nil || charge.Cumulative != 100 || charge.Voucher.Signer != fx.operator.PublicKey().String() {
 		t.Fatalf("use: %+v %v", charge, err)
 	}
-	replay, err := server.ProcessUse(ctx, use, fixtureChallengeID, "key-1")
+	replay, err := server.ProcessUse(ctx, use, fixtureChallengeID, "key-1", fx.config.Amount)
 	if err != nil || !replay.Replay || replay.Voucher.Signature != charge.Voucher.Signature {
 		t.Fatalf("replay: %+v %v", replay, err)
 	}
-	_, err = server.ProcessUse(ctx, use, "challenge-2", "key-1")
+	_, err = server.ProcessUse(ctx, use, "challenge-2", "key-1", fx.config.Amount)
 	requireRejected(t, "key reused for another challenge", err, "used for a different request")
 
 	authenticated, err := server.AuthenticateUse(ctx, use, fixtureChallengeID, "key-2")
@@ -288,15 +288,15 @@ func TestOperatorUseRefusesStrangersAndClientChannels(t *testing.T) {
 	fx := newSessionFixture(t, func(fx *sessionFixture) { fx.operatorMode() })
 	state := fx.seedChannel(t, nil)
 	stranger, _ := intents.SignSessionAuthentication(fixtureChallengeID, state.ChannelID, keySigner{newKey(t)})
-	_, err := fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: state.ChannelID, Authentication: stranger}, fixtureChallengeID, "k")
+	_, err := fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: state.ChannelID, Authentication: stranger}, fixtureChallengeID, "k", fx.config.Amount)
 	requireRejected(t, "stranger proof", err, "does not match the proof bound at open")
-	_, err = fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: state.ChannelID, Authentication: *state.Authentication}, fixtureChallengeID, "")
+	_, err = fx.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: state.ChannelID, Authentication: *state.Authentication}, fixtureChallengeID, "", fx.config.Amount)
 	requireRejected(t, "missing key", err, "Idempotency-Key")
 
 	client := newSessionFixture(t, nil)
 	clientState := client.seedChannel(t, nil)
 	client.config.VoucherSigner, client.config.Operator = intents.SessionVoucherSignerOperator, fx.config.Operator
 	client.config.OperatorSigner = fx.config.OperatorSigner
-	_, err = client.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: clientState.ChannelID, Authentication: stranger}, fixtureChallengeID, "k")
+	_, err = client.server().ProcessUse(ctx, &intents.UsePayload{ChannelID: clientState.ChannelID, Authentication: stranger}, fixtureChallengeID, "k", fx.config.Amount)
 	requireRejected(t, "client channel", err, "only valid for an operator-signed channel")
 }

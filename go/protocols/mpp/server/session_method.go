@@ -382,7 +382,7 @@ func (s *Session) dispatch(ctx context.Context, challenge core.PaymentChallenge,
 		s.touch(action.Voucher.ChannelID)
 		return applied(action.Voucher.ChannelID + ":" + strconv.FormatUint(cumulative, 10)), nil
 	case action.Use != nil:
-		charge, err := s.core.ProcessUse(ctx, action.Use, challenge.ID, idempotencyKey)
+		charge, err := s.core.ProcessUse(ctx, action.Use, challenge.ID, idempotencyKey, price)
 		if err != nil {
 			return appliedAction{}, err
 		}

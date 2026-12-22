@@ -52,8 +52,10 @@ type OperatorCharge struct {
 	Replay       bool
 }
 
-// ProcessUse charges one operator-signed use at the configured price.
-func (s *SessionServer) ProcessUse(ctx context.Context, payload *intents.UsePayload, challengeID, idempotencyKey string) (OperatorCharge, error) {
+// ProcessUse charges one operator-signed use at price, the amount of the
+// challenge the credential answers (draft-solana-session-00 §Debit
+// Processing: "Compute `cost` from the challenged `amount`").
+func (s *SessionServer) ProcessUse(ctx context.Context, payload *intents.UsePayload, challengeID, idempotencyKey string, price uint64) (OperatorCharge, error) {
 	if s.config.OperatorSigner == nil {
 		return OperatorCharge{}, fmt.Errorf("use is only valid for an operator-signed channel with a configured operator signer")
 	}
@@ -61,7 +63,7 @@ func (s *SessionServer) ProcessUse(ctx context.Context, payload *intents.UsePayl
 	if err != nil {
 		return OperatorCharge{}, err
 	}
-	return s.ChargeOperatorRequest(ctx, authenticated, s.config.OperatorSigner, s.config.Amount)
+	return s.ChargeOperatorRequest(ctx, authenticated, s.config.OperatorSigner, price)
 }
 
 // AuthenticateUse authenticates a request with its use proof without
