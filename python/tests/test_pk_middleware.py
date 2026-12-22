@@ -299,7 +299,9 @@ def test_build_402_without_a_cosigner_offers_mpp_only():
     core = PayCore(cfg)
     _headers, body = core.build_402(g, _Req())
     x402 = next(a for a in body["accepts"] if a["protocol"] == "x402")
-    assert x402["extra"]["feePayer"] == str(cfg.x402.effective_signer(cfg.operator).pubkey)
+    cosigner = cfg.x402.effective_signer(cfg.operator)
+    assert cosigner is not None
+    assert x402["extra"]["feePayer"] == str(cosigner.pubkey)
 
 
 # -- process -----------------------------------------------------------------
