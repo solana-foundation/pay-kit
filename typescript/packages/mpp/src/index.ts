@@ -21,6 +21,27 @@ export {
     WITHDRAW_PAYER_WITH_HOOKS_DISCRIMINATOR,
 } from './shared/channel-hooks.js';
 export {
+    CreditProviderError,
+    type CreditIntent,
+    type CreditProvider,
+    type X402WtfAuthorization,
+    validateCreditProviderForIntent,
+    validateCreditProviders,
+    x402wtfAuthorizationInstructions,
+    x402wtfAuthorizeInstruction,
+    x402wtfDeployment,
+    x402wtfCancelUnfundedInstruction,
+    x402wtfDepositInstruction,
+    x402wtfHooks,
+    x402wtfInitializeInstruction,
+    x402wtfLedgerAddress,
+    x402wtfLedgerNextNonce,
+    X402WTF_CHANNEL_PROGRAM_ID,
+    X402WTF_DEVNET_PROGRAM_ID,
+    X402WTF_DISCOVERY_URL,
+    X402WTF_FACILITATOR_DISCOVERY_URL,
+} from './shared/x402wtf.js';
+export {
     assertPeriodHoursInRange,
     deriveSubscriptionAuthorityPda,
     deriveSubscriptionPda,

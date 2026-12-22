@@ -43,7 +43,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use paykit_integration_tests::skip_or_fail;
 use serde_json::{json, Value};
-use solana_instruction::{AccountMeta, Instruction};
+use solana_instruction::Instruction;
+use solana_pay_kit::core::credit_provider::x402wtf;
 use solana_pay_kit::core::payment_channel::payer_refund::{
     payer_refund, ObservedAccount, RefundDeadline, SealedRefundTerms,
 };
@@ -76,17 +77,16 @@ const UPGRADEABLE_LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 const SECRET: &str = "credit-provider-e2e-challenge-binding-secret";
 const REALM: &str = "credit.e2e";
 
-/// The provider program's wire constants (examples/credit-provider).
-const LEDGER_SEED: &[u8] = b"credit";
-const CALLBACK_ENTRYPOINT: [u8; 8] = *b"credit!!";
-const AUTHORIZE: u8 = 2;
-const LEDGER_LEN: usize = 331;
+/// The provider ledger length (examples/credit-provider).
+const LEDGER_LEN: usize = x402wtf::LEDGER_LEN;
 
 /// Base units of a 6-decimal mint. Credits are backed one-for-one.
 const CREDITS: u64 = 2_000_000;
 /// The funding cap the customer and issuer authorize for one channel.
-const CAP: u64 = 1_000_000;
+/// Larger than the opening deposit so a later top-up still fits.
+const CAP: u64 = 1_500_000;
 const DEPOSIT: u64 = 1_000_000;
+const TOP_UP: u64 = 100_000;
 const PRICE: u64 = 10_000;
 const REQUESTS: u64 = 3;
 const SALT: u64 = 7;
@@ -111,7 +111,7 @@ fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
 }
 
 fn ledger_address(provider: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> Pubkey {
-    Pubkey::find_program_address(&[LEDGER_SEED, owner.as_ref(), mint.as_ref()], provider).0
+    x402wtf::Deployment::explicit(*provider, v1::default_program_id()).ledger_address(owner, mint)
 }
 
 /// A fresh signer and its public key; the same 64 bytes can be rebuilt for a
@@ -124,29 +124,14 @@ fn signer() -> (MemorySigner, [u8; 64]) {
 /// The provider's immutable hook policy for one customer and mint: the same
 /// descriptor on `preFund` and `postDistribute`, exactly the accounts the
 /// callback needs. This is what a reviewed "named provider" resolves to.
+fn local_provider(provider: &Pubkey) -> x402wtf::Deployment {
+    // The localnet artifact is loaded at the canonical channel address. This
+    // does not make the named provider available off devnet.
+    x402wtf::Deployment::explicit(*provider, v1::default_program_id())
+}
+
 fn provider_hooks(provider: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> v2::ChannelHooks {
-    let ledger = ledger_address(provider, owner, mint);
-    let account = |address: Pubkey, writable: bool| v2::HookAccount {
-        address: address.to_string(),
-        writable,
-    };
-    let descriptor = v2::HookDescriptor {
-        program_id: provider.to_string(),
-        entrypoint: CALLBACK_ENTRYPOINT,
-        accounts: vec![
-            account(ledger, true),
-            account(ata(&ledger, mint), true),
-            account(ata(owner, mint), true),
-            account(token_program(), false),
-        ],
-        static_data: vec![],
-    };
-    v2::ChannelHooks {
-        pre_fund: Some(descriptor.clone()),
-        post_fund: None,
-        pre_distribute: None,
-        post_distribute: Some(descriptor),
-    }
+    local_provider(provider).hooks(owner, mint)
 }
 
 /// `Authorization` as the provider program Borsh-decodes it.
@@ -159,25 +144,6 @@ struct Authorization {
     cap: u64,
     nonce: u64,
     expires_at_slot: u64,
-}
-
-impl Authorization {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(136);
-        out.extend_from_slice(self.payee.as_ref());
-        out.extend_from_slice(self.authorized_signer.as_ref());
-        out.extend_from_slice(&self.distribution_hash);
-        for value in [
-            self.salt,
-            self.open_slot,
-            self.cap,
-            self.nonce,
-            self.expires_at_slot,
-        ] {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        out
-    }
 }
 
 /// The provider's `Ledger` (Borsh, 331 bytes) as planted for a customer who
@@ -231,42 +197,44 @@ fn mint_bytes(decimals: u8) -> Vec<u8> {
     out
 }
 
-fn approve_ix(source: &Pubkey, delegate: &Pubkey, owner: &Pubkey, amount: u64) -> Instruction {
-    let mut data = vec![4u8];
-    data.extend_from_slice(&amount.to_le_bytes());
-    Instruction {
-        program_id: token_program(),
-        accounts: vec![
-            AccountMeta::new(*source, false),
-            AccountMeta::new_readonly(*delegate, false),
-            AccountMeta::new_readonly(*owner, true),
-        ],
-        data,
+fn sdk_authorization(authorization: &Authorization) -> x402wtf::Authorization {
+    x402wtf::Authorization {
+        payee: authorization.payee.to_bytes(),
+        authorized_signer: authorization.authorized_signer.to_bytes(),
+        distribution_hash: authorization.distribution_hash,
+        salt: authorization.salt,
+        open_slot: authorization.open_slot,
+        cap: authorization.cap,
+        nonce: authorization.nonce,
+        expires_at_slot: authorization.expires_at_slot,
     }
 }
 
-fn authorize_ix(
+/// `[Approve, authorize]` from the SDK. The channel program is the trailing
+/// `authorize` account (`authorize_for`). This pair is never the open.
+fn authorization_ixs(
     provider: &Pubkey,
     owner: &Pubkey,
     mint: &Pubkey,
     issuer: &Pubkey,
     authorization: &Authorization,
-) -> Instruction {
-    let ledger = ledger_address(provider, owner, mint);
-    let mut data = vec![AUTHORIZE];
-    data.extend(authorization.encode());
-    Instruction {
-        program_id: *provider,
-        accounts: vec![
-            AccountMeta::new_readonly(*owner, true),
-            AccountMeta::new_readonly(*issuer, true),
-            AccountMeta::new(ledger, false),
-            AccountMeta::new(ata(&ledger, mint), false),
-            AccountMeta::new(ata(owner, mint), false),
-            AccountMeta::new_readonly(token_program(), false),
-        ],
-        data,
-    }
+) -> Vec<Instruction> {
+    let deployment = local_provider(provider);
+    let pair = deployment.authorization_instructions(
+        owner,
+        mint,
+        issuer,
+        &sdk_authorization(authorization),
+    );
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0].data[0], 4);
+    assert_eq!(pair[1].data[0], 2);
+    assert_ne!(pair[0].program_id, v1::to_address(provider));
+    assert_eq!(pair[1].program_id, v1::to_address(provider));
+    assert!(pair.iter().all(|instruction| {
+        instruction.program_id != v1::to_address(&v1::default_program_id())
+    }));
+    pair
 }
 
 struct Chain {
@@ -330,9 +298,17 @@ impl Chain {
 
     /// Sign with every signer in order (fee payer first) and land the
     /// transaction at `confirmed`.
-    async fn send(&self, signers: &[&MemorySigner], ixs: &[Instruction]) -> String {
+    async fn try_send(
+        &self,
+        signers: &[&MemorySigner],
+        ixs: &[Instruction],
+    ) -> Result<String, String> {
         let fee_payer = signers[0].pubkey();
-        let blockhash = self.rpc.get_latest_blockhash().await.expect("blockhash");
+        let blockhash = self
+            .rpc
+            .get_latest_blockhash()
+            .await
+            .map_err(|error| error.to_string())?;
         let mut tx = solana_pay_kit::core::tx::build_unsigned(
             TxVersion::V0,
             &fee_payer,
@@ -340,18 +316,23 @@ impl Chain {
             blockhash,
             None,
         )
-        .expect("build transaction");
+        .map_err(|error| error.to_string())?;
         for signer in signers {
             solana_pay_kit::core::signing::sign_versioned_transaction_slot(*signer, &mut tx)
                 .await
-                .expect("sign");
+                .map_err(|error| error.to_string())?;
         }
-        let signature = self
-            .rpc
+        self.rpc
             .send_and_confirm_transaction(&tx)
             .await
-            .unwrap_or_else(|error| panic!("transaction failed: {error}"));
-        signature.to_string()
+            .map(|signature| signature.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn send(&self, signers: &[&MemorySigner], ixs: &[Instruction]) -> String {
+        self.try_send(signers, ixs)
+            .await
+            .unwrap_or_else(|error| panic!("transaction failed: {error}"))
     }
 }
 
@@ -722,21 +703,20 @@ async fn credit_provider_funds_an_mpp_session_end_to_end() {
         nonce: 1,
         expires_at_slot: open_slot + 100_000,
     };
-    let approval = chain
-        .send(
-            &[&customer, &issuer],
-            &[
-                approve_ix(&customer_ata, &ledger, &customer_pk, CAP),
-                authorize_ix(
-                    &provider,
-                    &customer_pk,
-                    &mint,
-                    &issuer.pubkey(),
-                    &authorization,
-                ),
-            ],
-        )
-        .await;
+    let approved = authorization_ixs(
+        &provider,
+        &customer_pk,
+        &mint,
+        &issuer.pubkey(),
+        &authorization,
+    );
+    // Failure: authorize without the exact-cap Approve is rejected.
+    let missing_approve = chain.try_send(&[&customer, &issuer], &approved[1..]).await;
+    assert!(
+        missing_approve.is_err(),
+        "authorize without Approve must fail: {missing_approve:?}"
+    );
+    let approval = chain.send(&[&customer, &issuer], &approved).await;
     println!("provider authorization: {approval}");
     assert!(decode_ledger(&chain.rpc.get_account(&ledger).await.unwrap().data).active);
 
@@ -792,6 +772,30 @@ async fn credit_provider_funds_an_mpp_session_end_to_end() {
         .expect("V2 channel");
     assert_eq!(onchain.hooks, hooks);
     assert_eq!(onchain.channel.deposit, DEPOSIT);
+
+    // ── Top-up inside the authorized cap, then one that does not fit ──────
+    let top_up = opened.open.top_up_instruction(TOP_UP).expect("top-up");
+    assert_eq!(top_up.data[0], v2::TOP_UP_WITH_HOOKS_DISCRIMINATOR);
+    let sdk_top = local_provider(&provider)
+        .top_up_instructions(&customer_pk, &channel_id, &mint, TOP_UP)
+        .expect("sdk top-up");
+    assert_eq!(sdk_top[1].data[0], top_up.data[0]);
+    assert_eq!(sdk_top[1].accounts.len(), top_up.accounts.len());
+    chain.send(&[&customer], &[top_up]).await;
+    let ledger_top = decode_ledger(&chain.rpc.get_account(&ledger).await.unwrap().data);
+    assert_eq!(ledger_top.credits, CREDITS - DEPOSIT - TOP_UP);
+    assert_eq!(ledger_top.funded, DEPOSIT + TOP_UP);
+    assert_eq!(ledger_top.last_sequence, 2);
+    assert_eq!(chain.token_balance(&escrow).await, Some(DEPOSIT + TOP_UP));
+    let over_cap = opened
+        .open
+        .top_up_instruction(CAP - DEPOSIT - TOP_UP + 1)
+        .expect("over-cap top-up");
+    let rejected = chain.try_send(&[&customer], &[over_cap]).await;
+    assert!(
+        rejected.is_err(),
+        "top-up past the authorization cap must fail: {rejected:?}"
+    );
 
     // ── Metered requests paid by vouchers ──────────────────────────────────
     let mut final_voucher = None;
@@ -850,15 +854,16 @@ async fn credit_provider_funds_an_mpp_session_end_to_end() {
     assert_eq!(chain.token_balance(&customer_ata).await, Some(0));
     assert_eq!(chain.token_balance(&treasury_ata).await, Some(0));
     assert_eq!(chain.token_balance(&escrow).await, None, "escrow closed");
+    let funded = DEPOSIT + TOP_UP;
     let ledger_after = decode_ledger(&chain.rpc.get_account(&ledger).await.unwrap().data);
     assert_eq!(
         ledger_after,
         LedgerView {
             active: false,
             credits: CREDITS - spent,
-            funded: DEPOSIT,
-            refunded: DEPOSIT - spent,
-            last_sequence: 2,
+            funded,
+            refunded: funded - spent,
+            last_sequence: 3,
         }
     );
     println!(

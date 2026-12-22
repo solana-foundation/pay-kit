@@ -555,6 +555,19 @@ pub struct SessionConfig {
     /// Immutable V2 lifecycle callbacks; never submitted as top-level instructions.
     pub channel_hooks: Option<crate::core::payment_channels_v2::ChannelHooks>,
 
+    /// Credit provider whose hooks fund every channel of this session.
+    /// `None` preserves stablecoin-only channels. `x402wtf` is filled by
+    /// [`Self::use_x402wtf_credits`] and is devnet-only.
+    pub credit_provider: Option<crate::core::credit_provider::CreditProvider>,
+
+    /// Issuer that co-signs the credit `authorize` transaction. Present with
+    /// [`Self::credit_provider`].
+    pub credit_issuer: Option<Pubkey>,
+
+    /// Owner whose ledger PDA the derived hooks address. Present with
+    /// [`Self::credit_provider`].
+    pub credit_owner: Option<Pubkey>,
+
     /// SPL token program override.
     pub token_program: Option<Pubkey>,
 
@@ -607,6 +620,9 @@ impl std::fmt::Debug for SessionConfig {
             .field("decimals", &self.decimals)
             .field("network", &self.network)
             .field("channel_program", &self.channel_program)
+            .field("credit_provider", &self.credit_provider)
+            .field("credit_issuer", &self.credit_issuer)
+            .field("credit_owner", &self.credit_owner)
             .field("token_program", &self.token_program)
             .field("min_voucher_delta", &self.min_voucher_delta)
             .field("voucher_signer", &self.voucher_signer)
@@ -629,6 +645,7 @@ impl std::fmt::Debug for SessionConfig {
 impl SessionConfig {
     /// Validate the advertised program and ABI together before serving or recovering.
     pub fn channel_deployment(&self) -> Result<crate::core::payment_channels_v2::Deployment> {
+        self.check_credit_provider()?;
         crate::mpp::program::channel_deployment::resolve_for_network(
             self.channel_program
                 .unwrap_or_else(payment_channels::default_program_id),
@@ -636,6 +653,99 @@ impl SessionConfig {
             self.channel_hooks.as_ref(),
             &self.network,
         )
+    }
+
+    /// Pin this session to the reviewed x402.wtf devnet deployment.
+    ///
+    /// Fills the V2 channel program, SPL token program, and the per-owner
+    /// `preFund` / `postDistribute` hooks for `owner`'s credits in the
+    /// session currency. Fails closed on mainnet, `mainnet-beta`, a non-SPL
+    /// mint, or any network other than devnet. The client's
+    /// `[Approve, authorize]` transaction stays separate from `OpenWithHooks`.
+    pub fn use_x402wtf_credits(&mut self, owner: &Pubkey, issuer: &Pubkey) -> Result<()> {
+        use crate::core::credit_provider::{x402wtf, CreditIntent, CreditProvider};
+        let mint = expected_payment_channel_mint(self)?;
+        let context = crate::core::credit_provider::CreditContext {
+            network: &self.network,
+            intent: CreditIntent::MppV2Session,
+            token_program: self.token_program.as_ref(),
+            currency: &self.currency,
+            mint: &mint,
+        };
+        crate::core::credit_provider::validate_credit_provider_for_intent(
+            CreditProvider::X402Wtf,
+            &context,
+        )
+        .map_err(|error| Error::InvalidConfig(error.to_string()))?;
+        let deployment = x402wtf::deployment(&self.network).ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "x402wtf credits are unavailable on network {:?}",
+                self.network
+            ))
+        })?;
+        self.credit_provider = Some(CreditProvider::X402Wtf);
+        self.credit_issuer = Some(*issuer);
+        self.credit_owner = Some(*owner);
+        self.channel_version = Some(2);
+        self.channel_program = Some(deployment.channel_program());
+        self.token_program = Some(x402wtf::token_program());
+        self.channel_hooks = Some(deployment.hooks(owner, &mint));
+        self.channel_deployment()?;
+        Ok(())
+    }
+
+    fn check_credit_provider(&self) -> Result<()> {
+        use crate::core::credit_provider::{x402wtf, CreditIntent, CreditProvider};
+        let Some(provider) = self.credit_provider else {
+            return Ok(());
+        };
+        if provider != CreditProvider::X402Wtf {
+            return Err(Error::InvalidConfig(format!(
+                "credit provider {provider} is unavailable"
+            )));
+        }
+        let mint = expected_payment_channel_mint(self)?;
+        crate::core::credit_provider::validate_credit_provider_for_intent(
+            provider,
+            &crate::core::credit_provider::CreditContext {
+                network: &self.network,
+                intent: CreditIntent::MppV2Session,
+                token_program: self.token_program.as_ref(),
+                currency: &self.currency,
+                mint: &mint,
+            },
+        )
+        .map_err(|error| Error::InvalidConfig(error.to_string()))?;
+        let deployment = x402wtf::deployment(&self.network).ok_or_else(|| {
+            Error::InvalidConfig("x402wtf credits are unavailable on this network".into())
+        })?;
+        if self.channel_version != Some(2) {
+            return Err(Error::InvalidConfig(
+                "x402wtf credits require channel_version 2".into(),
+            ));
+        }
+        if self.channel_program != Some(deployment.channel_program()) {
+            return Err(Error::InvalidConfig(
+                "x402wtf credits require the pinned V2 channel program".into(),
+            ));
+        }
+        if self.credit_issuer.is_none() {
+            return Err(Error::InvalidConfig(
+                "x402wtf credits require credit_issuer".into(),
+            ));
+        }
+        let owner = self
+            .credit_owner
+            .ok_or_else(|| Error::InvalidConfig("x402wtf credits require credit_owner".into()))?;
+        let hooks = self.channel_hooks.as_ref().ok_or_else(|| {
+            Error::InvalidConfig("x402wtf credits require derived channel hooks".into())
+        })?;
+        if !deployment.is_credit_channel(hooks, &owner, &mint) {
+            return Err(Error::InvalidConfig(
+                "x402wtf hook descriptor does not match the pinned provider".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// A sponsor fronts the rent of every channel it opens, so it must name
@@ -668,6 +778,9 @@ impl Default for SessionConfig {
             channel_program: None,
             channel_version: None,
             channel_hooks: None,
+            credit_provider: None,
+            credit_issuer: None,
+            credit_owner: None,
             token_program: None,
             min_voucher_delta: 0,
             voucher_signer: VoucherSigner::Client,
@@ -1037,6 +1150,11 @@ impl<S: ChannelStore> SessionServer<S> {
                 channel_program: payment_channels::pubkey_string(&channel_program),
                 channel_version: self.config.channel_version,
                 channel_hooks: self.config.channel_hooks.clone(),
+                credit_provider: self.config.credit_provider,
+                credit_issuer: self
+                    .config
+                    .credit_issuer
+                    .map(|issuer| payment_channels::pubkey_string(&issuer)),
                 channel_id: None,
                 recent_blockhash: Some(hint.blockhash),
                 recent_slot: Some(hint.slot),
@@ -4510,6 +4628,51 @@ mod tests {
     /// builds its transaction with the same hash so full-path opens verify.
     fn test_blockhash() -> solana_hash::Hash {
         solana_hash::Hash::new_from_array([7; 32])
+    }
+
+    #[test]
+    fn x402wtf_session_is_devnet_only_and_pins_hooks() {
+        use crate::core::credit_provider::{x402wtf, CreditProvider};
+        let owner = Pubkey::new_unique();
+        let issuer = Pubkey::new_unique();
+        let mut mainnet = config(VoucherSigner::Client);
+        mainnet.network = "mainnet".into();
+        let err = mainnet.use_x402wtf_credits(&owner, &issuer).unwrap_err();
+        assert!(err.to_string().contains("unavailable"), "{err}");
+        let mut beta = mainnet;
+        beta.network = "mainnet-beta".into();
+        assert!(beta.use_x402wtf_credits(&owner, &issuer).is_err());
+
+        let mut devnet = config(VoucherSigner::Client);
+        devnet.network = "devnet".into();
+        devnet.currency = "USDC".into();
+        devnet.use_x402wtf_credits(&owner, &issuer).unwrap();
+        assert_eq!(devnet.credit_provider, Some(CreditProvider::X402Wtf));
+        assert_eq!(devnet.credit_issuer, Some(issuer));
+        assert_eq!(devnet.credit_owner, Some(owner));
+        assert_eq!(devnet.channel_version, Some(2));
+        assert_eq!(
+            devnet.channel_program,
+            Some(x402wtf::DEVNET.channel_program())
+        );
+        let mint = crate::core::mints::USDC_DEVNET;
+        let mint = payment_channels::parse_pubkey(mint).unwrap();
+        assert!(x402wtf::DEVNET.is_credit_channel(
+            devnet.channel_hooks.as_ref().unwrap(),
+            &owner,
+            &mint
+        ));
+        devnet.channel_deployment().unwrap();
+        // A swapped hook program fails closed.
+        devnet
+            .channel_hooks
+            .as_mut()
+            .unwrap()
+            .pre_fund
+            .as_mut()
+            .unwrap()
+            .program_id = owner.to_string();
+        assert!(devnet.channel_deployment().is_err());
     }
 
     fn config(voucher_signer: VoucherSigner) -> SessionConfig {
