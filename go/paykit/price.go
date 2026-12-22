@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/shopspring/decimal"
+	"github.com/solana-foundation/pay-kit/go/paycore"
 )
 
 // ParseUSD builds a USD-denominated Price. Variadic settlements are
@@ -59,6 +60,11 @@ func parsePrice(amount string, currency Currency, settlements []Stablecoin) (Pri
 	}
 	if d.IsNegative() {
 		return Price{}, fmt.Errorf("paykit: %s amount %s must be non-negative", currency, amount)
+	}
+	// Stablecoins settle in 6-decimal base units; a finer amount would be
+	// truncated when the challenge is built (0.0000009 USD becomes 0).
+	if !d.Equal(d.Truncate(int32(paycore.StablecoinDecimals))) {
+		return Price{}, fmt.Errorf("paykit: %s amount %s has more than %d decimal places", currency, amount, paycore.StablecoinDecimals)
 	}
 	out := Price{amount: d, currency: currency}
 	if len(settlements) > 0 {
