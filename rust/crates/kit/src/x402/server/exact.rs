@@ -489,6 +489,15 @@ impl X402 {
         };
 
         let mut requirements = payment_config.to_requirements();
+        // x402-specification-v2.md: `asset` is the token contract address,
+        // and scheme_exact_svm.md: "`asset`: The public key of the token
+        // mint." A configured symbol goes on the wire as its mint, so a
+        // client never has to resolve a ticker (native SOL stays "SOL").
+        if let Some(mint) =
+            crate::x402::exact::try_resolve_stablecoin_mint(currency, Some(cluster))?
+        {
+            requirements.currency = mint.to_string();
+        }
         requirements.network = caip2_network_for_cluster(cluster).to_string();
         requirements.cluster = Some(cluster.to_string());
         // Apply the facilitator-fee-payer enhancement so the 402 envelope
@@ -1100,11 +1109,17 @@ impl X402 {
 
     /// True if `currency` is one of the symbols this X402 instance is
     /// configured to accept (`Config.currencies`).
+    /// A configured symbol is advertised as its mint on this cluster, so a
+    /// requirement matches a configured currency by symbol or by that mint.
     fn is_accepted_currency(&self, currency: &str) -> bool {
-        self.config
-            .currencies
-            .iter()
-            .any(|c| c.currency == currency)
+        let cluster = cluster_for_caip2_network(&self.config.network)
+            .map(|_| self.config.network.as_str())
+            .unwrap_or(self.config.network.as_str());
+        self.config.currencies.iter().any(|c| {
+            c.currency == currency
+                || crate::x402::exact::resolve_stablecoin_mint(&c.currency, Some(cluster))
+                    == Some(currency)
+        })
     }
 }
 
@@ -1628,7 +1643,7 @@ mod tests {
             Some("/fortune")
         );
         assert_eq!(req.amount, "1250000");
-        assert_eq!(req.currency, "USDC");
+        assert_eq!(req.currency, crate::core::mints::USDC_DEVNET);
         assert_eq!(req.network, SOLANA_DEVNET);
         assert_eq!(req.resource, "/fortune");
     }
@@ -1908,8 +1923,14 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(envelope.accepts.len(), 2);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
-        assert_eq!(envelope.accepts[1].currency, "PYUSD");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
+        assert_eq!(
+            envelope.accepts[1].currency,
+            crate::core::mints::PYUSD_DEVNET
+        );
     }
 
     /// A credential whose `accepted` doesn't match ANY offered option must
@@ -2001,7 +2022,7 @@ mod tests {
         let matched = x402
             .find_matching_requirement(&available, &envelope)
             .expect("hint-carrying credential should match its offered option");
-        assert_eq!(matched.currency, "USDC");
+        assert_eq!(matched.currency, crate::core::mints::USDC_DEVNET);
     }
 
     /// The SINGLE-method gateway path (`exact_with_options`, called by
@@ -2017,8 +2038,14 @@ mod tests {
             .exact_with_options("1.0", ExactOptions::default())
             .unwrap();
         assert_eq!(envelope.accepts.len(), 2);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
-        assert_eq!(envelope.accepts[1].currency, "PYUSD");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
+        assert_eq!(
+            envelope.accepts[1].currency,
+            crate::core::mints::PYUSD_DEVNET
+        );
         // Distinct token programs per currency (legacy SPL for USDC,
         // Token-2022 for PYUSD).
         assert_ne!(
@@ -2063,7 +2090,10 @@ mod tests {
             .exact_with_options("1.0", ExactOptions::default())
             .unwrap();
         assert_eq!(envelope.accepts.len(), 1);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
     }
 
     /// Tier-2 backstop for multi-currency: even if a route hand-builds

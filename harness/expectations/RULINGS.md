@@ -553,16 +553,28 @@ is final for that request. A transport error, timeout, cancellation or any
 error the send raises goes to the caller, and a 402 or 5xx answer is returned
 to the caller unchanged. The client never takes either as a reason to build a
 credential for the other protocol, because the first one may already be
-settled. Falling back is allowed only before anything is sent, when the
-preferred offer is denied or cannot be built. A vector cannot express this
-(it is a send, a failure and a second decision), so every auto-paying client
-covers it with unit tests: Python `test_paykit_client_permissions.py`
-(`test_paid_*`), TypeScript `client.test.ts` (`paid MPP retry`), Kotlin
-`StackedInterceptorsTest`. Rust sends at most one paid retry and falls back
-only on a permission denial, before signing; Go and Swift clients answer one
-protocol each and have no fallback. Every client that accepts both tries x402
-first unless the caller orders MPP first (docs/paykit-interface.md). Upstream: state the rule in the core spec's
-client section and in x402 §9.
+settled.
+
+The rule, stated once for every client that accepts both protocols: offers
+are tried in the caller's preference order, x402 first unless the caller
+orders MPP first. Before anything is sent, an offer that is missing, denied
+by the client's permissions, or cannot be built and signed (a term the
+builder cannot read, an RPC read that fails, an `exact` offer without
+`extra.feePayer` per S1) moves the client to the next offer or protocol. The
+catch covers building and signing only, never the paid send. When no offer
+can pay, the client reports the permission denial if there was one,
+otherwise the first build error (Rust, TypeScript; Kotlin from its outermost
+interceptor), and sends nothing; Python logs the build error and returns the
+402. Registration order of per-protocol handlers never decides.
+
+A vector cannot express this (it is a send, a failure and a second
+decision), so every auto-paying client covers it with unit tests: Rust
+`client::tests` (`*_falls_back_*`, `build_error_is_returned_*`), Python
+`test_paykit_client_permissions.py` (`test_paid_*`), TypeScript
+`client.test.ts` (`rail selection and the paid retry`), Kotlin
+`StackedInterceptorsTest`. Go and Swift clients answer one protocol each and
+have no fallback. Upstream: state the rule in the core spec's client section
+and in x402 §9.
 
 ## Harness consequences
 

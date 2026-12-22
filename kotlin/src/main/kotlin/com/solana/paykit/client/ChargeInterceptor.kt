@@ -37,7 +37,8 @@ internal class ChargeInterceptor(
     private val mintOwnerResolver: MintOwnerResolver?,
     private val policy: ChargePolicy = ChargePolicy.NONE,
     private val missingChallenge: MissingChallenge = MissingChallenge.REJECT,
-) : PaymentInterceptor() {
+    buildFailure: BuildFailure = BuildFailure.PROPAGATE,
+) : PaymentInterceptor(buildFailure) {
 
     /** What a 402 without a Solana charge challenge does. */
     enum class MissingChallenge {

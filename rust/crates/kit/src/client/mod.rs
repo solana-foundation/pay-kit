@@ -9,8 +9,8 @@
 //! When a server offers both protocols, offers are tried in the order given to
 //! [`PayKitClientBuilder::accept`](crate::client::PayKitClientBuilder::accept),
 //! x402 first by default: an MPP offer is signed only when no x402 offer is
-//! permitted. Nothing is paid over a second protocol once a credential was
-//! sent.
+//! both permitted and buildable. Nothing is paid over a second protocol once a
+//! credential was sent (RULINGS PAY1).
 //!
 //! # Defaults
 //!
@@ -186,34 +186,43 @@ impl PayKitClient {
             };
         }
 
-        let mut selected = None;
+        // Offers are in preference order. Each is authorized, then built and
+        // signed; the authorization is what `credential_header` takes, so
+        // nothing is signed past the permission layer. Building only reads
+        // chain state and signs locally, so an offer that is denied or cannot
+        // be built falls through to the next one before anything is sent
+        // (RULINGS PAY1).
+        let mut first_build_error = None;
+        let mut credential = None;
         for offer in offers {
-            match self.inner.permissions.authorize(&offer.candidate()) {
-                Ok(authorization) => {
-                    selected = Some((offer, authorization));
+            let authorization = match self.inner.permissions.authorize(&offer.candidate()) {
+                Ok(authorization) => authorization,
+                Err(rejection) => {
+                    rejections.push(rejection);
+                    continue;
+                }
+            };
+            match self.credential_header(&offer, authorization).await {
+                Ok(header) => {
+                    credential = Some(header);
                     break;
                 }
-                Err(rejection) => rejections.push(rejection),
+                Err(error) => {
+                    tracing::warn!(error = %error, "payment offer could not be built; trying the next one");
+                    first_build_error.get_or_insert(error);
+                }
             }
         }
-        let (offer, _) = selected
-            .ok_or_else(|| ClientError::PermissionDenied(PermissionDenied { rejections }))?;
-
-        // Selection-time filtering enables fallback. This second evaluation is
-        // the signing boundary and protects future selection refactors from
-        // accidentally bypassing the permission layer.
-        let authorization = self
-            .inner
-            .permissions
-            .authorize(&offer.candidate())
-            .map_err(|rejection| {
-                ClientError::PermissionDenied(PermissionDenied {
-                    rejections: vec![rejection],
-                })
-            })?;
-        let (header_name, header_value) = self.payment_header(&offer, authorization).await?;
-        let mut header_value = HeaderValue::from_str(&header_value)?;
-        header_value.set_sensitive(true);
+        let Some((header_name, header_value)) = credential else {
+            if !rejections.is_empty() {
+                return Err(ClientError::PermissionDenied(PermissionDenied {
+                    rejections,
+                }));
+            }
+            // Every offer was either denied or failed to build, and none
+            // was denied.
+            return Err(first_build_error.expect("an unpaid offer was denied or failed to build"));
+        };
         *retry.url_mut() = response_url.clone();
         retry.headers_mut().insert(header_name, header_value);
         // The paid retry goes to exactly the challenged URL. A 3xx answer is
@@ -227,6 +236,18 @@ impl PayKitClient {
             });
         }
         Ok(paid)
+    }
+
+    /// The signed credential header for one authorized offer. Never sends.
+    async fn credential_header(
+        &self,
+        offer: &PaymentOffer,
+        authorization: AuthorizedPayment,
+    ) -> Result<(reqwest::header::HeaderName, HeaderValue), ClientError> {
+        let (header_name, header_value) = self.payment_header(offer, authorization).await?;
+        let mut header_value = HeaderValue::from_str(&header_value)?;
+        header_value.set_sensitive(true);
+        Ok((header_name, header_value))
     }
 
     fn collect_offers(
@@ -382,8 +403,8 @@ impl PayKitClientBuilder {
     /// Set the payment protocols this client may answer, in preference order.
     ///
     /// When a server offers more than one, the client pays the first protocol
-    /// whose offer is permitted and tries the next only when none of the
-    /// earlier one's offers is. Defaults to `[X402, Mpp]`; pass
+    /// whose offer is permitted and can be built, and tries the next only when
+    /// none of the earlier one's offers is. Defaults to `[X402, Mpp]`; pass
     /// `[ClientProtocol::Mpp, ClientProtocol::X402]` to prefer MPP. Each
     /// protocol may appear once; [`Self::build`] rejects a repeat.
     pub fn accept(mut self, protocols: impl IntoIterator<Item = ClientProtocol>) -> Self {
@@ -1644,6 +1665,63 @@ mod tests {
         );
         assert!(!saw_payment.load(Ordering::SeqCst));
         task.abort();
+    }
+
+    /// An x402 offer that passes permissions but cannot be built: its
+    /// `extra.feePayer` is not a public key.
+    fn unbuildable_x402_extra() -> serde_json::Value {
+        serde_json::json!({
+            "feePayer": "not-a-pubkey",
+            "decimals": 6,
+            "tokenProgram": TOKEN_PROGRAM,
+            "recentBlockhash": Hash::new_unique().to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn x402_offer_that_cannot_be_built_falls_back_to_mpp() {
+        // RULINGS PAY1: before anything is sent, an offer that cannot be
+        // built hands the 402 to the next protocol.
+        let server = dual_server_with_x402_extra(
+            500_000,
+            500_000,
+            Pubkey::new_unique(),
+            unbuildable_x402_extra(),
+        )
+        .await;
+        let client = PayKitClient::builder()
+            .signer(test_signer())
+            .rpc_url(live_rpc().await)
+            .build()
+            .unwrap();
+
+        let response = client.get(&server.url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(paid_rail(&server), ClientProtocol::Mpp);
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn build_error_is_returned_when_no_other_offer_can_pay() {
+        let server = dual_server_with_x402_extra(
+            500_000,
+            500_000,
+            Pubkey::new_unique(),
+            unbuildable_x402_extra(),
+        )
+        .await;
+        let client = PayKitClient::builder()
+            .signer(test_signer())
+            .rpc_url(live_rpc().await)
+            .accept([ClientProtocol::X402])
+            .build()
+            .unwrap();
+
+        let error = client.get(&server.url).send().await.unwrap_err();
+        assert!(matches!(error, ClientError::X402(_)), "{error:?}");
+        assert!(!server.saw_x402_payment.load(Ordering::SeqCst));
+        assert!(!server.saw_mpp_payment.load(Ordering::SeqCst));
+        server.task.abort();
     }
 
     #[tokio::test]

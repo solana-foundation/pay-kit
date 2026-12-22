@@ -56,6 +56,8 @@ const DEFAULT_ACCEPT: readonly Protocol[] = Object.freeze(['x402', 'mpp'] as con
 
 /** One 402 being answered: what each rail reads, and the rejections every rail adds to. */
 type PaymentAttempt = {
+    /** Errors from building a credential, in rail order; nothing was sent for any of them. */
+    readonly buildErrors: unknown[];
     readonly origin: string;
     readonly paymentIdentifier: string | undefined;
     readonly probe: Response;
@@ -321,6 +323,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
         }
 
         const attempt: PaymentAttempt = {
+            buildErrors: [],
             origin: new URL(probe.url || resource).origin,
             paymentIdentifier,
             probe,
@@ -341,6 +344,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
         }
 
         if (attempt.rejections.length > 0) throw new PermissionDeniedError(attempt.rejections);
+        if (attempt.buildErrors.length > 0) throw attempt.buildErrors[0];
 
         return probe;
     }
@@ -352,7 +356,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
      * client.
      */
     async function payMpp(attempt: PaymentAttempt): Promise<Response | undefined> {
-        const { origin, probe, rejections, request } = attempt;
+        const { origin, probe, request } = attempt;
         const header = probe.headers.get('www-authenticate');
         if (!header) return undefined;
         const intent = mppIntent(header);
@@ -390,8 +394,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                 });
                 authorizationHeader = await method.createCredential({ challenge });
             } catch (error) {
-                if (!(error instanceof PermissionDeniedError)) throw error;
-                rejections.push(...error.rejections);
+                recordUnpaid(attempt, error);
             }
             if (authorizationHeader === undefined) return undefined;
             return await sendPaid(request, authorizationHeader);
@@ -401,7 +404,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
 
     /** The `subscription` half of {@link payMpp}: same contract. */
     async function payMppSubscription(attempt: PaymentAttempt): Promise<Response | undefined> {
-        const { origin, probe, rejections, request, resource } = attempt;
+        const { origin, probe, request, resource } = attempt;
         const subscriptionChallenge = Challenge.fromResponseList(probe).find(
             candidate => candidate.method === 'solana' && candidate.intent === 'subscription',
         );
@@ -430,8 +433,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                 challenge: subscriptionChallenge as never,
             });
         } catch (error) {
-            if (!(error instanceof PermissionDeniedError)) throw error;
-            rejections.push(...error.rejections);
+            recordUnpaid(attempt, error);
         }
         if (authorizationHeader === undefined) return undefined;
         return await sendPaid(request, authorizationHeader);
@@ -478,8 +480,7 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                 });
                 permitted.push(requirement);
             } catch (error) {
-                if (!(error instanceof PermissionDeniedError)) throw error;
-                rejections.push(...error.rejections);
+                recordUnpaid(attempt, error);
             }
         }
         if (permitted.length === 0) return undefined;
@@ -496,14 +497,21 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
             type: 'challenge',
         });
         onProgress?.({ type: 'signing' });
-        const created = await http.createPaymentPayload(permittedRequired);
-        // A caller-chosen id replaces the one the extension generated
-        // (x402 v1 has no extensions, so this is a v2-only no-op there).
-        const payload =
-            paymentIdentifier === undefined
-                ? created
-                : withPaymentIdentifier(created, permittedRequired, paymentIdentifier);
-        const payHeaders = http.encodePaymentSignatureHeader(payload);
+        let payHeaders: Record<string, string>;
+        try {
+            const created = await http.createPaymentPayload(permittedRequired);
+            // A caller-chosen id replaces the one the extension generated
+            // (x402 v1 has no extensions, so this is a v2-only no-op there).
+            const payload =
+                paymentIdentifier === undefined
+                    ? created
+                    : withPaymentIdentifier(created, permittedRequired, paymentIdentifier);
+            payHeaders = http.encodePaymentSignatureHeader(payload);
+        } catch (error) {
+            // Nothing was sent: the next rail may answer (RULINGS PAY1).
+            recordUnpaid(attempt, error);
+            return undefined;
+        }
         const headers = new Headers(request.headers);
         for (const [name, value] of Object.entries(payHeaders)) headers.set(name, value);
         onProgress?.({ type: 'paying' });
@@ -544,6 +552,20 @@ async function x402PaymentRequired(
         return undefined;
     }
     return http.getPaymentRequiredResponse(() => null, body) as unknown as PaymentRequiredV1;
+}
+
+/**
+ * Records why a rail produced no credential. Called only around building and
+ * signing, never around the paid send: a permission denial joins the
+ * rejections, any other error is kept so the caller sees it when no later
+ * rail pays.
+ */
+function recordUnpaid(attempt: PaymentAttempt, error: unknown): void {
+    if (error instanceof PermissionDeniedError) {
+        attempt.rejections.push(...error.rejections);
+    } else {
+        attempt.buildErrors.push(error);
+    }
 }
 
 /**

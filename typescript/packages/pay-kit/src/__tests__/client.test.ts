@@ -500,6 +500,7 @@ describe('createPayKitClient', () => {
 
         type Offer = {
             mpp?: boolean;
+            mppBlockhash?: string;
             x402?: boolean;
             x402Asset?: string;
             x402Extra?: Record<string, unknown>;
@@ -522,7 +523,7 @@ describe('createPayKitClient', () => {
                     methodDetails: {
                         decimals: 6,
                         network: 'mainnet',
-                        recentBlockhash: 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N',
+                        recentBlockhash: offer.mppBlockhash ?? 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N',
                         tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
                     },
                     recipient: merchant.address,
@@ -647,6 +648,46 @@ describe('createPayKitClient', () => {
             expect((error as PermissionDeniedError).rejections).toEqual([
                 expect.objectContaining({ code: 'invalid_challenge_terms' }),
             ]);
+            expect(sent).toHaveLength(1);
+        });
+
+        // RULINGS PAY1: before anything is sent, an offer that cannot be built
+        // hands the 402 to the next rail. A ticker in `asset` (the spec asks
+        // for the mint) is one the x402 builder cannot resolve.
+        it('falls back to MPP when the x402 offer cannot be built', async () => {
+            const sent = serve(await dualOffer({ mpp: true, x402: true, x402Asset: 'USDC' }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it('falls back to x402 when the MPP charge cannot be built', async () => {
+            const sent = serve(await dualOffer({ mpp: true, mppBlockhash: 'not-a-blockhash', x402: true }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('x402');
+        });
+
+        it('throws the build error when no rail can pay', async () => {
+            const sent = serve(await dualOffer({ x402: true, x402Asset: 'USDC' }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            const error: unknown = await client.fetch('https://api.test/paid').catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(Error);
+            expect(error).not.toBeInstanceOf(PermissionDeniedError);
             expect(sent).toHaveLength(1);
         });
 

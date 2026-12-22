@@ -80,9 +80,10 @@ class StackedInterceptorsTest {
         x402: Boolean = true,
         x402Network: String = Network.SOLANA_DEVNET,
         x402Extra: String = """{"feePayer":"$SPONSOR"}""",
+        mppBlockhash: String = "11111111111111111111111111111111",
     ): MockResponse {
         val request = Base64Url.encode(
-            """{"amount":"1000","currency":"SOL","recipient":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY","methodDetails":{"network":"localnet","recentBlockhash":"11111111111111111111111111111111"}}""".encodeToByteArray(),
+            """{"amount":"1000","currency":"SOL","recipient":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY","methodDetails":{"network":"localnet","recentBlockhash":"$mppBlockhash"}}""".encodeToByteArray(),
         )
         val accepts = """{"accepts":[{
             "scheme":"exact",
@@ -183,6 +184,36 @@ class StackedInterceptorsTest {
             val offer = dualOffer(x402Extra = "{}")
             assertEquals(Rail.MPP, payOnce(client(order), offer), "$order")
         }
+    }
+
+    @Test
+    fun anX402OfferThatCannotBeBuiltFallsBackToMpp() {
+        // RULINGS PAY1: nothing was sent, so a build failure hands the 402 on.
+        for (order in Order.values()) {
+            val offer = dualOffer(x402Extra = """{"feePayer":"not-a-pubkey"}""")
+            assertEquals(Rail.MPP, payOnce(client(order), offer), "$order")
+        }
+    }
+
+    @Test
+    fun anMppChargeThatCannotBeBuiltFallsBackToX402UnderMppFirst() {
+        for (order in Order.values()) {
+            val offer = dualOffer(mppBlockhash = "not-a-blockhash")
+            assertEquals(Rail.X402, payOnce(client(order, ProtocolPreference.MPP_FIRST), offer), "$order")
+        }
+    }
+
+    @Test
+    fun aBuildFailureWithNoOtherProtocolPropagates() {
+        val client = PayKitClient.Builder()
+            .signer(signer)
+            .x402(rpcBlockhashProvider = { ByteArray(32) }, selection = ChallengeSelection(network = "devnet"))
+            .build()
+        server.enqueue(dualOffer(mpp = false, x402Extra = """{"feePayer":"not-a-pubkey"}"""))
+        assertFailsWith<Exception> {
+            runBlocking { client.get(server.url("/paid").toString()) }
+        }
+        assertEquals(1, server.requestCount)
     }
 
     @Test

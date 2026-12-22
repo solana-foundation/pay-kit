@@ -17,13 +17,14 @@ import okhttp3.Response
  *
  * A 402 with no supported x402 offer yields ``null`` (the caller is handed the
  * original 402), matching the rust/go/python clients. Build/sign failures on a
- * matched offer propagate.
+ * matched offer follow [buildFailure].
  */
 internal class X402Interceptor(
     private val signer: SolanaSigner,
     private val rpcBlockhashProvider: () -> ByteArray,
     private val selection: ChallengeSelection,
-) : PaymentInterceptor() {
+    buildFailure: BuildFailure,
+) : PaymentInterceptor(buildFailure) {
 
     override fun buildCredential(response: Response, bodyText: String): PaymentCredentialHeader? {
         val headers = buildMap {

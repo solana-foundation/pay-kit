@@ -3637,6 +3637,13 @@ mod tests {
         // Both protocol challenges are advertised.
         assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
         assert!(resp.headers().contains_key("payment-required"));
+        // scheme_exact_svm.md: "`asset`: The public key of the token mint."
+        // The gate's default "USDC" goes on the wire as its devnet mint.
+        let challenge = x402_challenge(&resp);
+        assert_eq!(
+            challenge.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"

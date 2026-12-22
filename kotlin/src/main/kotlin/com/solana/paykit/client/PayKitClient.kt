@@ -48,8 +48,9 @@ import okhttp3.Response
  * [Builder.charge] and [Builder.x402], in any order). On a 402 offering both,
  * it pays over x402 unless [Builder.preference] says
  * [ProtocolPreference.MPP_FIRST]; the other protocol answers only a 402 the
- * preferred one finds no supported offer in. Once a credential was sent, no
- * other interceptor pays that call, whatever it gets back.
+ * preferred one finds no supported offer in or cannot build a credential
+ * for. Once a credential was sent, no other interceptor pays that call,
+ * whatever it gets back.
  */
 class PayKitClient internal constructor(
     private val okHttp: OkHttpClient,
@@ -125,8 +126,9 @@ class PayKitClient internal constructor(
     class Builder {
         private var signer: SolanaSigner? = null
         private var baseOkHttp: OkHttpClient = OkHttpClient()
-        private val chargeInterceptors = mutableListOf<(ChargeInterceptor.MissingChallenge) -> ChargeInterceptor>()
-        private val x402Interceptors = mutableListOf<X402Interceptor>()
+        private val chargeInterceptors =
+            mutableListOf<(ChargeInterceptor.MissingChallenge, PaymentInterceptor.BuildFailure) -> ChargeInterceptor>()
+        private val x402Interceptors = mutableListOf<(PaymentInterceptor.BuildFailure) -> X402Interceptor>()
         private var preference = ProtocolPreference.X402_FIRST
 
         /** Sets the Solana signer used to sign payment transactions. Required. */
@@ -162,7 +164,7 @@ class PayKitClient internal constructor(
             policy: ChargePolicy = ChargePolicy.NONE,
         ): Builder = apply {
             val signer = requireSigner()
-            chargeInterceptors.add { missingChallenge ->
+            chargeInterceptors.add { missingChallenge, buildFailure ->
                 ChargeInterceptor(
                     signer = signer,
                     blockhashProvider = blockhashProvider,
@@ -171,6 +173,7 @@ class PayKitClient internal constructor(
                     mintOwnerResolver = mintOwnerResolver,
                     policy = policy,
                     missingChallenge = missingChallenge,
+                    buildFailure = buildFailure,
                 )
             }
         }
@@ -186,13 +189,15 @@ class PayKitClient internal constructor(
             rpcBlockhashProvider: () -> ByteArray,
             selection: ChallengeSelection = ChallengeSelection(),
         ): Builder = apply {
-            x402Interceptors.add(
+            val signer = requireSigner()
+            x402Interceptors.add { buildFailure ->
                 X402Interceptor(
-                    signer = requireSigner(),
+                    signer = signer,
                     rpcBlockhashProvider = rpcBlockhashProvider,
                     selection = selection,
-                ),
-            )
+                    buildFailure = buildFailure,
+                )
+            }
         }
 
         /**
@@ -237,12 +242,22 @@ class PayKitClient internal constructor(
                     ChargeInterceptor.MissingChallenge.DECLINE
                 else -> ChargeInterceptor.MissingChallenge.REJECT
             }
-            val charges = chargeInterceptors.map { it(missingChallenge) }
+            val charges = chargeInterceptors.map { factory ->
+                { buildFailure: PaymentInterceptor.BuildFailure -> factory(missingChallenge, buildFailure) }
+            }
             // OkHttp hands a response to the last added interceptor first, so
             // the preferred protocol is added last.
-            val ordered: List<PaymentInterceptor> = when (preference) {
+            val factories: List<(PaymentInterceptor.BuildFailure) -> PaymentInterceptor> = when (preference) {
                 ProtocolPreference.X402_FIRST -> charges + x402Interceptors
                 ProtocolPreference.MPP_FIRST -> x402Interceptors + charges
+            }
+            // The first added sees the 402 last: only its build failure has no
+            // later protocol to fall back to, so it propagates. Every inner one
+            // declines, nothing having been sent (RULINGS PAY1).
+            val ordered = factories.mapIndexed { index, factory ->
+                factory(
+                    if (index == 0) PaymentInterceptor.BuildFailure.PROPAGATE else PaymentInterceptor.BuildFailure.DECLINE,
+                )
             }
             check(ordered.size == chargeInterceptors.size + x402Interceptors.size)
             val builder = baseOkHttp.newBuilder()
