@@ -201,6 +201,14 @@ const TS_EXACT_CLIENT: &[&str] = &[
     "tsx",
     "src/fixtures/typescript/exact-client.ts",
 ];
+const TS_UPTO_CLIENT: &[&str] = &[
+    "pnpm",
+    "exec",
+    "node",
+    "--import",
+    "tsx",
+    "src/fixtures/typescript/upto-client.ts",
+];
 const TS_UPTO_SERVER: &[&str] = &[
     "pnpm",
     "exec",
@@ -377,6 +385,14 @@ pub const ADAPTERS: &[Adapter] = &[
     a("lua", "lua", Sv, X402Exact, "lua", S(LUA_SERVER)),
     a("php", "php", Sv, X402Exact, "php", S(PHP_SERVER)),
     // x402 upto clients.
+    a(
+        "typescript",
+        "typescript",
+        C,
+        X402Upto,
+        "typescript",
+        S(TS_UPTO_CLIENT),
+    ),
     a("rust", "rust", C, X402Upto, "rust", N(RUST_UPTO_CLIENT)),
     a("go", "go", C, X402Upto, "go", N(GO_CLIENT)),
     a("python", "python", C, X402Upto, "python", S(PY_UPTO_CLIENT)),
