@@ -63,6 +63,12 @@ const (
 	signatureBytes       = 64
 	instructionHeadBytes = 4
 
+	// maxSignatures and maxAccountKeys are the most entries a transaction
+	// of MaxWireBytes can hold; a count above either cannot be honest, so
+	// it is refused before it sizes an allocation.
+	maxSignatures  = MaxWireBytes / signatureBytes
+	maxAccountKeys = MaxWireBytes / solana.PublicKeyLength
+
 	v1Prefix             byte = 0x81
 	messageVersionPrefix byte = 0x80
 
@@ -351,6 +357,9 @@ func decodeV1(raw []byte) (*Transaction, error) {
 	}
 	end := r.offset
 	count := int(message.Header.NumRequiredSignatures)
+	if count > maxSignatures {
+		return nil, fmt.Errorf("version-1 transaction signature count %d exceeds the %d a transaction can hold", count, maxSignatures)
+	}
 	if len(raw)-end != signatureBytes*count {
 		return nil, errors.New("version-1 transaction signature section does not match its required signers")
 	}
@@ -395,6 +404,9 @@ func decodeV1Message(r *reader) (*Message, error) {
 	numAddresses, err := r.byte()
 	if err != nil {
 		return nil, err
+	}
+	if int(numAddresses) > maxAccountKeys {
+		return nil, fmt.Errorf("version-1 message address count %d exceeds the %d a transaction can hold", numAddresses, maxAccountKeys)
 	}
 	if err := r.reserve(int(numAddresses), solana.PublicKeyLength, "address count"); err != nil {
 		return nil, err

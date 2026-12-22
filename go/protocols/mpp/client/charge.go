@@ -237,6 +237,11 @@ func appendMemo(instructions []solana.Instruction, memo string) ([]solana.Instru
 
 // solChargeInstructions are the native SOL transfers and memos of a charge.
 func solChargeInstructions(authority solana.PublicKey, legs chargeLegs, details paycore.MethodDetails, options BuildOptions) ([]solana.Instruction, error) {
+	// SplitAmounts already refused more than MaxSplits; restate the bound
+	// where it sizes the allocation so the capacity can never overflow.
+	if len(details.Splits) > solanatx.MaxSplits {
+		return nil, paycore.NewError(paycore.ErrCodeTooManySplits, "splits exceed the maximum")
+	}
 	instructions := make([]solana.Instruction, 0, 2+2*len(details.Splits))
 	ix, err := solanatx.BuildSOLTransfer(authority, legs.primary, legs.primaryAmount)
 	if err != nil {
@@ -293,6 +298,11 @@ func splChargeInstructions(
 	sourceATA, err := solanatx.FindAssociatedTokenAddressWithProgram(authority, mint, tokenProgram)
 	if err != nil {
 		return nil, err
+	}
+	// SplitAmounts already refused more than MaxSplits; restate the bound
+	// where it sizes the allocation so the capacity can never overflow.
+	if len(details.Splits) > solanatx.MaxSplits {
+		return nil, paycore.NewError(paycore.ErrCodeTooManySplits, "splits exceed the maximum")
 	}
 	instructions := make([]solana.Instruction, 0, 2+3*len(details.Splits))
 	addTransfer := func(owner solana.PublicKey, amount uint64, createTokenAccount bool, memo string) error {

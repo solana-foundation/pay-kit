@@ -470,10 +470,13 @@ func FetchTransaction(ctx context.Context, rpcClient RPCClient, signature solana
 	return tx, result.Meta, nil
 }
 
+// MaxSplits is the spec's bound: "at most 8 additional payment splits".
+const MaxSplits = 8
+
 // SplitAmounts computes the primary transfer amount and validates the split set.
 func SplitAmounts(total uint64, splits []paycore.Split) (uint64, error) {
-	if len(splits) > 8 {
-		return 0, paycore.NewError(paycore.ErrCodeTooManySplits, "splits exceed maximum of 8 entries")
+	if len(splits) > MaxSplits {
+		return 0, paycore.NewError(paycore.ErrCodeTooManySplits, fmt.Sprintf("splits exceed maximum of %d entries", MaxSplits))
 	}
 	var splitTotal uint64
 	for _, split := range splits {
