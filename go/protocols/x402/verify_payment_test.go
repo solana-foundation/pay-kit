@@ -209,3 +209,61 @@ func TestVerifyPaymentHeaderChecksClientSignatures(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyPaymentHeaderRefusesMalformedCredentials(t *testing.T) {
+	f := newPaymentFixture(t, paycore.TokenProgram)
+	good := f.header(t)
+	cases := map[string]struct {
+		header string
+		want   string
+	}{
+		"not base64":      {"%%%", x402.ReasonInvalidPayload},
+		"not JSON":        {base64.StdEncoding.EncodeToString([]byte("{")), x402.ReasonInvalidPayload},
+		"no transaction":  {rewrite(t, good, func(m map[string]any) { m["payload"].(map[string]any)["transaction"] = "" }), x402.ReasonInvalidPayload},
+		"bad transaction": {rewrite(t, good, func(m map[string]any) { m["payload"].(map[string]any)["transaction"] = "!!" }), x402.ReasonInvalidPayload},
+		"other scheme":    {rewrite(t, good, func(m map[string]any) { m["accepted"].(map[string]any)["scheme"] = "upto" }), x402.ReasonChargeRequestMismatch},
+		"v1 other scheme": {rewrite(t, good, func(m map[string]any) {
+			delete(m, "accepted")
+			m["x402Version"], m["scheme"], m["network"] = 1, "upto", "solana-devnet"
+		}), x402.ReasonChargeRequestMismatch},
+		"bad identifier": {rewrite(t, good, func(m map[string]any) {
+			m["extensions"] = map[string]any{"payment-identifier": map[string]any{"info": map[string]any{"id": "short"}}}
+		}), x402.ReasonPaymentIdentifierRequired},
+	}
+	for name, tc := range cases {
+		route := f.route
+		if name == "bad identifier" {
+			route.RequirePaymentIdentifier = true
+		}
+		if _, err := x402.VerifyPaymentHeader(tc.header, route); err == nil || reasonOf(t, err) != tc.want {
+			t.Errorf("%s: %v, want %s", name, err, tc.want)
+		}
+	}
+}
+
+func TestNewExactRouteRefusesMalformedConfigs(t *testing.T) {
+	rpc := testutil.NewFakeRPC()
+	mint := testutil.NewPrivateKey().PublicKey()
+	rpc.MintOwners[mint.String()] = solana.TokenProgramID
+	rpc.MintDecimals[mint.String()] = 6
+	base := x402.ExactRouteConfig{
+		Network: "devnet", PayTo: testutil.NewPrivateKey().PublicKey().String(), Asset: mint.String(), Amount: "1000",
+		FeePayer: testutil.NewPrivateKey().PublicKey().String(),
+	}
+	for name, mutate := range map[string]func(*x402.ExactRouteConfig){
+		"bad payTo":     func(c *x402.ExactRouteConfig) { c.PayTo = "x" },
+		"bad asset":     func(c *x402.ExactRouteConfig) { c.Asset = "x" },
+		"bad fee payer": func(c *x402.ExactRouteConfig) { c.FeePayer = "x" },
+		"zero amount":   func(c *x402.ExactRouteConfig) { c.Amount = "0" },
+		"unknown mint":  func(c *x402.ExactRouteConfig) { c.Asset = testutil.NewPrivateKey().PublicKey().String() },
+		"unhonoured split": func(c *x402.ExactRouteConfig) {
+			c.Splits = json.RawMessage(`[{"payTo":"` + testutil.NewPrivateKey().PublicKey().String() + `","amount":"1"}]`)
+		},
+	} {
+		config := base
+		mutate(&config)
+		if _, err := x402.NewExactRoute(context.Background(), rpc, config); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

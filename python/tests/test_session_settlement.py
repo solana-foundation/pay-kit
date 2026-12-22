@@ -51,7 +51,7 @@ class _Rpc:
         return [{"err": None, "confirmationStatus": "confirmed"}]
 
 
-def _session(rpc: _Rpc, merchant: Keypair):
+def _session(rpc: _Rpc, merchant: Keypair, **options: Any):
     return new_session(
         SessionOptions(
             recipient=str(merchant.pubkey()),
@@ -62,6 +62,7 @@ def _session(rpc: _Rpc, merchant: Keypair):
             secret_key="a" * 64,
             signer=MemorySigner(merchant),
             rpc=rpc,  # type: ignore[arg-type]
+            **options,
         )
     )
 
@@ -159,6 +160,48 @@ async def test_settlement_distribute_uses_the_recorded_rent_payer() -> None:
     keys = [str(key) for key in transaction.message.account_keys]
     assert str(rent_payer.pubkey()) in keys
     session.shutdown()
+
+
+async def test_v2_settlement_distributes_through_the_distribution_hooks() -> None:
+    """A hooked channel pays out with distributeWithHooks (12) and the
+    postDistribute bundle after the recipient accounts: the hook is
+    mandatory on every distribution (mpp-specs-v2 V2 Lifecycle Hooks)."""
+    from solders.pubkey import Pubkey  # type: ignore[import-untyped]
+    from solders.transaction import VersionedTransaction
+
+    from solana_pay_kit._paycore.channel_hooks import ChannelHooks, HookAccount, HookDescriptor
+
+    merchant = Keypair.from_seed(bytes([11] * 32))
+    target = Keypair.from_seed(bytes([12] * 32)).pubkey()
+    ledger = Keypair.from_seed(bytes([13] * 32)).pubkey()
+    hooks = ChannelHooks(
+        pre_fund=HookDescriptor(program_id=target, entrypoint=b"fund!!!!"),
+        post_distribute=HookDescriptor(
+            program_id=target, entrypoint=b"restore!", accounts=(HookAccount(ledger, True),)
+        ),
+    )
+    rpc = _Rpc()
+    session = _session(rpc, merchant, channel_version=2, channel_hooks=hooks)
+    state = _state(payer=str(merchant.pubkey()))
+    await _seed(session, state)
+
+    assert await session._settle_channel(state.channel_id) == SETTLEMENT_SIGNATURE
+    message = VersionedTransaction.from_bytes(rpc.sent[0]).message
+    distribute = message.instructions[-1]
+    assert bytes(distribute.data)[0] == 12
+    keys = list(message.account_keys)
+    tail = [keys[index] for index in distribute.accounts[-3:]]
+    # target, callback authority, then the committed extra.
+    assert tail[0] == target and tail[2] == ledger
+    assert tail[1] not in (Pubkey.default(), target, ledger)
+    session.shutdown()
+
+
+def test_new_session_refuses_hooks_without_version_two() -> None:
+    from solana_pay_kit._paycore.channel_hooks import ChannelHooks
+
+    with pytest.raises(PaymentError, match="requires the V2"):
+        _session(_Rpc(), Keypair.from_seed(bytes([14] * 32)), channel_hooks=ChannelHooks())
 
 
 async def test_concurrent_settlement_broadcasts_once() -> None:

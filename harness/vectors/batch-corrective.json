@@ -402,6 +402,136 @@
   },
   {
     "bugType": "settlement",
+    "description": "The snapshot says 3000 is charged and already claimed onchain, and proves it with the client's own voucher signature at 3000: the client adopts 3000. Pairs with batch-corrective-settled-without-proof-reject.",
+    "expect": {
+      "outcome": "accept"
+    },
+    "id": "batch-corrective-settled-adopt-own-signature",
+    "input": {
+      "batchCorrective": {
+        "channel": {
+          "channelConfig": {
+            "openSlot": 341000000,
+            "payer": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+            "payerAuthorizer": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+            "receiver": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "receiverAuthorizer": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+            "salt": "42",
+            "token": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+            "withdrawDelay": 3600
+          },
+          "chargedCumulativeAmount": "1000",
+          "deposit": "10000"
+        },
+        "requirements": {
+          "amount": "1000",
+          "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+          "extra": {
+            "channelState": {
+              "balance": "10000",
+              "channelId": "Hjg2PDgLxYDiQWRHrJeeY9V9iNyebM9MWutoA67eivsZ",
+              "chargedCumulativeAmount": "3000",
+              "totalClaimed": "3000",
+              "withdrawRequestedAt": 0
+            },
+            "feePayer": "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf",
+            "memo": "invoice-42",
+            "receiverAuthorizer": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+            "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "voucherState": {
+              "expiresAt": 0,
+              "signature": "4Ca3J8GJ2bhiTDgY2abZqJQ78Kqn94NxFT2Q9S3b1HeWXFHMqPtrsowaxfBkUgGcRHr1PZ8AQgvQjphBNrYq6psk",
+              "signedMaxClaimable": "3000"
+            },
+            "withdrawDelay": 3600
+          },
+          "maxTimeoutSeconds": 300,
+          "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+          "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+          "scheme": "batch-settlement"
+        }
+      }
+    },
+    "intent": "x402-batch-settlement",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-638126c26b",
+      "X402-171a57666e"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/batch-settlement/scheme_batch_settlement_svm.md",
+      "quote": "When the server has no accepted voucher for the channel, it omits `voucherState` and the client resynchronizes from onchain state instead.",
+      "section": "4.6 Corrective PaymentRequired"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
+    "description": "The same snapshot without voucherState. chargedCumulativeAmount == totalClaimed looks like settled chain state, but both numbers are the server's word: adopting them lets a server name the base of the client's next voucher, up to the whole deposit. The client must not adopt the snapshot; it resynchronizes from the channel account onchain instead.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "cumulative-amount-mismatch"
+    },
+    "id": "batch-corrective-settled-without-proof-reject",
+    "input": {
+      "batchCorrective": {
+        "channel": {
+          "channelConfig": {
+            "openSlot": 341000000,
+            "payer": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+            "payerAuthorizer": "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB",
+            "receiver": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "receiverAuthorizer": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+            "salt": "42",
+            "token": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+            "withdrawDelay": 3600
+          },
+          "chargedCumulativeAmount": "1000",
+          "deposit": "10000"
+        },
+        "requirements": {
+          "amount": "1000",
+          "asset": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+          "extra": {
+            "channelState": {
+              "balance": "10000",
+              "channelId": "Hjg2PDgLxYDiQWRHrJeeY9V9iNyebM9MWutoA67eivsZ",
+              "chargedCumulativeAmount": "3000",
+              "totalClaimed": "3000",
+              "withdrawRequestedAt": 0
+            },
+            "feePayer": "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf",
+            "memo": "invoice-42",
+            "receiverAuthorizer": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+            "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "withdrawDelay": 3600
+          },
+          "maxTimeoutSeconds": 300,
+          "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+          "payTo": "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+          "scheme": "batch-settlement"
+        }
+      }
+    },
+    "intent": "x402-batch-settlement",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "X402-638126c26b",
+      "X402-171a57666e"
+    ],
+    "role": "client",
+    "spec": {
+      "doc": "x402/specs/schemes/batch-settlement/scheme_batch_settlement_svm.md",
+      "quote": "When the server has no accepted voucher for the channel, it omits `voucherState` and the client resynchronizes from onchain state instead.",
+      "section": "4.6 Corrective PaymentRequired"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "settlement",
     "description": "The snapshot names another channel than the client's: the proof is reconstructed from the derived channelId, so it cannot be adopted.",
     "expect": {
       "outcome": "reject",

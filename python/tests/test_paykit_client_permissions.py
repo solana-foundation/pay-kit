@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from unittest.mock import AsyncMock, MagicMock
@@ -11,15 +12,18 @@ import pytest
 
 from solana_pay_kit._paycore.mints import resolve_stablecoin_mint, token_program_for
 from solana_pay_kit._paycore.network import SOLANA_MAINNET_CAIP2
+from solana_pay_kit._paycore.protocol import Protocol
 from solana_pay_kit.client import (
     AssetPermission,
     ClientPermissions,
     OriginPermissionOverride,
+    PayKitClient,
     PaymentCandidate,
     PaymentDestination,
     PermissionConfigurationError,
     PermissionDeniedError,
     PermissionedPaymentTransport,
+    PermissionRejection,
     usd,
 )
 from solana_pay_kit.protocols.mpp.core.base64url import encode_json
@@ -583,3 +587,373 @@ async def test_x402_v1_offer_is_approved_on_max_amount_required(
             await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
         assert raised.value.rejections[0].code != "invalid_challenge_terms"
         assert len(inner.requests) == 1
+
+
+class FailingRetryTransport(httpx.AsyncBaseTransport):
+    """Return a 402 first, then fail the paid retry at the transport layer."""
+
+    def __init__(self, challenge: httpx.Response, error: BaseException) -> None:
+        self.challenge = challenge
+        self.error = error
+        self.requests: list[httpx.Request] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            return self.challenge
+        raise self.error
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _usdc_x402_payment_required() -> str:
+    mint = resolve_stablecoin_mint("USDC", "mainnet")
+    assert mint is not None
+    envelope = {
+        "x402Version": 2,
+        "resource": {"type": "http", "url": "https://api.example/paid"},
+        "accepts": [
+            {
+                "protocol": "x402",
+                "scheme": "exact",
+                "network": SOLANA_MAINNET_CAIP2,
+                "asset": mint,
+                "amount": "1000",
+                "payTo": UNKNOWN_MINT,
+                "maxTimeoutSeconds": 60,
+                "extra": {"feePayer": UNKNOWN_MINT},
+            }
+        ],
+    }
+    return base64.b64encode(json.dumps(envelope).encode()).decode()
+
+
+def _usdc_mpp_challenge(amount: str) -> PaymentChallenge:
+    return PaymentChallenge.with_secret_key(
+        secret_key="secret",
+        realm="api",
+        method="solana",
+        intent="charge",
+        request=encode_json(
+            {
+                "amount": amount,
+                "currency": "USDC",
+                "recipient": UNKNOWN_MINT,
+                "methodDetails": {"network": "mainnet"},
+            }
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout("paid response lost"),
+        httpx.ReadError("connection closed"),
+        RuntimeError("transport failed"),
+        # A nested paying transport can deny the paid retry; that denial is
+        # not this offer's, so it must not be collected and fall back to x402.
+        PermissionDeniedError((PermissionRejection("amount_exceeds_limit", "nested transport denied"),)),
+    ],
+)
+@pytest.mark.parametrize("protocols", [("mpp",), ("mpp", "x402")])
+async def test_paid_mpp_retry_transport_error_propagates_without_x402_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    protocols: tuple[str, ...],
+) -> None:
+    challenge = httpx.Response(
+        402,
+        headers={
+            "www-authenticate": format_www_authenticate(_usdc_mpp_challenge("1000")),
+            "payment-required": _usdc_x402_payment_required(),
+        },
+    )
+    inner = FailingRetryTransport(challenge, error)
+    x402_build = AsyncMock(return_value="x402 credential")
+
+    async def mpp_credential(**_kwargs: object) -> str:
+        return "Payment credential"
+
+    monkeypatch.setattr("solana_pay_kit.client.client.build_credential_header", mpp_credential)
+    monkeypatch.setattr("solana_pay_kit.client.client.build_payment_header", x402_build)
+    transport = PermissionedPaymentTransport(
+        MagicMock(),
+        MagicMock(),
+        network="mainnet",
+        permissions=ClientPermissions.builder().build(),
+        protocols=protocols,
+        base_transport=inner,
+    )
+
+    with pytest.raises(type(error)) as raised:
+        await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+
+    assert raised.value is error
+    assert len(inner.requests) == 2
+    assert inner.requests[1].headers["authorization"] == "Payment credential"
+    x402_build.assert_not_called()
+
+
+@pytest.mark.parametrize("include_denied_mpp", [False, True])
+async def test_paid_x402_retry_transport_error_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+    include_denied_mpp: bool,
+) -> None:
+    # An earlier MPP denial must not replace the x402 retry's transport error.
+    headers = {"payment-required": _usdc_x402_payment_required()}
+    if include_denied_mpp:
+        headers["www-authenticate"] = format_www_authenticate(_usdc_mpp_challenge("1000001"))
+    challenge = httpx.Response(402, headers=headers)
+    error = httpx.ConnectError("paid request failed")
+    inner = FailingRetryTransport(challenge, error)
+
+    async def x402_credential(*_args: object, **_kwargs: object) -> str:
+        return "x402 credential"
+
+    monkeypatch.setattr("solana_pay_kit.client.client.build_payment_header", x402_credential)
+    transport = PermissionedPaymentTransport(
+        MagicMock(),
+        MagicMock(),
+        network="mainnet",
+        permissions=ClientPermissions.builder().build(),
+        protocols=("mpp", "x402"),
+        base_transport=inner,
+    )
+
+    with pytest.raises(httpx.ConnectError) as raised:
+        await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+
+    assert raised.value is error
+    assert len(inner.requests) == 2
+    assert inner.requests[1].headers["payment-signature"] == "x402 credential"
+
+
+@pytest.mark.parametrize("protocol", ["mpp", "x402"])
+@pytest.mark.parametrize("status_code", [402, 500])
+async def test_paid_retry_http_response_is_returned_without_another_payment(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+    status_code: int,
+) -> None:
+    headers = {"payment-required": _usdc_x402_payment_required()}
+    if protocol == "mpp":
+        headers["www-authenticate"] = format_www_authenticate(_usdc_mpp_challenge("1000"))
+    paid_response = httpx.Response(status_code)
+    inner = MockTransport([httpx.Response(402, headers=headers), paid_response])
+    mpp_build = AsyncMock(return_value="Payment credential")
+    x402_build = AsyncMock(return_value="x402 credential")
+    monkeypatch.setattr("solana_pay_kit.client.client.build_credential_header", mpp_build)
+    monkeypatch.setattr("solana_pay_kit.client.client.build_payment_header", x402_build)
+    transport = PermissionedPaymentTransport(
+        MagicMock(),
+        MagicMock(),
+        network="mainnet",
+        permissions=ClientPermissions.builder().build(),
+        protocols=("mpp", "x402"),
+        base_transport=inner,
+    )
+
+    result = await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+
+    assert result is paid_response
+    assert len(inner.requests) == 2
+    if protocol == "mpp":
+        mpp_build.assert_awaited_once()
+        x402_build.assert_not_called()
+    else:
+        mpp_build.assert_not_called()
+        x402_build.assert_awaited_once()
+
+
+@pytest.mark.parametrize("protocol", ["mpp", "x402"])
+async def test_paid_retry_cancellation_propagates_without_another_payment(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+) -> None:
+    headers = {"payment-required": _usdc_x402_payment_required()}
+    if protocol == "mpp":
+        headers["www-authenticate"] = format_www_authenticate(_usdc_mpp_challenge("1000"))
+    error = asyncio.CancelledError()
+    inner = FailingRetryTransport(httpx.Response(402, headers=headers), error)
+    mpp_build = AsyncMock(return_value="Payment credential")
+    x402_build = AsyncMock(return_value="x402 credential")
+    monkeypatch.setattr("solana_pay_kit.client.client.build_credential_header", mpp_build)
+    monkeypatch.setattr("solana_pay_kit.client.client.build_payment_header", x402_build)
+    transport = PermissionedPaymentTransport(
+        MagicMock(),
+        MagicMock(),
+        network="mainnet",
+        permissions=ClientPermissions.builder().build(),
+        protocols=("mpp", "x402"),
+        base_transport=inner,
+    )
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+
+    assert raised.value is error
+    assert len(inner.requests) == 2
+    if protocol == "mpp":
+        mpp_build.assert_awaited_once()
+        x402_build.assert_not_called()
+    else:
+        mpp_build.assert_not_called()
+        x402_build.assert_awaited_once()
+
+
+async def test_x402_credential_build_failure_preserves_original_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    challenge = httpx.Response(402, headers={"payment-required": _usdc_x402_payment_required()})
+    inner = MockTransport([challenge])
+    build = AsyncMock(side_effect=ValueError("expired blockhash"))
+    monkeypatch.setattr("solana_pay_kit.client.client.build_payment_header", build)
+    transport = PermissionedPaymentTransport(
+        MagicMock(),
+        MagicMock(),
+        network="mainnet",
+        permissions=ClientPermissions.builder().build(),
+        protocols=("x402",),
+        base_transport=inner,
+    )
+
+    result = await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+
+    assert result is challenge
+    assert len(inner.requests) == 1
+    build.assert_awaited_once()
+
+
+def _builder_client(inner: httpx.AsyncBaseTransport, accept: tuple[Protocol | str, ...] | None = None) -> PayKitClient:
+    builder = PayKitClient.builder().signer(MagicMock()).rpc(MagicMock()).base_transport(inner)
+    if accept is not None:
+        builder = builder.accept(accept)
+    return builder.build()
+
+
+def _dual_offer(*, mpp_amount: str = "1000", x402: bool = True, mpp: bool = True) -> httpx.Response:
+    headers: dict[str, str] = {}
+    if x402:
+        headers["payment-required"] = _usdc_x402_payment_required()
+    if mpp:
+        headers["www-authenticate"] = format_www_authenticate(_usdc_mpp_challenge(mpp_amount))
+    return httpx.Response(402, headers=headers)
+
+
+def _paid_rail(inner: MockTransport) -> Protocol:
+    assert len(inner.requests) == 2, "one probe and one paid retry"
+    paid = inner.requests[1]
+    has_mpp = "authorization" in paid.headers
+    has_x402 = "payment-signature" in paid.headers
+    assert has_mpp != has_x402, "the paid retry carries exactly one credential"
+    return Protocol.MPP if has_mpp else Protocol.X402
+
+
+@pytest.fixture
+def builds(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
+    """Both credential builders, succeeding unless a test overrides them."""
+    mpp_build = AsyncMock(return_value="Payment credential")
+    x402_build = AsyncMock(return_value="x402 credential")
+    monkeypatch.setattr("solana_pay_kit.client.client.build_credential_header", mpp_build)
+    monkeypatch.setattr("solana_pay_kit.client.client.build_payment_header", x402_build)
+    return mpp_build, x402_build
+
+
+async def test_default_client_pays_over_x402_when_both_are_offered(builds: tuple[AsyncMock, AsyncMock]) -> None:
+    mpp_build, _ = builds
+    inner = MockTransport([_dual_offer(), httpx.Response(200)])
+
+    async with _builder_client(inner) as client:
+        result = await client.get("https://api.example/paid")
+
+    assert result.status_code == 200
+    assert _paid_rail(inner) is Protocol.X402
+    mpp_build.assert_not_called()
+
+
+async def test_x402_build_failure_falls_back_to_mpp(builds: tuple[AsyncMock, AsyncMock]) -> None:
+    _, x402_build = builds
+    x402_build.side_effect = ValueError("blockhash unavailable")
+    inner = MockTransport([_dual_offer(), httpx.Response(200)])
+
+    async with _builder_client(inner) as client:
+        result = await client.get("https://api.example/paid")
+
+    assert result.status_code == 200
+    assert _paid_rail(inner) is Protocol.MPP
+    x402_build.assert_awaited_once()
+
+
+async def test_denied_x402_offer_falls_back_to_mpp(
+    monkeypatch: pytest.MonkeyPatch, builds: tuple[AsyncMock, AsyncMock]
+) -> None:
+    _, x402_build = builds
+    # The default permissions pin mainnet; this x402 offer names devnet.
+    devnet_offer = {
+        "scheme": "exact",
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "asset": resolve_stablecoin_mint("USDC", "mainnet"),
+        "amount": "1000",
+        "payTo": UNKNOWN_MINT,
+    }
+    monkeypatch.setattr(
+        "solana_pay_kit.client.client.parse_x402_challenge_with_version", lambda *_args: (devnet_offer, 2)
+    )
+    inner = MockTransport([_dual_offer(), httpx.Response(200)])
+
+    async with _builder_client(inner) as client:
+        result = await client.get("https://api.example/paid")
+
+    assert result.status_code == 200
+    assert _paid_rail(inner) is Protocol.MPP
+    x402_build.assert_not_called()
+
+
+@pytest.mark.parametrize("accept", [(Protocol.MPP, Protocol.X402), ("mpp", "x402")])
+async def test_accept_order_puts_mpp_first(
+    builds: tuple[AsyncMock, AsyncMock], accept: tuple[Protocol | str, ...]
+) -> None:
+    _, x402_build = builds
+    inner = MockTransport([_dual_offer(), httpx.Response(200)])
+
+    async with _builder_client(inner, accept) as client:
+        result = await client.get("https://api.example/paid")
+
+    assert result.status_code == 200
+    assert _paid_rail(inner) is Protocol.MPP
+    x402_build.assert_not_called()
+
+
+@pytest.mark.parametrize("offered", [Protocol.MPP, Protocol.X402])
+async def test_the_only_offered_protocol_is_paid(builds: tuple[AsyncMock, AsyncMock], offered: Protocol) -> None:
+    inner = MockTransport(
+        [_dual_offer(mpp=offered is Protocol.MPP, x402=offered is Protocol.X402), httpx.Response(200)]
+    )
+
+    async with _builder_client(inner) as client:
+        result = await client.get("https://api.example/paid")
+
+    assert result.status_code == 200
+    assert _paid_rail(inner) is offered
+
+
+async def test_paid_x402_retry_error_never_falls_back_to_mpp(builds: tuple[AsyncMock, AsyncMock]) -> None:
+    mpp_build, x402_build = builds
+    error = httpx.ReadTimeout("paid response lost")
+    inner = FailingRetryTransport(_dual_offer(), error)
+
+    async with _builder_client(inner) as client:
+        with pytest.raises(httpx.ReadTimeout) as raised:
+            await client.get("https://api.example/paid")
+
+    assert raised.value is error
+    assert len(inner.requests) == 2
+    assert inner.requests[1].headers["payment-signature"] == "x402 credential"
+    x402_build.assert_awaited_once()
+    mpp_build.assert_not_called()
+
+
+@pytest.mark.parametrize("accept", [(), ("mpp", "mpp"), ("x402", Protocol.X402), ("sol",), "mpp"])
+def test_accept_rejects_an_empty_unknown_or_repeated_protocol(accept: object) -> None:
+    with pytest.raises(ValueError, match="accept"):
+        PayKitClient.builder().accept(accept)  # type: ignore[arg-type]

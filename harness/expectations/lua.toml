@@ -46,6 +46,7 @@ reason = "lua SDK is server-only: no client-side x402 builder"
 ids = [
   "vector/x402-exact-v2-build-ignores-non-spec-fields",
   "vector/x402-exact-v2-build-missing-network-reject",
+  "vector/x402-exact-v2-build-missing-fee-payer-reject",
   "vector/x402-exact-v1-build-devnet",
   "vector/x402-exact-v1-build-mainnet-network-name",
   "vector/x402-exact-v2-build",
@@ -385,8 +386,13 @@ ids = [
   "cross/charge-build-v1-sponsored/typescript/lua",
   "cross/x402-build-duplicate-advertisement/python/lua",
   "cross/x402-build-v1-advertised/python/lua",
+  "cross/charge-build-v1-advertised/go/lua",
+  "cross/charge-build-v1-sol/go/lua",
+  "cross/charge-build-v1-sponsored/go/lua",
+  "cross/x402-build-duplicate-advertisement/go/lua",
+  "cross/x402-build-v1-advertised/go/lua",
 ]
-reason = "the existing Lua transaction-v1 decoder gap also affects the Python and TypeScript producers; these missing pairings were exposed by the complete matrix"
+reason = "the existing Lua transaction-v1 decoder gap also affects the Python, TypeScript and Go producers; these missing pairings were exposed by the complete matrix"
 tracking = "FINDINGS.md#txv1-lua"
 
 [[known_failing]]
@@ -417,6 +423,7 @@ tracking = "FINDINGS.md#exact-prefunded-ata"
 ids = [
   "cross/x402-split-build-prefunded-primary-ata/python/lua",
   "cross/x402-split-build-prefunded-primary-ata/rust/lua",
+  "cross/x402-split-build-prefunded-primary-ata/typescript/lua",
 ]
 
 [[known_failing]]
@@ -425,5 +432,4 @@ tracking = "FINDINGS.md#exact-prefunded-ata"
 ids = [
   "cross/x402-split-build-prefunded-primary-ata/go/lua",
   "cross/x402-split-build-prefunded-primary-ata/swift/lua",
-  "cross/x402-split-build-prefunded-primary-ata/typescript/lua",
 ]

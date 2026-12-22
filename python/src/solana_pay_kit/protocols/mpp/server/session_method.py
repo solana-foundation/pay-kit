@@ -31,6 +31,7 @@ from typing import Any, Protocol
 from solana_keychain import TransactionSigner
 from solders.pubkey import Pubkey  # type: ignore[import-untyped]
 
+from solana_pay_kit._paycore.channel_hooks import ChannelDeploymentError, ChannelHooks
 from solana_pay_kit._paycore.errors import (
     ChallengeExpiredError,
     ChallengeMismatchError,
@@ -47,6 +48,7 @@ from solana_pay_kit.protocols.mpp.core.headers import (
     format_receipt,
     format_www_authenticate,
     parse_authorization,
+    receipt_to_dict,
 )
 from solana_pay_kit.protocols.mpp.core.types import PaymentChallenge, PaymentCredential, Receipt
 from solana_pay_kit.protocols.mpp.intents.session import (
@@ -58,7 +60,7 @@ from solana_pay_kit.protocols.mpp.intents.session import (
     VoucherPayload,
 )
 from solana_pay_kit.protocols.mpp.server.defaults import detect_realm
-from solana_pay_kit.protocols.mpp.server.session import SessionConfig, SessionServer, Split
+from solana_pay_kit.protocols.mpp.server.session import SessionConfig, SessionOutcome, SessionServer, Split
 from solana_pay_kit.protocols.mpp.server.session_lifecycle import SessionLifecycle
 from solana_pay_kit.protocols.mpp.server.session_onchain import (
     RpcClient,
@@ -100,6 +102,8 @@ __all__ = [
     "SessionOptions",
     "SessionChallengeOptions",
     "SessionGateResult",
+    "SessionOutcome",
+    "SessionVerification",
     "Session",
     "new_session",
 ]
@@ -127,6 +131,11 @@ class SessionOptions:
     realm: str = ""
     # Payment-channel program advertised under methodDetails.channelProgram.
     channel_program: Pubkey | None = None
+    # Channel ABI profile: None is V1; 2 selects the hooked V2 family
+    # (mpp-specs-v2), devnet and localnet only.
+    channel_version: int | None = None
+    # Immutable lifecycle-hook policy of every V2 channel; requires version 2.
+    channel_hooks: ChannelHooks | None = None
     token_program: str | None = None
     suggested_deposit: int | None = None
     minimum_deposit: int | None = None
@@ -173,10 +182,17 @@ class SessionGateResult:
     """Outcome of :meth:`Session.handle`: verified credential or 402 challenge.
 
     Framework-agnostic so any host (FastAPI, ASGI, a test) can render it. On
-    success ``ok`` is True, ``status`` is 200, ``headers`` carries the receipt
-    header, and ``body`` is None. On a missing or invalid credential ``ok`` is
-    False, ``status`` is 402, ``headers`` carries the ``WWW-Authenticate``
-    challenge, and ``body`` is the ``application/problem+json`` problem document.
+    success ``ok`` is True, ``status`` is 200 and ``headers`` carries the
+    receipt header. When ``outcome`` is :attr:`SessionOutcome.APPLIED` the
+    host serves the route with those headers and ``body`` is None. When it is
+    :attr:`SessionOutcome.REPLAYED` the request was already served: ``body``
+    is the receipt and the host MUST answer with ``status``, ``headers`` and
+    ``body`` without running the route (draft-solana-session-00 §Concurrency
+    and Idempotency: a replay "MUST NOT ... deliver additional service"). On a
+    missing or invalid credential ``ok`` is False, ``status`` is 402,
+    ``outcome`` is None, ``headers`` carries the ``WWW-Authenticate``
+    challenge, and ``body`` is the ``application/problem+json`` problem
+    document.
     """
 
     # ok is True when a credential verified, False when answering 402.
@@ -185,8 +201,27 @@ class SessionGateResult:
     status: int
     # headers are the receipt headers on success, else the 402 challenge headers.
     headers: dict[str, str]
-    # body is None on success, else the 402 problem document.
+    # body is None for an applied request, the receipt for a replayed one,
+    # else the 402 problem document.
     body: dict[str, Any] | None = None
+    # outcome is whether a verified request applied its action or replayed
+    # one already applied; None when answering 402.
+    outcome: SessionOutcome | None = None
+
+    @property
+    def replayed(self) -> bool:
+        """True when the host must answer with ``body`` and not serve."""
+        return self.outcome is SessionOutcome.REPLAYED
+
+
+@dataclass(frozen=True)
+class SessionVerification:
+    """A verified credential's receipt and whether its request applied the
+    action or replayed one already applied. A replayed request MUST NOT be
+    served again: answer it with the receipt alone."""
+
+    receipt: Receipt
+    outcome: SessionOutcome
 
 
 def _parse_session_u64(value: str, name: str) -> int:
@@ -302,11 +337,32 @@ class Session:
             description=options.description,
         )
 
-    async def verify_credential(self, credential: PaymentCredential, *, idempotency_key: str = "") -> Receipt:
+    async def verify_credential(
+        self,
+        credential: PaymentCredential,
+        *,
+        route: SessionChallengeOptions | None = None,
+        idempotency_key: str = "",
+    ) -> Receipt:
+        """Verify a session Authorization credential and return its receipt;
+        see :meth:`verify_credential_with_outcome`."""
+        verified = await self.verify_credential_with_outcome(credential, route=route, idempotency_key=idempotency_key)
+        return verified.receipt
+
+    async def verify_credential_with_outcome(
+        self,
+        credential: PaymentCredential,
+        *,
+        route: SessionChallengeOptions | None = None,
+        idempotency_key: str = "",
+    ) -> SessionVerification:
         """Verify a session Authorization credential: Tier-1 HMAC, the Tier-2
-        pinned-field backstop, then dispatch on the payload action. Challenge
+        pinned-field backstop, the challenged amount against ``route`` (the
+        options this route issues its challenges with; ``None`` is the
+        configured price), then dispatch on the payload action. Challenge
         expiry gates ``open`` only; an opened channel's stored authentication
-        proof remains valid until idle timeout or closure.
+        proof remains valid until idle timeout or closure. The outcome says
+        whether the request replayed an open, use or top-up already applied.
         """
         await self._reconcile_lifecycle()
         challenge = PaymentChallenge(
@@ -325,24 +381,28 @@ class Session:
 
         request = SessionRequest.from_dict(challenge.decode_request())
         self._verify_pinned_session_fields(credential, request)
+        self._verify_route_price(request.amount, route)
 
         try:
             action = SessionAction.from_dict(credential.payload)
         except Exception as exc:
             raise PaymentError(f"decode session action: {exc}", code="invalid-payload") from exc
 
+        outcome = SessionOutcome.APPLIED
         if action.open is not None:
             if challenge.is_expired():
                 raise ChallengeExpiredError(f"challenge expired at {challenge.expires}")
-            channel_id = await self._handle_open(action.open, challenge=challenge)
+            channel_id, outcome = await self._handle_open(action.open, challenge=challenge)
         elif action.use is not None:
-            await self._handle_use(action.use, challenge.id, idempotency_key, int(request.amount))
+            outcome = await self._handle_use(action.use, challenge.id, idempotency_key, int(request.amount))
             channel_id = action.use.channel_id
         elif action.voucher is not None:
+            # An exact voucher replay is refused, not replayed: each voucher
+            # pays for one request.
             await self._handle_voucher(action.voucher, int(request.amount))
             channel_id = action.voucher.channel_id
         elif action.top_up is not None:
-            await self._handle_top_up(action.top_up)
+            outcome = await self._handle_top_up(action.top_up)
             channel_id = action.top_up.channel_id
         elif action.close is not None:
             await self._handle_close(action.close)
@@ -354,7 +414,10 @@ class Session:
         state = await self._core.store().get_channel(channel_id)
         if state is None:
             raise PaymentError(f"channel {channel_id} not found after session action", code="invalid-payload")
-        return _success_receipt(state, credential.challenge.id, external_id)
+        return SessionVerification(
+            receipt=_success_receipt(state, credential.challenge.id, external_id),
+            outcome=outcome,
+        )
 
     async def handle(
         self,
@@ -367,7 +430,9 @@ class Session:
         or answer 402 with a fresh challenge.
 
         When ``authorization`` is present it is parsed and verified; on success the
-        result carries the receipt header and status 200. A
+        result carries the receipt header and status 200, and a replayed
+        request also the receipt as ``body``: the host answers it without
+        serving (see :class:`SessionGateResult`). A
         :class:`~solana_pay_kit._paycore.errors.PaymentError` (or any other exception,
         mapped to ``invalid-payload``) falls through to a 402 carrying the
         ``WWW-Authenticate`` challenge built from ``challenge_options``. Mirrors
@@ -376,14 +441,16 @@ class Session:
         error: PaymentError | None = None
         if authorization:
             try:
-                receipt = await self.verify_credential(
-                    parse_authorization(authorization), idempotency_key=idempotency_key
+                verified = await self.verify_credential_with_outcome(
+                    parse_authorization(authorization), route=challenge_options, idempotency_key=idempotency_key
                 )
+                replayed = verified.outcome is SessionOutcome.REPLAYED
                 return SessionGateResult(
                     ok=True,
                     status=200,
-                    headers={PAYMENT_RECEIPT_HEADER: format_receipt(receipt)},
-                    body=None,
+                    headers={PAYMENT_RECEIPT_HEADER: format_receipt(verified.receipt)},
+                    body=receipt_to_dict(verified.receipt) if replayed else None,
+                    outcome=verified.outcome,
                 )
             except PaymentError as err:
                 error = err
@@ -400,6 +467,23 @@ class Session:
             headers=problem["headers"],
             body=problem["body"],
         )
+
+    def _verify_route_price(self, challenged: str, route: SessionChallengeOptions | None) -> None:
+        """Require the challenged amount to be this route's price. Routes
+        sharing a session share its secret, realm, recipient and currency, so
+        without it a challenge issued by a cheap route pays for a dear one."""
+        try:
+            price = _parse_session_u64(challenged, "amount")
+            expected = self._amount
+            if route is not None and route.amount != "":
+                expected = _parse_session_u64(route.amount, "route amount")
+        except ValueError as exc:
+            raise PaymentError(str(exc), code="invalid-payload") from exc
+        if price != expected:
+            raise PaymentError(
+                f"credential amount {price} does not match this route (expected {expected})",
+                code="challenge-route-mismatch",
+            )
 
     def _verify_pinned_session_fields(self, credential: PaymentCredential, request: Any) -> None:
         """Tier-2 backstop for session credentials: after Tier-1 HMAC confirms
@@ -441,14 +525,14 @@ class Session:
         self,
         payload: OpenPayload,
         challenge: PaymentChallenge,
-    ) -> str:
+    ) -> tuple[str, SessionOutcome]:
         """Verify, submit, confirm, and persist an exact channel open."""
         try:
-            state = await self._core.process_open(payload, challenge)
+            accepted = await self._core.process_open_with_outcome(payload, challenge)
         except ValueError as exc:
             raise PaymentError(str(exc), code="invalid-payload") from exc
-        await self._touch(state.channel_id)
-        return state.channel_id
+        await self._touch(accepted.state.channel_id)
+        return accepted.state.channel_id, accepted.outcome
 
     async def _handle_use(
         self,
@@ -456,14 +540,14 @@ class Session:
         challenge_id: str,
         idempotency_key: str,
         amount: int,
-    ) -> str:
+    ) -> SessionOutcome:
         """Charge an authenticated operator-mode request exactly once."""
         try:
-            voucher = await self._core.process_use(payload, challenge_id, idempotency_key, amount)
+            accepted = await self._core.process_use_with_outcome(payload, challenge_id, idempotency_key, amount)
         except ValueError as exc:
             raise PaymentError(str(exc), code="invalid-payload") from exc
         await self._touch(payload.channel_id)
-        return f"{payload.channel_id}:{voucher.data.cumulative_amount}:{voucher.signature}"
+        return accepted.outcome
 
     async def _handle_voucher(self, payload: VoucherPayload, amount: int | None = None) -> str:
         """Verify a cumulative voucher and advance the watermark. The receipt
@@ -476,14 +560,14 @@ class Session:
         await self._touch(channel_id)
         return f"{channel_id}:{cumulative}"
 
-    async def _handle_top_up(self, payload: TopUpPayload) -> str:
+    async def _handle_top_up(self, payload: TopUpPayload) -> SessionOutcome:
         """Verify and apply an exact signed top-up transaction."""
         try:
-            await self._core.process_top_up(payload)
+            accepted = await self._core.process_top_up_with_outcome(payload)
         except ValueError as exc:
             raise PaymentError(str(exc), code="invalid-payload") from exc
         await self._touch(payload.channel_id)
-        return payload.channel_id
+        return accepted.outcome
 
     async def _handle_close(self, payload: ClosePayload) -> str:
         """Accept the optional final voucher and flip close-pending atomically.
@@ -732,6 +816,8 @@ def new_session(options: SessionOptions) -> Session:
         decimals=decimals,
         network=network,
         channel_program=str(channel_program),
+        channel_version=options.channel_version,
+        channel_hooks=options.channel_hooks,
         token_program=options.token_program,
         suggested_deposit=options.suggested_deposit,
         minimum_deposit=options.minimum_deposit,
@@ -747,6 +833,10 @@ def new_session(options: SessionOptions) -> Session:
         idle_timeout_seconds=options.idle_timeout_seconds,
         current_slot_provider=lambda: rpc.get_slot(),
     )
+    try:
+        config.channel_deployment()
+    except ChannelDeploymentError as exc:
+        raise PaymentError(str(exc), code="invalid-config") from exc
     config.verify_open_tx = new_open_tx_verifier(
         config,
         rpc,

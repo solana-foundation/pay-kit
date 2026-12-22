@@ -115,7 +115,7 @@ func TestNewSessionRejectsUnresolvableDecimals(t *testing.T) {
 	mint := testutil.NewPrivateKey().PublicKey().String()
 	base := SessionOptions{
 		Recipient: sessionTestRecipient,
-		Cap:       5_000_000,
+		Amount:    100,
 		Currency:  mint,
 		Network:   "localnet",
 		SecretKey: sessionMethodSecret,

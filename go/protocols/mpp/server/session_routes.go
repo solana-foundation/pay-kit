@@ -11,6 +11,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
@@ -83,7 +84,7 @@ func (s *Session) Routes() SessionRoutes {
 				writeSessionRouteError(w, http.StatusBadRequest, "sessionId required")
 				return
 			}
-			amount, err := parseSessionU64(body.Amount, "amount")
+			amount, err := intents.ParseBaseUnits(body.Amount, "amount")
 			if err != nil {
 				writeSessionRouteError(w, http.StatusBadRequest, err.Error())
 				return
@@ -139,6 +140,30 @@ func (s *Session) Routes() SessionRoutes {
 	}
 }
 
+// serveVerifiedSession exposes the receipt and serves the request, unless
+// it replays one already applied: draft-solana-session-00 §Concurrency and
+// Idempotency says a replay "MAY return the cached receipt and MUST NOT
+// change channel state or deliver additional service", so a replay gets
+// the receipt alone and the handler does not run.
+func serveVerifiedSession(w http.ResponseWriter, r *http.Request, next http.Handler, verified SessionVerification) {
+	receiptHeader, err := core.FormatReceipt(verified.Receipt)
+	if err != nil {
+		http.Error(w, "failed to format receipt", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set(core.PaymentReceiptHeader, receiptHeader)
+	markAuthorizationBoundResponse(w.Header())
+	switch verified.Outcome {
+	case SessionOutcomeApplied:
+		ctx := context.WithValue(r.Context(), receiptContextKey, verified.Receipt)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	case SessionOutcomeReplayed:
+		writeSessionRouteJSON(w, http.StatusOK, verified.Receipt)
+	default:
+		panic(fmt.Sprintf("session outcome %d is not a known outcome", verified.Outcome))
+	}
+}
+
 // writeSessionRouteJSON writes a JSON response body with the given status.
 func writeSessionRouteJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -168,27 +193,8 @@ type SessionChallengeFunc func(r *http.Request) (SessionChallengeOptions, error)
 func SessionMiddleware(s *Session, challengeFn SessionChallengeFunc) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var verificationErr error
-			authHeader := r.Header.Get(core.AuthorizationHeader)
-			if paymentToken, ok := core.ExtractPaymentScheme(authHeader); ok && paymentToken != "" {
-				credential, err := core.ParseAuthorization(authHeader)
-				if err != nil {
-					verificationErr = core.WrapError(core.ErrCodeInvalidPayload, "parse authorization", err)
-				} else {
-					receipt, verifyErr := s.VerifyCredential(r.Context(), credential)
-					if verifyErr == nil {
-						if receiptHeader, fmtErr := core.FormatReceipt(receipt); fmtErr == nil {
-							w.Header().Set(core.PaymentReceiptHeader, receiptHeader)
-						}
-						markAuthorizationBoundResponse(w.Header())
-						ctx := context.WithValue(r.Context(), receiptContextKey, receipt)
-						next.ServeHTTP(w, r.WithContext(ctx))
-						return
-					}
-					verificationErr = verifyErr
-				}
-			}
-
+			// Resolve the route's options first: a credential is verified
+			// against this route's price, not only against itself.
 			options := SessionChallengeOptions{}
 			if challengeFn != nil {
 				var err error
@@ -198,6 +204,22 @@ func SessionMiddleware(s *Session, challengeFn SessionChallengeFunc) func(http.H
 					return
 				}
 			}
+			var verificationErr error
+			authHeader := r.Header.Get(core.AuthorizationHeader)
+			if paymentToken, ok := core.ExtractPaymentScheme(authHeader); ok && paymentToken != "" {
+				credential, err := core.ParseAuthorization(authHeader)
+				if err != nil {
+					verificationErr = core.WrapError(core.ErrCodeInvalidPayload, "parse authorization", err)
+				} else {
+					verified, verifyErr := s.VerifyCredential(r.Context(), credential, options, r.Header.Get("Idempotency-Key"))
+					if verifyErr == nil {
+						serveVerifiedSession(w, r, next, verified)
+						return
+					}
+					verificationErr = verifyErr
+				}
+			}
+
 			challenge, err := s.Challenge(r.Context(), options)
 			if err != nil {
 				http.Error(w, "failed to create challenge", http.StatusInternalServerError)

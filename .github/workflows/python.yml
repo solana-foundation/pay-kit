@@ -28,6 +28,7 @@ jobs:
           filters: |
             code:
               - 'python/**'
+              - 'harness/test/fixtures/**'
               - 'html/**'
               - '.github/**'
 

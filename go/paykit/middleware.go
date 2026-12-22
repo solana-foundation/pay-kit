@@ -99,10 +99,7 @@ func IsPaidFor(ctx context.Context, gate Gate) bool {
 }
 
 func (c *Client) pickAdapter(gate *Gate, r *http.Request) Adapter {
-	accept := gate.Accept
-	if len(accept) == 0 {
-		accept = c.Config.Accept
-	}
+	accept := gate.AcceptedProtocols(c.Config.Accept)
 	auth := r.Header.Get("Authorization")
 	sig := r.Header.Get("Payment-Signature")
 	// The legacy x402 client posts its credential in X-PAYMENT instead of
@@ -157,13 +154,10 @@ func (c *Client) writeSettlementInProgress(w http.ResponseWriter, r *http.Reques
 // configured error handler (DefaultErrorHandler unless overridden via
 // [Client.SetErrorHandler]).
 func (c *Client) write402(w http.ResponseWriter, r *http.Request, gate *Gate, perr *PaymentError) {
-	accept := gate.Accept
-	if len(accept) == 0 {
-		accept = c.Config.Accept
-	}
+	accept := gate.AcceptedProtocols(c.Config.Accept)
 	accepts := []AcceptsEntry{}
 	headers := map[string]string{}
-	if c.x402Adapter != nil && containsProtocol(accept, X402) && !gate.HasFees() {
+	if c.x402Adapter != nil && containsProtocol(accept, X402) {
 		accepts = append(accepts, c.x402Adapter.AcceptsEntry(gate))
 		for k, v := range c.x402Adapter.ChallengeHeaders(gate) {
 			headers[k] = v

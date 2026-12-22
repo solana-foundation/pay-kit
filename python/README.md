@@ -400,6 +400,12 @@ async def main():
 asyncio.run(main())
 ```
 
+When a server offers both protocols the client pays over x402. It tries MPP
+only when the x402 offer is missing, denied by the permissions or cannot be
+built, and never after an x402 credential was sent. To prefer MPP, call
+`.accept([Protocol.MPP, Protocol.X402])` on the builder (`Protocol` is
+exported by `solana_pay_kit`); `.accept([Protocol.MPP])` pays over MPP only.
+
 Caps can be global or exact-origin overrides. An override changes cap
 precedence but never grants the origin itself. Unknown assets and non-mainnet
 networks are denied unless explicitly enabled. Use `.permissions(False)` only

@@ -22,8 +22,33 @@ import { toSolanaNetwork } from '../protocol.js';
 
 /** Outcome of running the session method on the gated route. */
 export type SessionResult =
-    | { readonly challenge: Response; readonly status: 402 }
-    | { readonly status: 200; readonly withReceipt: (response: Response) => Response };
+    | {
+          readonly status: 200;
+          /**
+           * Seals `response` with the receipt. Without an argument it returns
+           * the method's own response for a request the route handler must
+           * not serve (see {@link sessionManagementResponse}), else throws.
+           */
+          readonly withReceipt: (response?: Response) => Response;
+      }
+    | { readonly challenge: Response; readonly status: 402 };
+
+/**
+ * The response the session method answers a verified request with itself,
+ * or `undefined` when the route handler serves it. The method answers a
+ * replayed request (a repeated open, a landed top-up submitted again) with
+ * its receipt alone, so it is not served twice (draft-solana-session-00
+ * §Concurrency and Idempotency). This is mppx's management response:
+ * `withReceipt()` without an argument.
+ */
+export function sessionManagementResponse(result: Extract<SessionResult, { status: 200 }>): Response | undefined {
+    try {
+        return result.withReceipt();
+    } catch (error) {
+        if (Mppx.isMissingReceiptResponseError(error)) return undefined;
+        throw error;
+    }
+}
 
 /** Settle-status of a channel, read by the `/sessions/receipt/:id` poll. */
 export type SessionReceipt = {

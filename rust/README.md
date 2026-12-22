@@ -316,7 +316,7 @@ let client = PayKitClient::builder()
     .signer(MemorySigner::from_bytes(&payer_keypair)?)
     .rpc_url("https://api.mainnet-beta.solana.com")
     .network(SolanaNetwork::Mainnet)
-    .accept([ClientProtocol::Mpp, ClientProtocol::X402])
+    .accept([ClientProtocol::X402, ClientProtocol::Mpp])
     .permissions(permissions)
     .build()?;
 
@@ -325,6 +325,11 @@ let response = client
     .send()
     .await?;
 ```
+
+`accept` is the preference order. When a server offers both protocols the
+client pays over x402 by default and signs an MPP offer only when no x402
+offer is permitted; nothing is paid over a second protocol once a credential
+was sent. Pass `[ClientProtocol::Mpp, ClientProtocol::X402]` to prefer MPP.
 
 Caps are global by default and can be replaced for an exact origin. The default
 policy allows known stablecoins on the configured network up to USD 1.00 per

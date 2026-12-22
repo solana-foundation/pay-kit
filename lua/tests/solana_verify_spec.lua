@@ -1310,6 +1310,17 @@ t.test('audit #5: new_signature_verifier rejects a signature credential by defau
   end, 'Push%-mode credentials are disabled')
 end)
 
+t.test('audit #5: new_signature_verifier opts in only on the boolean true', function()
+  for _, flag in ipairs({ 'false', 'true', 1 }) do
+    local verifier = verify.new_signature_verifier({
+      fetch_transaction = function() error('must not fetch when push is disabled') end,
+    }, { accept_push_mode = flag })
+    t.assert_error(function()
+      verifier(signature_context({ payload = { type = 'signature', signature = 'sig-1' } }))
+    end, 'Push%-mode credentials are disabled')
+  end
+end)
+
 t.test('audit #5: new_signature_verifier accepts a signature credential when opted in', function()
   local fetched = false
   local verifier = verify.new_signature_verifier({

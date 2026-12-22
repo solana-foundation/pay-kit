@@ -70,7 +70,7 @@ async function main() {
           decimals: environment.decimals,
           network: environment.network,
           rpcUrl: environment.rpcUrl,
-          ...(pushMode ? {} : { signer: feePayerSigner }),
+          ...(pushMode ? { acceptPushMode: true } : { signer: feePayerSigner }),
           splits: environment.splits,
         }),
       ],

@@ -182,7 +182,7 @@ function M.new(config)
     -- Audit #5: push mode is opt-in (default off). Thread the server config
     -- flag into the signature verifier factory.
     instance.verify_payment = solana_verify.new_signature_verifier(
-      config.verifier_hooks, { accept_push_mode = config.accept_push_mode or false })
+      config.verifier_hooks, { accept_push_mode = config.accept_push_mode == true })
   end
   return setmetatable(instance, Server)
 end

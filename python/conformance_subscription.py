@@ -458,6 +458,7 @@ def classify(message: str) -> str | None:
         "subscriber cannot",
         "does not verify",
         "cannot be used with fee sponsorship",
+        "address lookup tables",
     ):
         return "invalid-payload"
     return None

@@ -3,6 +3,7 @@ package x402
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	paykit "github.com/solana-foundation/pay-kit/go/paykit"
@@ -89,5 +90,24 @@ func TestNormalizeNetworkAliases(t *testing.T) {
 		if got := normalizeNetwork(in); got != want {
 			t.Errorf("normalizeNetwork(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A fee-bearing gate handed straight to the adapter is refused before the
+// credential is decoded: verifying it would check one transfer of Total() to
+// PayTo and skip the fee legs.
+func TestVerifyAndSettleRefusesFeeGate(t *testing.T) {
+	a, err := New(cfgLocal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := &paykit.Gate{
+		Amount:   paykit.MustParseUSD("1.00"),
+		FeeOnTop: paykit.Fees{"PLATFORM11111111111111111111111111111111111": paykit.MustParseUSD("0.25")},
+	}
+	_, err = a.VerifyAndSettle(&paykit.AdapterRequest{PaymentSig: "v2-cred", Gate: gate})
+	var perr *paykit.PaymentError
+	if !errors.As(err, &perr) || perr.Code != "invalid_gate" || !errors.Is(err, paykit.ErrSchemeIncompatible) {
+		t.Fatalf("got %v, want invalid_gate wrapping ErrSchemeIncompatible", err)
 	}
 }

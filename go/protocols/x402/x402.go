@@ -10,6 +10,8 @@ import (
 
 	solana "github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
+
+	"github.com/solana-foundation/pay-kit/go/paycore"
 )
 
 const (
@@ -65,6 +67,65 @@ type Extra struct {
 	TokenProgram    string `json:"tokenProgram"`
 	Memo            string `json:"memo"`
 	RecentBlockhash string `json:"recentBlockhash,omitempty"`
+
+	// transactionVersions is extra.transactionVersions as offered; it is
+	// parsed only by TransactionVersions, which fails closed.
+	transactionVersions json.RawMessage
+	// splits and ataCreationRequired are the split terms as offered; they
+	// are parsed only by SplitTerms.PaymentLegs (scheme_exact_svm.md §5).
+	splits              json.RawMessage
+	ataCreationRequired json.RawMessage
+}
+
+// SplitTerms are the entry's split payment terms, unvalidated.
+func (e AcceptsEntry) SplitTerms() SplitTerms {
+	return SplitTerms{
+		PayTo:               e.PayTo,
+		Amount:              e.Amount,
+		Asset:               e.Asset,
+		Splits:              e.Extra.splits,
+		AtaCreationRequired: e.Extra.ataCreationRequired,
+	}
+}
+
+// ReasonUnsupportedTransactionVersion is the x402 reason for a version
+// advertisement or transaction outside the accepted set
+// (scheme_exact_svm.md §1.5).
+const ReasonUnsupportedTransactionVersion = "unsupported_transaction_version"
+
+// TransactionVersions parses extra.transactionVersions: nil when absent
+// (the accepted set is [0]), else the list verbatim. Any entry other than
+// the JSON integers 0 and 1 ("legacy", a string, null, another number) or
+// a non-array fails closed with unsupported_transaction_version
+// (scheme_exact_svm.md §1.5: "A client or server MUST treat a field
+// containing any non-integer entry ... as invalid and fail closed").
+func (x Extra) TransactionVersions() (*[]paycore.TxVersion, error) {
+	trimmed := bytes.TrimSpace(x.transactionVersions)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	var versions []paycore.TxVersion
+	if string(trimmed) == "null" || json.Unmarshal(trimmed, &versions) != nil || versions == nil {
+		return nil, paycore.NewError(paycore.ErrCodeUnsupportedTxVersion, fmt.Sprintf(
+			"%s: extra.transactionVersions must be an array of the integers 0 and 1, got %s",
+			ReasonUnsupportedTransactionVersion, trimmed))
+	}
+	return &versions, nil
+}
+
+// SetTransactionVersions sets extra.transactionVersions on an entry built
+// in code (a server's own offer); nil leaves it absent.
+func (x *Extra) SetTransactionVersions(versions *[]paycore.TxVersion) error {
+	if versions == nil {
+		x.transactionVersions = nil
+		return nil
+	}
+	raw, err := json.Marshal(*versions)
+	if err != nil {
+		return err
+	}
+	x.transactionVersions = raw
+	return nil
 }
 
 type rawAcceptsEntry struct {
@@ -87,6 +148,10 @@ type rawExtra struct {
 	TokenProgram    string `json:"tokenProgram"`
 	Memo            string `json:"memo"`
 	RecentBlockhash string `json:"recentBlockhash"`
+
+	TransactionVersions json.RawMessage `json:"transactionVersions"`
+	Splits              json.RawMessage `json:"splits"`
+	AtaCreationRequired json.RawMessage `json:"ataCreationRequired"`
 }
 
 func (e *AcceptsEntry) UnmarshalJSON(data []byte) error {
@@ -126,6 +191,9 @@ func (e *AcceptsEntry) UnmarshalJSON(data []byte) error {
 	e.Extra.RecentBlockhash = r.Extra.RecentBlockhash
 	e.Extra.TokenProgram = r.Extra.TokenProgram
 	e.Extra.Memo = r.Extra.Memo
+	e.Extra.transactionVersions = r.Extra.TransactionVersions
+	e.Extra.splits = r.Extra.Splits
+	e.Extra.ataCreationRequired = r.Extra.AtaCreationRequired
 	if r.Extra.Decimals != nil {
 		e.Extra.Decimals, e.Extra.DecimalsSet = *r.Extra.Decimals, true
 	} else {
@@ -153,6 +221,8 @@ func (e AcceptsEntry) MarshalJSON() ([]byte, error) {
 		TokenProgram    string `json:"tokenProgram"`
 		Memo            string `json:"memo"`
 		RecentBlockhash string `json:"recentBlockhash,omitempty"`
+
+		TransactionVersions json.RawMessage `json:"transactionVersions,omitempty"`
 	}
 	type wire struct {
 		Protocol          string    `json:"protocol"`
@@ -180,6 +250,8 @@ func (e AcceptsEntry) MarshalJSON() ([]byte, error) {
 			TokenProgram:    e.Extra.TokenProgram,
 			Memo:            e.Extra.Memo,
 			RecentBlockhash: e.Extra.RecentBlockhash,
+
+			TransactionVersions: e.Extra.transactionVersions,
 		},
 	})
 }

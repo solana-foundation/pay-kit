@@ -41,14 +41,14 @@ func (r *recordingTransport) Commit(_ context.Context, directive intents.Meterin
 				Status:     intents.CommitStatusReplayed,
 			}, nil
 		}
-		r.seen[directive.DeliveryID] = payload.Voucher.Data.Cumulative
+		r.seen[directive.DeliveryID] = payload.Voucher.Data.CumulativeAmount
 	}
 	r.commits = append(r.commits, payload)
 	return intents.CommitReceipt{
 		DeliveryID: directive.DeliveryID,
 		SessionID:  directive.SessionID,
 		Amount:     directive.Amount,
-		Cumulative: payload.Voucher.Data.Cumulative,
+		Cumulative: payload.Voucher.Data.CumulativeAmount,
 		Status:     intents.CommitStatusCommitted,
 	}, nil
 }
@@ -337,7 +337,7 @@ func (s statusTransport) Commit(_ context.Context, directive intents.MeteringDir
 		DeliveryID: directive.DeliveryID,
 		SessionID:  directive.SessionID,
 		Amount:     directive.Amount,
-		Cumulative: payload.Voucher.Data.Cumulative,
+		Cumulative: payload.Voucher.Data.CumulativeAmount,
 		Status:     s.status,
 	}, nil
 }
@@ -376,9 +376,9 @@ func TestConsumerDuplicateDeliveryReplayMonotonic(t *testing.T) {
 	}
 	transport.mu.Lock()
 	defer transport.mu.Unlock()
-	if transport.commits[0].Voucher.Data.Cumulative != "10" || transport.commits[1].Voucher.Data.Cumulative != "25" {
+	if transport.commits[0].Voucher.Data.CumulativeAmount != "10" || transport.commits[1].Voucher.Data.CumulativeAmount != "25" {
 		t.Fatalf("cumulative progression: %q %q",
-			transport.commits[0].Voucher.Data.Cumulative, transport.commits[1].Voucher.Data.Cumulative)
+			transport.commits[0].Voucher.Data.CumulativeAmount, transport.commits[1].Voucher.Data.CumulativeAmount)
 	}
 }
 

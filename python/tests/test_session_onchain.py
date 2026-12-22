@@ -15,6 +15,7 @@ from solders.signature import Signature  # type: ignore[import-untyped]
 from solders.transaction import Transaction, VersionedTransaction  # type: ignore[import-untyped]
 
 from solana_pay_kit._paycore.errors import PaymentError
+from solana_pay_kit._paycore.paymentchannels import Distribution, distribution_hash
 from solana_pay_kit._paycore.solana import TOKEN_PROGRAM
 from solana_pay_kit.protocols.mpp._paymentchannels import (
     PROGRAM_ID,
@@ -425,7 +426,7 @@ def _open_config(fixture: _Fixture) -> SessionConfig:
     )
 
 
-def _channel_account(fixture: _Fixture) -> object:
+def _channel_account(fixture: _Fixture, distribution: bytes | None = None) -> object:
     """The confirmed on-chain channel account the fixture's open creates."""
     from types import SimpleNamespace
 
@@ -441,6 +442,7 @@ def _channel_account(fixture: _Fixture) -> object:
         mint=Pubkey.from_string(fixture.payload.mint),
         rent_payer=Pubkey.from_string(fixture.payload.payer),
         open_slot=fixture.payload.open_slot,
+        distribution_hash=distribution or distribution_hash([]),
     )
     return SimpleNamespace(owner=PROGRAM_ID, data=wire)
 
@@ -466,6 +468,28 @@ async def test_open_verifier_keeps_broadcast_error_without_matching_account() ->
     rpc.sent.append(base64.b64decode(fixture.payload.transaction))
     verifier = new_open_tx_verifier(_open_config(fixture), rpc)
     with pytest.raises(RuntimeError, match="already been processed"):
+        await verifier(fixture.payload, _context())
+
+
+async def test_open_verifier_keeps_broadcast_error_over_a_channel_with_another_distribution() -> None:
+    # The client opened this PDA earlier with its own splits; the PDA seeds
+    # omit the distribution, so every other field matches and only the
+    # commitment shows the channel does not pay the configured recipients.
+    fixture = _fixture()
+    other = distribution_hash([Distribution(recipient=Pubkey.from_bytes(bytes([9] * 32)), bps=10_000)])
+    rpc = _MainnetLikeRpc(account=_channel_account(fixture, other), status=_LANDED_CLEAN)
+    rpc.sent.append(base64.b64decode(fixture.payload.transaction))
+    verifier = new_open_tx_verifier(_open_config(fixture), rpc)
+    with pytest.raises(RuntimeError, match="already been processed"):
+        await verifier(fixture.payload, _context())
+
+
+async def test_open_verifier_rejects_another_distribution_after_clean_broadcast() -> None:
+    fixture = _fixture()
+    other = distribution_hash([Distribution(recipient=Pubkey.from_bytes(bytes([9] * 32)), bps=10_000)])
+    rpc = _MainnetLikeRpc(account=_channel_account(fixture, other), status=_LANDED_CLEAN)
+    verifier = new_open_tx_verifier(_open_config(fixture), rpc)
+    with pytest.raises(PaymentError, match="distribution_hash does not match"):
         await verifier(fixture.payload, _context())
 
 

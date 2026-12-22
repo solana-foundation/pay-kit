@@ -255,46 +255,16 @@ TypeScript through the vendored `@x402/svm` 2.28.0 upto facilitator's
 read-only `verify` (pay-kit's `X402Upto.verifyOpen` calls `settle`, which
 broadcasts).
 
-## go-upto-client-expires-beyond-timeout
-
-**Cases:** `interop/x402-upto-basic/go/rust`, `interop/x402-upto-zero-actual/go/rust`
-**SDKs:** go
-
-scheme_upto_svm.md Phase 3 step 7: “Reject when maxTimeoutSeconds or remaining
-expiresAt - now exceeds the facilitator's maxChannelLifetimeSecs, or when
-expiresAt is later than now + maxTimeoutSeconds (plus clock skew).” The Go
-upto client adapter passes `time.Now().Add(time.Hour)` as `expiresAt`
-(`harness/go-client/main.go:168`) whatever the challenge's
-`maxTimeoutSeconds` (300 in the scenario), so the Rust server refuses it
-with `invalid_upto_svm_payload_expires_at_mismatch`. The Python, Swift and
-Kotlin adapters use `now + maxTimeoutSeconds`.
-
-## go-upto-server-memo-suffix-refused
-
-**Case:** `interop/x402-upto-basic/rust/go`
-**SDKs:** go
-
-The acceptance policy allows “An optional suffix of at most four
-instructions, each invoking either Lighthouse ... or SPL Memo”, and “Clients
-MUST include a Memo instruction containing either the value of extra.memo
-(when present) or a random nonce”. `validateUptoOpenInstruction`
-(`go/protocols/x402/upto.go:795`) requires the open to be the only
-instruction, so a spec-conforming client open on an unbound route (the Rust
-client's random-nonce Memo) is refused.
-
-
 **SDKs:** typescript
 
 ## txv1-go
 
-**Cases:** the charge and x402 transaction-version vectors listed in `go.toml`
+**Cases:** none remaining
 **SDKs:** go
 
-No transaction-version negotiation: the Go SDK builds version 0 only
-(`go/paycore/solanatx/solanatx.go` `NewV0Transaction`), `DecodeTransaction`
-refuses every prefix but legacy and version 0, and no charge or x402 type
-carries `transactionVersions`. Session wire vectors are unsupported (the Go
-session types are on the superseded draft).
+Resolved: the Go SDK negotiates `transactionVersions` and builds and verifies
+version-1 charge and x402 transactions (`go/paycore/txv1`); its vectors and
+its cross cells for the Swift builds pass.
 
 **Cases:** the charge and x402 transaction-version vectors listed in `python.toml`
 ## txv1-swift
@@ -335,31 +305,32 @@ version 0 only and reads no `transactionVersions`.
 
 **Cases:** `vector/session-v2-*` except `vector/session-v2-server-v1-rejects-hooked-open`
 (rust/crates/conformance/src/cases/session_v2.rs; mpp-specs-v2, payment-channels#102)
-**SDKs:** python (TypeScript fixed in pay-kit#415; Go, Swift and Kotlin declare the inputs unsupported)
+**SDKs:** none failing. TypeScript fixed in pay-kit#415, Python since the
+port below; Go, Swift and Kotlin declare the inputs unsupported.
 
 The V2 channel profile gives hooked channels their own instruction family:
 `openWithHooks` (10) carries the compact hook configuration after the V1 open
 payload and the callback bundle after the 14 V1 accounts; the server
-advertises `channelVersion: 2` and `channelHooks`. The Rust kit and, since
-pay-kit#415, the TypeScript SDK (`packages/mpp/src/shared/channel-hooks.ts`)
-implement it. The Python SDK:
+advertises `channelVersion: 2` and `channelHooks`. The Rust kit
+(`core/payment_channel/v2.rs`), the TypeScript SDK
+(`packages/mpp/src/shared/channel-hooks.ts`) and the Python SDK
+(`solana_pay_kit/_paycore/channel_hooks.py`) implement it.
 
-- drops `channelVersion` and `channelHooks` from the session wire types, so the
-  frozen V2 request diverges and the malformed-descriptor rejects are accepted;
-- builds a V1 `open` (discriminator 1, 14 accounts) for a V2 challenge instead
-  of refusing or building the hooked open, including for a challenge whose
-  hooks come without a version or whose version is unknown;
-- pins the V1 open layout in the server, so a hooked open is refused as an
-  unexpected instruction and a plain V1 open is accepted where the V2 server
-  must refuse it.
+Python previously dropped `channelVersion` and `channelHooks` from the session
+wire types, built a V1 `open` for a V2 challenge (including for hooks without a
+version or an unknown version), and pinned the V1 open layout in the server.
+It now parses both fields strictly, resolves program, ABI version, hook policy
+and network as one tuple before signing or advertising, builds
+`openWithHooks`, and rebuilds the hooked open (and `topUpWithHooks`,
+`distributeWithHooks`) from the server's own policy; the confirmed V2 account's
+hook commitment must match. `vector/session-v2-server-v1-rejects-hooked-open`
+passed before: a V1 server refuses discriminator 10 as an unexpected
+instruction.
 
-Fix: regenerate the channel client from the payment-channels#102 IDL, add the
-two method-detail fields, port the V2 builders and account decoder, and make
-the server rebuild `openWithHooks` from its hook policy (the Rust kit's
-`core/payment_channel/v2.rs` and `mpp/server/session.rs` are the reference;
-the TypeScript port in `shared/channel-hooks.ts` shows the same shape in a
-second language). `vector/session-v2-server-v1-rejects-hooked-open` passes
-already: a V1 server refuses discriminator 10 as an unexpected instruction.
+Spec note: the pinned draft's V2 Channel ABI section says "The V2 program uses
+the existing instruction discriminators", while payment-channels#102, the Rust
+kit and these vectors use the hooked discriminators 10-13. The vectors follow
+the program.
 
 ## Resolved on 2026-10-20
 
@@ -717,15 +688,16 @@ record this gap. Rust, Python and the refreshed TypeScript dependency pass.
 `scheme_exact_svm.md` §5.1 says, "Every split shares the top-level asset;
 a split MUST NOT name a different mint." Canonical `@x402/svm` 2.32.0,
 `exact/splits.ts:parsePaymentLegs`, ignores an entry's `asset` field. The
-shared `x402-split-build-other-mint-reject` case accepts in TypeScript and
-rejects in Rust and Python. The actual TypeScript transaction still uses the
-top-level asset, but it signs terms it should refuse.
+shared `x402-split-build-other-mint-reject` case rejects in Rust, Python and
+TypeScript. pay-kit's TypeScript client no longer relies on the package for
+this check: its own exact scheme (`src/client/x402-exact-svm.ts`) refuses a
+split naming another asset before any RPC work or signing.
 
 
 ## exact-split-sdk-gaps
 
 The exact split corpus implements canonical `scheme_exact_svm.md` §5.
-Rust and Python build and verify these payment legs. Go, Swift, Ruby, PHP and
+Rust, Python and Go build and verify these payment legs. Swift, Ruby, PHP and
 Lua predate the extension. Their new case results record the precise gaps:
 clients ignore split terms, and sponsors do not enforce the split layout or
 its explicit ATA-rent capability. These gaps stay visible in their individual
@@ -737,7 +709,7 @@ The exact client must not accept recipient ATA rent outside the wallet's
 quoted token spend. Section 5.4 states, "Client-funded ATA creation is not
 part of this extension." Naming the payment wallet as `extra.feePayer`
 does not authorize extra SOL rent. Rust, Python and TypeScript decline such
-requests before signing. Go and Swift still sign them. Both primary and
+requests before signing, and so does Go. Swift still signs them. Both primary and
 split recipient flags are covered by shared rejection cases.
 
 ## exact-prefunded-ata
@@ -746,15 +718,41 @@ Section 5.4 requires creation for a marked recipient unless the client has
 confirmed its ATA exists. A prefunded System Program account at the derived
 address is not an initialized token account. Rust and Python inspect the
 account program, base state, mint and recipient before omitting creation.
-The shared initialized-account control passes in TypeScript, Go and Swift,
-but their prefunded-account case omits the required creation. Canonical
-`@x402/svm` 2.32.0 checks only non-null account existence; Go and Swift ignore
-the primary creation flag. Their exact failing case remains explicit.
+TypeScript does the same in pay-kit's own exact scheme, since canonical
+`@x402/svm` 2.33.0 (`exact/client/scheme.ts`, `accountExists`) checks only
+non-null account existence. Go now does the same, so its prefunded build
+carries the creation and every server judges it as Rust does. The shared
+initialized-account control passes in Swift, but its prefunded-account case
+omits the required creation: it ignores the primary creation flag. Its exact
+failing case remains explicit.
 
 Cross-verification also records the static-adapter boundary. A failed build
 judgment expects rejection, but the prefunded account's missing creation
 is caught by token-program execution, not static transfer matching. All
 offline verifiers accept those otherwise matching transfers. These cells
 record missing simulation coverage, not an extra static-check requirement
-on sponsors. Go, Ruby, PHP and Lua additionally reject valid Rust/Python
-builds because they do not support the authorized creation instruction.
+on sponsors. Ruby, PHP and Lua additionally reject valid Rust, Python
+and TypeScript builds because they do not support the authorized creation
+instruction.
+
+## batch-voucher-weak-points
+
+Batch-settlement vouchers are redeemed through the Solana Ed25519 precompile,
+which verifies strictly (RULINGS B4). A verifier that checks the signature
+cofactorlessly accepts a voucher whose `R` is the identity point (signed by
+the real authorizer, `S = k * a`) and any signature under a small-order
+`payerAuthorizer`; the server serves the request and the claim later fails,
+so the payer spends its deposit on vouchers that can never be claimed.
+
+Rust (`verify_strict`) and Python already refused both. Go's batch verifier
+used `solana.Signature.Verify`; it now shares the MPP session server's strict
+point check from `paycore/paymentchannels.VerifyVoucherSignature`.
+TypeScript runs the canonical `@x402/svm` 2.33.0, whose
+`payment-channels/voucher.ts` `verifyEd25519Signature` calls
+`crypto.subtle.verify("Ed25519", ...)` and accepts both forgeries
+(`batch-verify-voucher-identity-r-reject`,
+`batch-verify-voucher-small-order-authorizer-reject`). Fix upstream: reject a
+small-order or noncanonical key and `R` before verifying (as pay-kit's
+`packages/mpp/src/shared/voucher.ts` does with noble), then re-vendor the
+tarball.
+

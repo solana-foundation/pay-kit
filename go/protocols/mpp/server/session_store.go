@@ -17,6 +17,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
 // PendingDelivery is one delivery the server has reserved against a channel
@@ -52,14 +54,22 @@ type CommittedDelivery struct {
 	VoucherSignature string `json:"voucherSignature"`
 }
 
+// ProcessedUse is the cached result of one operator-signed use request.
+type ProcessedUse struct {
+	ChallengeID      string `json:"challengeId"`
+	IdempotencyKey   string `json:"idempotencyKey"`
+	Cumulative       uint64 `json:"cumulative"`
+	VoucherSignature string `json:"voucherSignature"`
+	// Amount is the request's charged total; nil on records written before
+	// it was kept, which never match a metered retry.
+	Amount *uint64 `json:"amount,omitempty"`
+}
+
 // ChannelState is the persisted state of a single payment channel from the
 // server's point of view. The JSON tags are the shared snake_case wire
 // names, so durable stores can interoperate across the language SDKs.
 type ChannelState struct {
 	// ChannelID is the on-chain channel address (base58).
-	//
-	// Push sessions: the payment-channel address.
-	// Pull sessions: the FixedDelegation PDA address.
 	ChannelID string `json:"channel_id"`
 
 	// AuthorizedSigner is the public key authorized to sign vouchers for this
@@ -70,11 +80,50 @@ type ChannelState struct {
 	// (base units).
 	Deposit uint64 `json:"deposit"`
 
-	// OpenSlot is the slot recorded in the channel open args (push sessions).
-	// It is a channel PDA seed, so it is persisted to re-derive the address
-	// and to drive the post-distribute reclaim. Zero for pull sessions and
-	// for opens that never carried it.
+	// OpenSlot is the slot recorded in the channel open args. It is a
+	// channel PDA seed, so it is persisted to re-derive the address and to
+	// drive the post-distribute reclaim.
 	OpenSlot uint64 `json:"open_slot"`
+
+	// Payer is the channel payer (open account 0): the deposit funder and
+	// the distribute refund destination the program pins to channel.payer.
+	Payer string `json:"payer"`
+
+	// RentPayer funded the channel rent at open: the sponsor when the
+	// server pays fees, else the payer.
+	RentPayer string `json:"rent_payer"`
+
+	// OpeningChallengeID is the challenge the open credential echoed. With
+	// Authentication it binds an operator-signed channel to its proof.
+	OpeningChallengeID string `json:"opening_challenge_id"`
+
+	// Authentication is the reusable payer proof bound at open
+	// (operator-signed channels only).
+	Authentication *intents.SessionAuthentication `json:"authentication"`
+
+	// VoucherSigner is who signs this channel's vouchers.
+	VoucherSigner intents.SessionVoucherSigner `json:"voucher_signer"`
+
+	// IdleTimeoutSeconds is the negotiated inactivity threshold.
+	IdleTimeoutSeconds *uint32 `json:"idle_timeout_seconds"`
+
+	// LastActivityAtMs is the Unix time (milliseconds) of the last accepted
+	// voucher, use, commit or top-up.
+	LastActivityAtMs int64 `json:"last_activity_at"`
+
+	// SpentAmount is what the server has charged against the channel.
+	SpentAmount uint64 `json:"spent_amount"`
+
+	// SettledOnChain is the cumulative amount already settled on-chain.
+	SettledOnChain uint64 `json:"settled_on_chain"`
+
+	// ProcessedUses records recent operator-signed use requests for
+	// idempotent replay, bounded by MaxProcessedUses.
+	ProcessedUses []ProcessedUse `json:"processed_uses"`
+
+	// ProcessedTopUpSignatures are the top-up transactions already credited
+	// to Deposit, so a resubmitted top-up credits exactly once.
+	ProcessedTopUpSignatures []string `json:"processed_topup_signatures"`
 
 	// Cumulative is the highest cumulative amount accepted by the server (the
 	// settled watermark).
@@ -106,10 +155,6 @@ type ChannelState struct {
 	// this server drives on-chain settlement. Serialized with omitempty so a
 	// channel state without a settlement round-trips cleanly.
 	SettledSignature *string `json:"settled_signature,omitempty"`
-
-	// Operator is the client wallet pubkey (base58) for pull-mode sessions;
-	// nil for push sessions.
-	Operator *string `json:"operator"`
 
 	// NextDeliverySequence is the next server-side metered delivery sequence.
 	NextDeliverySequence uint64 `json:"next_delivery_sequence"`
@@ -172,9 +217,19 @@ func (s ChannelState) clone() ChannelState {
 		v := *s.SettledSignature
 		out.SettledSignature = &v
 	}
-	if s.Operator != nil {
-		v := *s.Operator
-		out.Operator = &v
+	if s.Authentication != nil {
+		v := *s.Authentication
+		out.Authentication = &v
+	}
+	if s.IdleTimeoutSeconds != nil {
+		v := *s.IdleTimeoutSeconds
+		out.IdleTimeoutSeconds = &v
+	}
+	if s.ProcessedUses != nil {
+		out.ProcessedUses = append([]ProcessedUse(nil), s.ProcessedUses...)
+	}
+	if s.ProcessedTopUpSignatures != nil {
+		out.ProcessedTopUpSignatures = append([]string(nil), s.ProcessedTopUpSignatures...)
 	}
 	if s.PendingDeliveries != nil {
 		out.PendingDeliveries = append([]PendingDelivery(nil), s.PendingDeliveries...)

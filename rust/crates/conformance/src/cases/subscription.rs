@@ -1531,6 +1531,14 @@ crate::registry! {
     )
     .requirements(&[R_DESTINATION_SCOPING, R_SCOPE])
     .build();
+    subscription_verify_receiver_in_lookup_table_reject => tx_reject(
+        "subscription-verify-receiver-in-lookup-table-reject",
+        "The accept case with transfer_subscription's receiver ATA loaded from an address lookup table: the server cannot see the account it must scope without trusting chain state, so it refuses the envelope before co-signing (RULINGS SUB5). Pairs with subscription-verify-activation.",
+        scope_spec("uses a receiver ATA whose token-account owner equals `recipient`;"),
+        TxEdit::ReceiverInLookupTable,
+    )
+    .requirements(&[R_SCOPE])
+    .build();
     subscription_verify_missing_subscribe_reject => tx_reject(
         "subscription-verify-missing-subscribe-reject",
         "subscribe removed: a transfer without the delegation it should create.",

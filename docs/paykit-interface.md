@@ -165,7 +165,11 @@ that single shape.
 **Fee/protocol interaction is a rule, not a surprise:** a gate with fees and an
 explicit `accept` including x402 fails at boot
 (`ProtocolIncompatibleError`); a gate with fees and inherited `accept`
-silently narrows to MPP. Same rule, every SDK.
+silently narrows to MPP. Same rule, every SDK. The dispatcher picks the
+verifying adapter from that same narrowed list (`accepts?(protocol)`), never
+from the raw `accept`, so a client that ignores the challenge and sends an x402
+credential to a fee gate is answered with a 402, not verified as a single
+transfer to `pay_to` (harness RULINGS X4).
 
 ### Errors
 
@@ -256,6 +260,14 @@ resp.payment                                # Payment receipt, same noun as serv
 Python's current `x402_async_client(signer, rpc)` is protocol-named and
 x402-only; it becomes `pay_kit.client(...)` with protocol selection driven by
 the server's `accepts[]`, preferring the first entry the client can satisfy.
+
+When a server offers both protocols, a client that accepts both pays over
+x402. Its own `accept` list is ordered the same way as the server's, with
+`[x402, mpp]` as the default, and a caller who wants MPP first lists it first
+(Kotlin: `preference(ProtocolPreference.MPP_FIRST)`). When it moves to the
+next protocol, and what it reports when none can pay, is ruled once in
+[RULINGS PAY1](../harness/expectations/RULINGS.md).
+
 The protocol-level builders (`parse_challenge`, `build_payment_header`,
 `build_credential_header`) remain available under `protocols/` for power users.
 
@@ -293,7 +305,6 @@ conformant.
   functions over the request attribute) so non-middleware code paths exist,
   matching Ruby and Python.
 - Add `Config::fromEnv()`.
-- Add `accepts(Protocol $p): bool` on `Gate`.
 - Add `payer` to `Payment`.
 - Simplify `MppConfig::resolveExpiresIn` (plain int + dedicated
   `EXPIRES_NEVER = 0` constant).

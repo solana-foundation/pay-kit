@@ -24,16 +24,13 @@ package server
 // accept decision consistent with what the program will accept at settle time.
 
 import (
-	"bytes"
-	"crypto/ed25519"
 	"fmt"
 	"math"
-	"strconv"
 	"time"
 
-	"filippo.io/edwards25519"
 	solana "github.com/gagliardetto/solana-go"
 
+	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
 
@@ -166,10 +163,10 @@ func VerifyVoucherForChannel(args VerifyVoucherArgs) VoucherVerifyResult {
 	}
 
 	// 1. Parse new cumulative from the payload.
-	newCumulative, err := strconv.ParseUint(signed.Data.Cumulative, 10, 64)
+	newCumulative, err := signed.Data.CumulativeBaseUnits()
 	if err != nil {
 		return voucherReject(VoucherRejectInvalidCumulative,
-			fmt.Sprintf("invalid cumulative in voucher: %s", signed.Data.Cumulative))
+			fmt.Sprintf("invalid cumulative in voucher: %s", signed.Data.CumulativeAmount))
 	}
 
 	// 2. Channel must not be sealed.
@@ -192,7 +189,7 @@ func VerifyVoucherForChannel(args VerifyVoucherArgs) VoucherVerifyResult {
 		if err := verifyVoucherSignatureBytes(signed, state.AuthorizedSigner); err != nil {
 			return voucherReject(VoucherRejectInvalidSignature, err.Error())
 		}
-		if rejection := voucherExpiryRejection(signed.Data.ExpiresAt, voucherNow(args.NowSeconds), args.SettlementWindowSeconds); rejection != nil {
+		if rejection := voucherExpiryRejection(signed.Data.ExpiresAtOrZero(), voucherNow(args.NowSeconds), args.SettlementWindowSeconds); rejection != nil {
 			return *rejection
 		}
 		return VoucherVerifyResult{Status: VoucherVerifyReplayed, NewCumulative: newCumulative}
@@ -223,14 +220,14 @@ func VerifyVoucherForChannel(args VerifyVoucherArgs) VoucherVerifyResult {
 	}
 
 	// 9. Expiry. The caller may override NowSeconds for deterministic tests.
-	if rejection := voucherExpiryRejection(signed.Data.ExpiresAt, voucherNow(args.NowSeconds), args.SettlementWindowSeconds); rejection != nil {
+	if rejection := voucherExpiryRejection(signed.Data.ExpiresAtOrZero(), voucherNow(args.NowSeconds), args.SettlementWindowSeconds); rejection != nil {
 		return *rejection
 	}
 
 	return VoucherVerifyResult{
 		Status:        VoucherVerifyAccepted,
 		NewCumulative: newCumulative,
-		NewExpiresAt:  signed.Data.ExpiresAt,
+		NewExpiresAt:  signed.Data.ExpiresAtOrZero(),
 		NewSignature:  signed.Signature,
 	}
 }
@@ -286,6 +283,11 @@ func voucherNow(override *int64) int64 {
 // canonical 50-byte voucher payload against the authorized signer (both
 // base58). The expiry check is not included; callers order it explicitly.
 func verifyVoucherSignatureBytes(signed intents.SignedVoucher, authorizedSigner string) error {
+	// The wire names its signer; it must be the channel's authorized signer
+	// or the claim is forged, whatever the signature verifies against.
+	if signed.Signer != authorizedSigner {
+		return fmt.Errorf("voucher signer does not match the channel authorized signer")
+	}
 	message, err := signed.Data.MessageBytes()
 	if err != nil {
 		return err
@@ -298,11 +300,8 @@ func verifyVoucherSignatureBytes(signed intents.SignedVoucher, authorizedSigner 
 	if err != nil {
 		return fmt.Errorf("invalid authorized signer: %w", err)
 	}
-	if !voucherPointIsStrict(pubkey.Bytes()) || !voucherPointIsStrict(signature[:32]) {
-		return fmt.Errorf("voucher signature contains an invalid or small-order point")
-	}
-	if !ed25519.Verify(ed25519.PublicKey(pubkey.Bytes()), message, signature[:]) {
-		return fmt.Errorf("voucher signature verification failed")
+	if err := paymentchannels.VerifyVoucherSignature(pubkey, message, signature); err != nil {
+		return err
 	}
 	return nil
 }
@@ -317,21 +316,8 @@ func verifyVoucherSignatureBytes(signed intents.SignedVoucher, authorizedSigner 
 // committed or closing voucher can't expire before the async settle lands
 // on-chain — the same guard VerifyVoucherForChannel applies on the voucher path.
 func verifySessionVoucher(signed intents.SignedVoucher, authorizedSigner string, settlementWindowSeconds int64) error {
-	if rejection := voucherExpiryRejection(signed.Data.ExpiresAt, time.Now().Unix(), settlementWindowSeconds); rejection != nil {
+	if rejection := voucherExpiryRejection(signed.Data.ExpiresAtOrZero(), time.Now().Unix(), settlementWindowSeconds); rejection != nil {
 		return fmt.Errorf("%s", rejection.Detail)
 	}
 	return verifyVoucherSignatureBytes(signed, authorizedSigner)
-}
-
-// voucherPointIsStrict rejects noncanonical encodings and small-order points
-// before Go verification, matching the settlement verifier's weak-point guard.
-func voucherPointIsStrict(encoded []byte) bool {
-	point, err := new(edwards25519.Point).SetBytes(encoded)
-	if err != nil {
-		return false
-	}
-	if !bytes.Equal(point.Bytes(), encoded) {
-		return false
-	}
-	return new(edwards25519.Point).MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) == 0
 }

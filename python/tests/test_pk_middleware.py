@@ -18,6 +18,7 @@ from solders.pubkey import Pubkey
 from solana_pay_kit import (
     Gate,
     MppConfig,
+    Operator,
     Payment,
     Price,
     Pricing,
@@ -277,6 +278,30 @@ def test_build_402_fee_gate_omits_x402():
     _headers, body = core.build_402(g, _Req())
     protocols = {a["protocol"] for a in body["accepts"]}
     assert protocols == {"mpp"}
+
+
+def test_build_402_without_a_cosigner_offers_mpp_only():
+    # RULINGS S1: an exact offer needs extra.feePayer, and only that sponsor
+    # can settle it, so a server without a cosigner neither advertises nor
+    # verifies x402.
+    cfg = _cfg()
+    unsponsored = cfg.model_copy(update={"operator": Operator(recipient=cfg.effective_recipient(), signer=None)})
+    assert unsponsored.x402.effective_signer(unsponsored.operator) is None
+    core = PayCore(unsponsored)
+    g = _gate(unsponsored, accept=(Protocol.X402, Protocol.MPP))
+    headers, body = core.build_402(g, _Req())
+    assert {a["protocol"] for a in body["accepts"]} == {"mpp"}
+    assert "payment-required" not in headers
+    assert core.detect_adapter(g, {"payment-signature": "deadbeef"}) is None
+
+    # Positive control: the same config with its cosigner offers both, and
+    # the x402 offer names that cosigner.
+    core = PayCore(cfg)
+    _headers, body = core.build_402(g, _Req())
+    x402 = next(a for a in body["accepts"] if a["protocol"] == "x402")
+    cosigner = cfg.x402.effective_signer(cfg.operator)
+    assert cosigner is not None
+    assert x402["extra"]["feePayer"] == str(cosigner.pubkey)
 
 
 # -- process -----------------------------------------------------------------

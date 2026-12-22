@@ -6,6 +6,7 @@ import com.solana.paykit.protocols.mpp.client.ChargePolicy
 import com.solana.paykit.protocols.mpp.client.MintOwnerResolver
 import com.solana.paykit.protocols.x402.client.exact.ChallengeSelection
 import com.solana.paykit.protocols.x402.client.exact.X402RpcClient
+import java.math.BigInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -45,8 +46,12 @@ import okhttp3.Response
  *
  * Both protocols ride the same client and call surface; only the configured
  * interceptor differs. A client may carry both interceptors (call both
- * [Builder.charge] and [Builder.x402]); on a 402 they run in registration
- * order and the first to recognise the challenge pays.
+ * [Builder.charge] and [Builder.x402], in any order). On a 402 offering both,
+ * it pays over x402 unless [Builder.preference] says
+ * [ProtocolPreference.MPP_FIRST]; the other protocol answers only a 402 the
+ * preferred one finds no supported offer in or cannot build a credential
+ * for. Once a credential was sent, no other interceptor pays that call,
+ * whatever it gets back.
  */
 class PayKitClient internal constructor(
     private val okHttp: OkHttpClient,
@@ -122,7 +127,15 @@ class PayKitClient internal constructor(
     class Builder {
         private var signer: SolanaSigner? = null
         private var baseOkHttp: OkHttpClient = OkHttpClient()
-        private val interceptors = mutableListOf<PaymentInterceptor>()
+        private val chargeInterceptors = mutableListOf<
+            (ChargeInterceptor.MissingChallenge, PaymentInterceptor.BuildFailure, BigInteger?) -> ChargeInterceptor,
+            >()
+        private val x402Interceptors =
+            mutableListOf<(PaymentInterceptor.BuildFailure, BigInteger?) -> X402Interceptor>()
+
+        /** Every per-payment cap a caller set, on any protocol. */
+        private val caps = mutableListOf<BigInteger>()
+        private var preference = ProtocolPreference.X402_FIRST
 
         /** Sets the Solana signer used to sign payment transactions. Required. */
         fun signer(signer: SolanaSigner): Builder = apply { this.signer = signer }
@@ -147,7 +160,8 @@ class PayKitClient internal constructor(
          * @param policy auto-pay signing policy (audit #10, #26). The
          *   expired-challenge refusal always applies; [policy] adds the opt-in
          *   max-amount, expected-network, and unknown-Token-2022 gates. Defaults
-         *   to no extra constraints.
+         *   to no extra constraints. Its max amount caps every protocol the
+         *   client pays, x402 included (see [build]).
          */
         fun charge(
             blockhashProvider: BlockhashProvider,
@@ -156,16 +170,20 @@ class PayKitClient internal constructor(
             mintOwnerResolver: MintOwnerResolver? = null,
             policy: ChargePolicy = ChargePolicy.NONE,
         ): Builder = apply {
-            interceptors.add(
+            val signer = requireSigner()
+            policy.maxAmountBaseUnits?.let { caps.add(it) }
+            chargeInterceptors.add { missingChallenge, buildFailure, cap ->
                 ChargeInterceptor(
-                    signer = requireSigner(),
+                    signer = signer,
                     blockhashProvider = blockhashProvider,
                     computeUnitLimit = computeUnitLimit,
                     computeUnitPrice = computeUnitPrice,
                     mintOwnerResolver = mintOwnerResolver,
-                    policy = policy,
-                ),
-            )
+                    policy = policy.copy(maxAmountBaseUnits = cap),
+                    missingChallenge = missingChallenge,
+                    buildFailure = buildFailure,
+                )
+            }
         }
 
         /**
@@ -174,18 +192,26 @@ class PayKitClient internal constructor(
          * @param rpcBlockhashProvider supplies a recent blockhash when the
          *   offer omits ``extra.recentBlockhash``.
          * @param selection currency / network preferences for picking an offer.
+         * @param maxAmountBaseUnits largest offer ``amount`` (base units) the
+         *   client signs without review; equal is allowed. Caps every
+         *   protocol the client pays (see [build]). ``null`` sets no cap here.
          */
         fun x402(
             rpcBlockhashProvider: () -> ByteArray,
             selection: ChallengeSelection = ChallengeSelection(),
+            maxAmountBaseUnits: BigInteger? = null,
         ): Builder = apply {
-            interceptors.add(
+            val signer = requireSigner()
+            maxAmountBaseUnits?.let { caps.add(it) }
+            x402Interceptors.add { buildFailure, cap ->
                 X402Interceptor(
-                    signer = requireSigner(),
+                    signer = signer,
                     rpcBlockhashProvider = rpcBlockhashProvider,
                     selection = selection,
-                ),
-            )
+                    maxAmountBaseUnits = cap,
+                    buildFailure = buildFailure,
+                )
+            }
         }
 
         /**
@@ -197,27 +223,76 @@ class PayKitClient internal constructor(
          *   defaults to mainnet; pass ``"devnet"`` for Surfpool/devnet).
          * @param currencies priority-ordered currencies to pay in, or ``null``
          *   for cheapest-offer selection.
+         * @param maxAmountBaseUnits per-payment cap, as in the other [x402].
          */
         fun x402(
             rpc: String,
             network: String? = null,
             currencies: List<String>? = null,
+            maxAmountBaseUnits: BigInteger? = null,
         ): Builder {
             val rpcClient = X402RpcClient(rpc)
             return x402(
                 rpcBlockhashProvider = { rpcClient.fetchRecentBlockhash() },
                 selection = ChallengeSelection(network = network, currencies = currencies),
+                maxAmountBaseUnits = maxAmountBaseUnits,
             )
         }
 
-        /** Builds the configured [PayKitClient]. */
+        /**
+         * Sets which protocol pays when a 402 offers both and both [charge]
+         * and [x402] are configured. Defaults to [ProtocolPreference.X402_FIRST];
+         * registration order never decides.
+         */
+        fun preference(preference: ProtocolPreference): Builder = apply { this.preference = preference }
+
+        /**
+         * Builds the configured [PayKitClient].
+         *
+         * The smallest per-payment cap set on any protocol
+         * ([ChargePolicy.maxAmountBaseUnits] or the x402 ``maxAmountBaseUnits``)
+         * caps every protocol, in the offer's base units, so a cap passed to
+         * [charge] also bounds what [x402] signs whatever the call order.
+         */
         fun build(): PayKitClient {
             requireSigner()
-            require(interceptors.isNotEmpty()) {
+            require(chargeInterceptors.isNotEmpty() || x402Interceptors.isNotEmpty()) {
                 "configure at least one protocol via charge(...) or x402(...)"
             }
+            // A preferred charge interceptor sits inside the x402 one, so it
+            // must hand on a 402 it has no challenge in rather than throw.
+            val missingChallenge = when {
+                preference == ProtocolPreference.MPP_FIRST && x402Interceptors.isNotEmpty() ->
+                    ChargeInterceptor.MissingChallenge.DECLINE
+                else -> ChargeInterceptor.MissingChallenge.REJECT
+            }
+            // x402 answers first by default whatever the call order, so a cap
+            // set on one protocol must bind the other too: the smallest cap
+            // set anywhere caps every payment the client signs.
+            val cap = caps.minOrNull()
+            val charges = chargeInterceptors.map { factory ->
+                { buildFailure: PaymentInterceptor.BuildFailure -> factory(missingChallenge, buildFailure, cap) }
+            }
+            val x402s = x402Interceptors.map { factory ->
+                { buildFailure: PaymentInterceptor.BuildFailure -> factory(buildFailure, cap) }
+            }
+            // OkHttp hands a response to the last added interceptor first, so
+            // the preferred protocol is added last.
+            val factories: List<(PaymentInterceptor.BuildFailure) -> PaymentInterceptor> = when (preference) {
+                ProtocolPreference.X402_FIRST -> charges + x402s
+                ProtocolPreference.MPP_FIRST -> x402s + charges
+            }
+            // The first added sees the 402 last: only its build failure has no
+            // later protocol to fall back to, so it propagates. Every inner one
+            // declines, nothing having been sent (RULINGS PAY1).
+            val ordered = factories.mapIndexed { index, factory ->
+                factory(
+                    if (index == 0) PaymentInterceptor.BuildFailure.PROPAGATE else PaymentInterceptor.BuildFailure.DECLINE,
+                )
+            }
+            check(ordered.size == chargeInterceptors.size + x402Interceptors.size)
             val builder = baseOkHttp.newBuilder()
-            for (interceptor in interceptors) {
+            for (interceptor in ordered) {
                 builder.addInterceptor(interceptor)
             }
             return PayKitClient(builder.build())

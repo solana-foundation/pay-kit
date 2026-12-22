@@ -320,7 +320,7 @@ func TestVerifyExactTransactionAcceptsLighthouseInstruction(t *testing.T) {
 		makeComputeBudgetIx(2, []byte{200, 0, 0, 0}),
 		makeComputeBudgetIx(3, []byte{0, 0, 0, 0, 0, 0, 0, 0}),
 		makeTransferCheckedIx(src, mint, dest, authority, 1000, solana.TokenProgramID),
-		solana.NewInstruction(lighthouse, nil, nil),
+		solana.NewInstruction(lighthouse, nil, []byte{2}),
 	}, feePayer)
 
 	if err := VerifyExactTransaction(tx, validTransferReq(feePayer, mint, payTo, 1000)); err != nil {

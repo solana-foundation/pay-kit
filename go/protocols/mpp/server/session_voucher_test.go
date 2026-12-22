@@ -42,16 +42,19 @@ func (s testVoucherSigner) Address() string {
 func (s testVoucherSigner) SignVoucher(t *testing.T, channelID string, cumulative uint64, expiresAt int64) intents.SignedVoucher {
 	t.Helper()
 	data := intents.VoucherData{
-		ChannelID:  channelID,
-		Cumulative: strconv.FormatUint(cumulative, 10),
-		ExpiresAt:  expiresAt,
+		ChannelID:        channelID,
+		CumulativeAmount: strconv.FormatUint(cumulative, 10),
+		ExpiresAt:        &expiresAt,
 	}
 	message, err := data.MessageBytes()
 	if err != nil {
 		t.Fatalf("voucher message bytes: %v", err)
 	}
 	signature := ed25519.Sign(s.priv, message)
-	return intents.SignedVoucher{Data: data, Signature: solana.SignatureFromBytes(signature).String()}
+	return intents.SignedVoucher{
+		Data: data, Signer: s.Address(), Signature: solana.SignatureFromBytes(signature).String(),
+		SignatureType: intents.VoucherSignatureEd25519,
+	}
 }
 
 func farFuture() int64 {
@@ -260,9 +263,9 @@ func TestVerifyVoucherForChannelInvalidCumulativeRejected(t *testing.T) {
 	// parse before the signature check.
 	tampered := intents.SignedVoucher{
 		Data: intents.VoucherData{
-			ChannelID:  real.Data.ChannelID,
-			Cumulative: "not-a-number",
-			ExpiresAt:  real.Data.ExpiresAt,
+			ChannelID:        real.Data.ChannelID,
+			CumulativeAmount: "not-a-number",
+			ExpiresAt:        real.Data.ExpiresAt,
 		},
 		Signature: real.Signature,
 	}
@@ -509,7 +512,7 @@ func TestVerifyVoucherForChannelOrderingParseBeatsSealed(t *testing.T) {
 	state := voucherTestState(signer.Address())
 	state.Sealed = true
 	voucher := intents.SignedVoucher{
-		Data:      intents.VoucherData{ChannelID: state.ChannelID, Cumulative: "bogus", ExpiresAt: farFuture()},
+		Data:      intents.VoucherData{ChannelID: state.ChannelID, CumulativeAmount: "bogus", ExpiresAt: ptrInt64(farFuture())},
 		Signature: "sig",
 	}
 
@@ -586,17 +589,4 @@ func TestVerifyVoucherForChannelOrderingSignatureBeatsExpiry(t *testing.T) {
 	}
 }
 
-func TestVoucherStrictPoints(t *testing.T) {
-	identity := make([]byte, 32)
-	identity[0] = 1
-	if voucherPointIsStrict(identity) {
-		t.Fatal("accepted identity")
-	}
-	if voucherPointIsStrict(make([]byte, 32)) {
-		t.Fatal("accepted order-four point")
-	}
-	signer := newTestVoucherSigner(t)
-	if !voucherPointIsStrict(signer.pub) {
-		t.Fatal("rejected ordinary public key")
-	}
-}
+func ptrInt64(value int64) *int64 { return &value }

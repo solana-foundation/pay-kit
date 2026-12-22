@@ -1031,8 +1031,11 @@ pub mod fx {
     use std::sync::Arc;
 
     use base64::Engine;
+    use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+    use curve25519_dalek::scalar::{clamp_integer, Scalar};
     use ed25519_dalek::Signer as _;
     use serde_json::{json, Value};
+    use sha2::{Digest, Sha512};
     use solana_hash::Hash;
     use solana_instruction::{AccountMeta, Instruction};
     use solana_message::{v1, VersionedMessage};
@@ -1065,6 +1068,8 @@ pub mod fx {
     pub const STRANGER_SEED: [u8; 32] = [21; 32];
     /// A resource-operator key for server-mode offers, seed `[23; 32]`.
     pub const OPERATOR_SEED: [u8; 32] = [23; 32];
+    /// A client-mode payerAuthorizer distinct from the payer, seed `[27; 32]`.
+    pub const DELEGATE_SEED: [u8; 32] = [27; 32];
     pub const LIGHTHOUSE: &str = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
 
     pub fn addr(seed: [u8; 32]) -> String {
@@ -1188,6 +1193,81 @@ pub mod fx {
     pub fn sign_voucher(channel: &str, cumulative: u64, expires_at: i64, seed: [u8; 32]) -> String {
         let message = pc::voucher_message_bytes(&pubkey(channel), cumulative, expires_at).unwrap();
         bs58::encode(keys::signing_key(seed).sign(&message).to_bytes()).into_string()
+    }
+
+    /// The Ed25519 identity point, encoded: a small-order key (order 1).
+    pub const IDENTITY_POINT: [u8; 32] = {
+        let mut point = [0u8; 32];
+        point[0] = 1;
+        point
+    };
+
+    /// A key whose voucher signatures only a cofactorless verifier accepts:
+    /// the identity point, which `verify_strict` and the Ed25519 precompile
+    /// refuse as a small-order key.
+    pub fn small_order_authorizer() -> String {
+        bs58::encode(IDENTITY_POINT).into_string()
+    }
+
+    /// `k = SHA-512(R || A || M) mod l`, the RFC 8032 challenge scalar.
+    fn challenge(r: &[u8; 32], key: &[u8; 32], message: &[u8]) -> Scalar {
+        let mut hasher = Sha512::new();
+        hasher.update(r);
+        hasher.update(key);
+        hasher.update(message);
+        Scalar::from_hash(hasher)
+    }
+
+    /// A voucher signature by `seed` whose `R` is the identity point:
+    /// `S = k * a`, so `[S]B == R + [k]A` holds and a cofactorless verifier
+    /// accepts it, while `verify_strict` and the Ed25519 precompile refuse a
+    /// small-order `R`. A server that accepts it serves vouchers it can
+    /// never claim.
+    pub fn sign_voucher_identity_r(
+        channel: &str,
+        cumulative: u64,
+        expires_at: i64,
+        seed: [u8; 32],
+    ) -> String {
+        let message = pc::voucher_message_bytes(&pubkey(channel), cumulative, expires_at).unwrap();
+        let key = keys::signing_key(seed).verifying_key().to_bytes();
+        let expanded: [u8; 64] = Sha512::digest(seed).into();
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&expanded[..32]);
+        let a = Scalar::from_bytes_mod_order(clamp_integer(secret));
+        let s = challenge(&IDENTITY_POINT, &key, &message) * a;
+        let mut signature = [0u8; 64];
+        signature[..32].copy_from_slice(&IDENTITY_POINT);
+        signature[32..].copy_from_slice(s.as_bytes());
+        assert_eq!(
+            EdwardsPoint::mul_base(&s),
+            challenge(&IDENTITY_POINT, &key, &message) * pubkey_point(&key),
+            "identity-R forgery must satisfy the cofactorless equation"
+        );
+        bs58::encode(signature).into_string()
+    }
+
+    /// A voucher signature that verifies cofactorlessly under
+    /// [`small_order_authorizer`] for any message: with `A` the identity,
+    /// `[S]B == R + [k]A` reduces to `R == [S]B`.
+    pub fn sign_voucher_small_order_key(channel: &str, cumulative: u64, expires_at: i64) -> String {
+        let message = pc::voucher_message_bytes(&pubkey(channel), cumulative, expires_at).unwrap();
+        let s = Scalar::from_hash(
+            Sha512::new()
+                .chain_update(b"small-order-key")
+                .chain_update(&message),
+        );
+        let r = EdwardsPoint::mul_base(&s).compress().to_bytes();
+        let mut signature = [0u8; 64];
+        signature[..32].copy_from_slice(&r);
+        signature[32..].copy_from_slice(s.as_bytes());
+        bs58::encode(signature).into_string()
+    }
+
+    fn pubkey_point(key: &[u8; 32]) -> EdwardsPoint {
+        CompressedEdwardsY(*key)
+            .decompress()
+            .expect("key is a curve point")
     }
 
     /// A `BatchVoucher` signed by `seed`.

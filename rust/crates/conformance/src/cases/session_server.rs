@@ -37,6 +37,9 @@ const R_DERIVE: &str = "MPP-994af38957";
 const R_DISAGREE: &str = "MPP-c108029161";
 const R_DECODED: &str = "MPP-36fd6945f0";
 const R_BINDING: &str = "MPP-a4620e1d52";
+/// "Implementations MUST NOT treat a fee-payer signature as satisfying payer
+/// or payee authority checks on any authority-gated instruction above."
+const R_FEE_PAYER_NOT_PAYER: &str = "MPP-9b23ef67ae";
 const R_RENT_PAYER: &str = "MPP-25dd4709fe";
 const R_IDX1: &str = "MPP-1289809c4e";
 const R_IDX1_SETTLE: &str = "MPP-eebad15185";
@@ -642,6 +645,40 @@ crate::registry! {
         Recipe::open(server()),
         accept(),
     ).build();
+    // Session `open`: the operator's fee-payer signature must never stand in
+    // for the channel payer's (draft-solana-session-00, Channel Closure).
+    //
+    // A sponsored server co-signs the open as fee payer and rentPayer. If the
+    // client names the operator as the channel payer too, that one signature
+    // also authorizes the deposit out of the operator's own token account: the
+    // client gets session credit the operator funded. Paired with
+    // `session-open-sponsored-accept`, which differs only in the payer key.
+    session_open_sponsor_as_payer_reject => CaseBuilder::new(
+        "session-open-sponsor-as-payer-reject",
+        OPEN,
+        Suite::Session,
+        Intent::Session,
+        Mode::VerifyTransaction,
+        Role::Server,
+        BugType::AuthBypass,
+        spec(
+            DOC,
+            "Channel Closure",
+            "Implementations MUST NOT treat a fee-payer signature as satisfying payer or payee authority checks on any authority-gated instruction above.",
+        ),
+        "feePayer: the client builds the sponsored open with the operator (feePayerKey) as the channel payer as well as fee payer and rentPayer, and signs every slot itself (a client without the operator's key leaves that slot empty). Co-signing it would let the operator's one signature authorize the deposit out of the operator's own token account, so the server refuses before signing. Pair: session-open-sponsored-accept (the client is the channel payer). The open is the kit client's open action for the challenge the server issues; the server runs every check it makes before broadcasting.",
+        Input::Session(Box::new(Recipe::new(
+            Server { sponsored: true, ..Server::default() },
+            Action::Open {
+                build: OpenBuild { payer_seed: OPERATOR_SEED, ..OpenBuild::default() },
+                built_from: None,
+                verify_slot: RECENT_SLOT,
+            },
+        ))),
+        Expect::Reject { code: RejectCode::FeePayerNotAuthority, reason: None },
+    )
+    .requirements(&[R_FEE_PAYER_NOT_PAYER, R_BINDING])
+    .build();
     session_open_sponsored_accept => open_case(
         "session-open-sponsored-accept",
         s("open", "MUST be the operator / fee-payer key already in scope (the same key that co-signs open as fee payer); a single operator signature satisfies both the fee-payer and rentPayer signer roles."),

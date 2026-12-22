@@ -24,6 +24,8 @@
  * The blockhash/slot challenge-binding and distributionSplits-binding legs
  * are covered in `session-open-context.test.ts` — not duplicated here.
  */
+import { createHash } from 'node:crypto';
+
 import {
     address,
     generateKeyPairSigner,
@@ -794,7 +796,12 @@ interface ChannelAccountFacts {
     readonly payee: string;
     readonly payer: string;
     readonly rentPayer: string;
+    /** Defaults to the commitment of an empty distribution (no splits). */
+    readonly distributionHash?: number[];
 }
+
+/** SHA-256 of the empty distribution preimage (u32 LE count 0). */
+const EMPTY_DISTRIBUTION_HASH = Array.from(createHash('sha256').update(new Uint8Array(4)).digest());
 
 /** Base64 account data for a confirmed Channel account with the given facts. */
 function channelAccountData(facts: ChannelAccountFacts): string {
@@ -804,7 +811,7 @@ function channelAccountData(facts: ChannelAccountFacts): string {
         closureStartedAt: 0n,
         deposit: facts.deposit,
         discriminator: 1,
-        distributionHash: new Array<number>(32).fill(0),
+        distributionHash: facts.distributionHash ?? EMPTY_DISTRIBUTION_HASH,
         gracePeriod: 900,
         mint: address(facts.mint),
         openSlot: CHALLENGED_SLOT,
@@ -940,6 +947,120 @@ describe('submitOpenTx confirmation gating', () => {
             rpc: rpc as never,
         });
         expect(result.channelId).toBe(open.channelId);
+        expect(rpc.accountLookups).toEqual([open.channelId]);
+    });
+
+    test('a confirmed channel committing the configured splits is accepted', async () => {
+        // Positive control for the distribution commitment with two splits.
+        // The hash is the program golden shared with Go
+        // (TestSessionDistributionHashMatchesProgramGolden).
+        const splits = [
+            { recipient: '4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi', shareBps: 7500 },
+            { recipient: '8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR', shareBps: 2500 },
+        ];
+        const golden = Array.from(
+            Buffer.from('54c8975587750e8821e93f5d4af607d20d55a58ba1b9a4b49f72a542ed874a3f', 'hex'),
+        );
+        const { payee, payer, request, sessionSigner } = await clientOpenFixture();
+        const challenged = {
+            ...request,
+            methodDetails: { ...request.methodDetails, distributionSplits: splits },
+        } as unknown as SessionRequest;
+        const open = await buildOpenPaymentChannelTransaction({
+            authorizedSigner: sessionSigner.address,
+            request: challenged,
+            salt: 7n,
+            signer: payer,
+        });
+        const openPayload: OpenPayload = {
+            authorizedSigner: sessionSigner.address,
+            channelId: open.channelId,
+            depositAmount: open.deposit,
+            distributionSplits: splits,
+            gracePeriodSeconds: open.gracePeriod,
+            mint: open.mint,
+            openSlot: open.openSlot,
+            payee: open.payee,
+            payer: open.payer,
+            salt: open.salt,
+            transaction: open.transaction,
+        };
+        const expected: VerifyOpenTxExpected = {
+            authorizedSigner: sessionSigner.address,
+            channelProgram: PAYMENT_CHANNELS_PROGRAM_ID.toString(),
+            currency: 'USDC',
+            feePayer: payer.address,
+            network: 'devnet',
+            openSlot: CHALLENGED_SLOT,
+            recentBlockhash: CHALLENGED_BLOCKHASH,
+            recipient: payee.address,
+            rentPayer: payer.address,
+            splits,
+            tokenProgram: TOKEN_PROGRAM,
+        };
+        const rpc = submitRpc(
+            [{ confirmationStatus: 'confirmed', err: null }],
+            channelAccountData({
+                authorizedSigner: sessionSigner.address,
+                deposit: 5_000n,
+                distributionHash: golden,
+                mint: USDC_DEVNET_MINT,
+                payee: open.payee,
+                payer: payer.address,
+                rentPayer: payer.address,
+            }),
+        );
+
+        const result = await submitOpenTx({
+            confirm: { pollIntervalMs: 1, timeoutMs: 2_000 },
+            expected,
+            openPayload,
+            rpc: rpc as never,
+        });
+        expect(result.channelId).toBe(open.channelId);
+    });
+
+    test('a preflight-rejected open over a channel with another distribution keeps the broadcast error', async () => {
+        // The client opened this PDA earlier with its own splits; every other
+        // field matches, so only the distribution commitment tells them apart.
+        const { expected, open, openPayload, payer, sessionSigner } = await verifiedOpenFixture();
+        const otherDistribution = Array.from(
+            createHash('sha256')
+                .update(
+                    Buffer.concat([
+                        Buffer.from([1, 0, 0, 0]),
+                        Buffer.from(new Uint8Array(32).fill(9)),
+                        Buffer.from([0x10, 0x27]),
+                    ]),
+                )
+                .digest(),
+        );
+        const rpc = submitRpc(
+            [{ confirmationStatus: 'confirmed', err: null }],
+            channelAccountData({
+                authorizedSigner: sessionSigner.address,
+                deposit: 5_000n,
+                distributionHash: otherDistribution,
+                mint: USDC_DEVNET_MINT,
+                payee: open.payee,
+                payer: payer.address,
+                rentPayer: payer.address,
+            }),
+        );
+        rpc.sendTransaction = () => ({
+            send: async () => {
+                throw new Error('Transaction simulation failed: Allocate: account already in use');
+            },
+        });
+
+        await expect(
+            submitOpenTx({
+                confirm: { pollIntervalMs: 1, timeoutMs: 2_000 },
+                expected,
+                openPayload,
+                rpc: rpc as never,
+            }),
+        ).rejects.toThrow(/already in use/);
         expect(rpc.accountLookups).toEqual([open.channelId]);
     });
 

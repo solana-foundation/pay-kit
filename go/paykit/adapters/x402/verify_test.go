@@ -18,6 +18,7 @@ import (
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/signer"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/paykit"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	proto "github.com/solana-foundation/pay-kit/go/protocols/x402"
@@ -85,6 +86,7 @@ func newFixture(t *testing.T) fixture {
 			Mint:         mint,
 			TokenProgram: tokenProgram,
 			Amount:       amount,
+			Decimals:     6,
 			FeePayer:     feePayer,
 		},
 	}
@@ -124,7 +126,8 @@ func TestVerifyAcceptsTrailingLighthouse(t *testing.T) {
 	f := newFixture(t)
 	lhIdx := uint16(len(f.keys))
 	f.keys = append(f.keys, solana.MustPublicKeyFromBase58(proto.LighthouseProgram))
-	lh := solana.CompiledInstruction{ProgramIDIndex: lhIdx, Data: []byte{0x01}}
+	// Discriminator 2 is an assertion; only assertions (2 through 17) pass.
+	lh := solana.CompiledInstruction{ProgramIDIndex: lhIdx, Data: []byte{0x02}}
 	// Two Lighthouse instructions (Solflare-style) must also pass.
 	if err := proto.VerifyExactTransaction(f.tx(lh, lh), f.req); err != nil {
 		t.Fatalf("expected trailing Lighthouse instructions to pass, got %v", err)
@@ -191,18 +194,15 @@ func TestVerifyRejectsTooFewInstructions(t *testing.T) {
 	}
 }
 
-func TestVerifyRejectsTooManyInstructions(t *testing.T) {
+// The identity-based layout (scheme_exact_svm.md §3.1) has no instruction
+// count cap: any number of trailing Memo instructions is accepted.
+func TestVerifyAcceptsManyTrailingMemos(t *testing.T) {
 	f := newFixture(t)
 	memoKeyIdx := uint16(len(f.keys))
 	f.keys = append(f.keys, solana.MustPublicKeyFromBase58(paycore.MemoProgram))
 	memo := solana.CompiledInstruction{ProgramIDIndex: memoKeyIdx, Data: []byte("x")}
-	// 3 base + 5 memo = 8 instructions, over the §3.1 cap of 7.
-	if err := proto.VerifyExactTransaction(f.tx(memo, memo, memo, memo, memo), f.req); err == nil {
-		t.Error("expected rejection for >7 instructions")
-	}
-	// 3 base + 4 memo = 7 instructions is the largest static layout.
-	if err := proto.VerifyExactTransaction(f.tx(memo, memo, memo, memo), f.req); err != nil {
-		t.Errorf("7-instruction layout rejected: %v", err)
+	if err := proto.VerifyExactTransaction(f.tx(memo, memo, memo, memo, memo), f.req); err != nil {
+		t.Errorf("8-instruction layout rejected: %v", err)
 	}
 }
 
@@ -503,6 +503,37 @@ func TestVerifyAndSettleAmbiguousSendKeepsTheClaimUntilReconciled(t *testing.T) 
 	}
 }
 
+// A pending payment is reconciled only for the gate it was verified against.
+// Its retry skips the broadcast, so the same bytes presented to a pricier
+// gate once they land must be refused before the pending record is read, and
+// the honest retry still granted (x402 #9: a pending reconcile keyed on the
+// transaction alone settled any requirements).
+func TestVerifyAndSettlePendingPaymentIsNotGrantedOnAnotherGate(t *testing.T) {
+	fake := &fakeRPC{sendErr: context.DeadlineExceeded}
+	a, cheap, tx, _ := settleFixtureParts(t, fake)
+	cheap.Name = "cheap"
+	sig := credentialFor(t, a, cheap, tx)
+	if _, err := a.VerifyAndSettle(&paykit.AdapterRequest{Gate: cheap, PaymentSig: sig}); settleCode(err) != paykit.CodeSettlementInProgress {
+		t.Fatalf("expected settlement_in_progress, got %v", err)
+	}
+	fake.sendErr = nil
+	fake.confirm = rpc.ConfirmationStatusConfirmed
+
+	expensive := &paykit.Gate{Name: "expensive", Amount: paykit.MustParseUSD("100")}
+	replay := credentialFor(t, a, expensive, tx)
+	_, err := a.VerifyAndSettle(&paykit.AdapterRequest{Gate: expensive, PaymentSig: replay})
+	if code := settleCode(err); code != "invalid_exact_svm_payload_amount_mismatch" {
+		t.Fatalf("a pending 0.001 payment must be refused on a 100 gate before reconciliation, got %v", err)
+	}
+
+	if _, err := a.VerifyAndSettle(&paykit.AdapterRequest{Gate: cheap, PaymentSig: sig}); err != nil {
+		t.Fatalf("the honest retry still reconciles, got %v", err)
+	}
+	if fake.sends != 1 {
+		t.Fatalf("a pending settlement is never re-broadcast: sends=%d", fake.sends)
+	}
+}
+
 // A confirmation poll that ends with no status is not proof the transaction
 // never landed.
 func TestVerifyAndSettleConfirmationTimeoutKeepsTheClaim(t *testing.T) {
@@ -590,7 +621,7 @@ func settledSignature(t *testing.T, a *Adapter, sig string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx, err := solanatx.DecodeTransaction(raw)
+	tx, err := txv1.Decode(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +870,7 @@ func TestCosignPassthroughWhenOperatorAbsent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := a.cosign(context.Background(), tx, raw)
+	out, err := a.cosign(context.Background(), mustDecode(t, raw), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -907,4 +938,13 @@ func TestVerifyAndSettleRecordsPendingBeforeSending(t *testing.T) {
 	if _, found, _ := store.Get(context.Background(), pendingSettlementPrefix+settledSignature(t, a, sig)); !found {
 		t.Fatal("an ambiguous send must leave a pending record")
 	}
+}
+
+func mustDecode(t *testing.T, raw []byte) *txv1.Transaction {
+	t.Helper()
+	tx, err := txv1.Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tx
 }

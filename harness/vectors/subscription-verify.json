@@ -2075,6 +2075,67 @@
   },
   {
     "bugType": "auth-bypass",
+    "description": "The accept case with transfer_subscription's receiver ATA loaded from an address lookup table: the server cannot see the account it must scope without trusting chain state, so it refuses the envelope before co-signing (RULINGS SUB5). Pairs with subscription-verify-activation.",
+    "expect": {
+      "outcome": "reject",
+      "rejectCode": "invalid-payload",
+      "rejectReason": "transfer_subscription receiver ATA loaded from an address lookup table"
+    },
+    "id": "subscription-verify-receiver-in-lookup-table-reject",
+    "input": {
+      "nowSeconds": 1900000000,
+      "rpcFixtures": {
+        "accounts": {
+          "HDfdM5VHN3zD94ZUp9J7tsPKGi8kfsoozfBGGbcAgLkY": {
+            "data": "AOpKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsO0Qss5EhV/E6kz0BNCgtAytf/s0Botvxt3kGCN8ALqfqSmxj4pxSCr71UHsTLsX5lUd2rr6+e5JCHuppFEbSLP9NAAAAAAAAAA==",
+            "owner": "De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44"
+          },
+          "HwAK86K8LTVqmactps2Dro8oCqBvJyPwVWiZo4FiT6dK": {
+            "data": "AdVCB9oZSXfc9Grb/sK8LnW1LVqKQhhP7f3AACTw4+ja/QEHAAAAAAAAADtELLORIVfxOpM9ATQoLQMrX/7NAaLb8bd5BgjfAC6ngJaYAAAAAADQAgAAAAAAAADxU2UAAAAAAAAAAAAAAACRoooLdDgVk6TZRpV5IIkmr8itgsiDm3ZENZueuppLOgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "owner": "De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44"
+          }
+        },
+        "mints": {
+          "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+            "decimals": 6,
+            "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+          }
+        },
+        "recentBlockhash": "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N"
+      },
+      "subscriptionAuthorization": "Payment eyJjaGFsbGVuZ2UiOnsiZXhwaXJlcyI6IjIwMzAtMDMtMTdUMTc6NTE6NDBaIiwiaWQiOiJ2Y2pBYmFVcXZYbUl2Q2x4a0o4WExaVy01SVlvQm9YcUFyYmxqLUdoYjhNIiwiaW50ZW50Ijoic3Vic2NyaXB0aW9uIiwibWV0aG9kIjoic29sYW5hIiwicmVhbG0iOiJhcGkuZXhhbXBsZS5jb20iLCJyZXF1ZXN0IjoiZXlKaGJXOTFiblFpT2lJeE1EQXdNREF3TUNJc0ltTjFjbkpsYm1ONUlqb2lOSHBOVFVNNWMzSjBOVkpwTlZneE5FZEJaMWhvWVVocGFUTkhibEJCUlVWU1dWQktaMXBLUkc1alJGVWlMQ0p0WlhSb2IyUkVaWFJoYVd4eklqcDdJbVJsWTJsdFlXeHpJam8yTENKdGFXNTBJam9pTkhwTlRVTTVjM0owTlZKcE5WZ3hORWRCWjFob1lVaHBhVE5IYmxCQlJVVlNXVkJLWjFwS1JHNWpSRlVpTENKdVpYUjNiM0pySWpvaVpHVjJibVYwSWl3aWNHeGhia0ZrWkhKbGMzTWlPaUpJZDBGTE9EWkxPRXhVVm5GdFlXTjBjSE15UkhKdk9HOURjVUoyU25sUWQxWlhhVnB2TkVacFZEWmtTeUlzSW5CMWJHeGxjaUk2SWtaTlZVVnRkSGhvVlRRMlIzcG9TMFkwUmxjNVRVeEtaRkZYYVV4bmFtbFlVRGxVV1ZKWFUzSnhWSEJXSWl3aWNtVmpaVzUwUW14dlkydG9ZWE5vSWpvaVJXdFRiazVYYVdReVkzWjNSVlp1Vm5nNVlVSnhZWGR1YldsRFRtbEVaM0F6WjFWa2EwUlFWRXRPTVU0aUxDSnpkV0p6WTNKcGNIUnBiMjVRY205bmNtRnRJam9pUkdVeFpXZEJSazFyVFZkYVUwNDFjbGxZVW1vNVEwRmthR1ZDWVcxdllsWk9kV0pVYzJrNVlYWlNORFFpTENKMGIydGxibEJ5YjJkeVlXMGlPaUpVYjJ0bGJtdGxaMUZtWlZwNWFVNTNRVXBpVG1KSFMxQkdXRU5YZFVKMlpqbFRjell5TTFaUk5VUkJJbjBzSW5CbGNtbHZaRU52ZFc1MElqb2lNekFpTENKd1pYSnBiMlJWYm1sMElqb2laR0Y1SWl3aWNtVmphWEJwWlc1MElqb2lRVzlXYzBkaGFqaE5VMG8yZUhkTGVHWkdlRzg1YVZwWFNETmxia000VWxKVVdFdElNbVo0TWtZNGIzTWlmUSJ9LCJwYXlsb2FkIjp7ImF1dGhlbnRpY2F0aW9uIjp7ImNoYWxsZW5nZUlkIjoidmNqQWJhVXF2WG1JdkNseGtKOFhMWlctNUlZb0JvWHFBcmJsai1HaGI4TSIsInBheWVyIjoiR21hRHJwcEJDN1A1QVJLVjhnM2RqaXdQODl2ejFqTEsyM1YyR0JqdUFFR0IiLCJzaWduYXR1cmUiOiI0OTVmaW9VZXdNNGpIUVpXdzE5QXY5ZkFNaHVXamJ0aEhqZmNaVFpGSHZzalZoRWJyRFNvYnJaVjVadVY5TlN3c3JvZ01adWt4UVB4dmMyaERVV2NGaFU3IiwidHlwZSI6InByb29mIn0sInRyYW5zYWN0aW9uIjoiQWxuWEtXcUhRUU1NTkNGd01BL1pxbGVWY2Q3NVNEQlIwWWVYY2x2MkRzOGtOZjhqNUowNFJYeklFY051eWcxQ0R1b29IWElBMGRvUGNabWZyNkp0OEE4QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQWdBSUJDUTNxU214ajRweFNDcjcxVUhzVExzWDVsVWQycnI2K2U1SkNIdXBwRkViU0xOVkNCOW9aU1hmYzlHcmIvc0s4TG5XMUxWcUtRaGhQN2YzQUFDVHc0K2phYTRUK1ZBV1prS2JxSXdqY1pZaFZyWldLWlI0VVZ5WWo5L3JUazl1d0UreVRtLzN4U0pjVnAyR2RTajlKTUROUTgxbEZtV2Zoa005amVwNElFUDF0dGdBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBd1pHYitVaEZ6TC83SzI2Y3NPYjU3eU01YnZGOXhKckxFT2JPa0FBQUFBRzNmYmgxMldoazluTDRVYk82M21zSExTRjdWOWJONUU2alBXRmZ2OEFxU0lFWGtuajJqYTFiZUY3MFdpMFdxSWhzeERlaGIyb3E2RmVnYkFQdW9XQ08wUXNzNUVoVi9FNmt6MEJOQ2d0QXl0Zi9zMEJvdHZ4dDNrR0NOOEFMcWVNbHlXUFRpU0o4YnM5RUNrVWpnMkRDMW9UbWRyL0VJUUVqbnZZMituNFdidkhkNis2YVBBU1BzREUwYmZ1aVc2VEFja3B4Vm9HdXBVWUlWZ2xqQldwOFBtaXhlR25ZRGFJamVVUkErckY1M1ZScHErWGlnS0pVaHUyWmRaMUx4SDdtdUpXdUxxdnNRRzlsaDcxeGVRTWNlaE40cHdvNVVPQWpZalNKbnVzRHN4SkRwS00wdU9ITzdORC9KWGFNeGVjcGc5TnYwYkN3MjZSS1oxVjFPYTVCUVVBQlFLQUdnWUFCUUFKQXdFQUFBQUFBQUFBQ1FZQUFnQUlCQVlCQVFvSUFBRU1Bd3NFQndwS0N3Y0FBQUFBQUFBQS9UdEVMTE9SSVZmeE9wTTlBVFFvTFFNclgvN05BYUxiOGJkNUJnamZBQzZuZ0phWUFBQUFBQURRQWdBQUFBQUFBQUR4VTJVQUFBQUFUUUFBQUFBQUFBQUtDZ01NQ3dJTkFRZ0dCd3BKQ29DV21BQUFBQUFBNmtwc1krS2NVZ3ErOVZCN0V5N0YrWlZIZHE2K3ZudVNRaDdxYVJSRzBpdzdSQ3l6a1NGWDhUcVRQUUUwS0MwREsxLyt6UUdpMi9HM2VRWUkzd0F1cHdGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRUUVBQUE9PSIsInR5cGUiOiJ0cmFuc2FjdGlvbiJ9LCJzb3VyY2UiOiJkaWQ6cGtoOnNvbGFuYTpkZXZuZXQ6R21hRHJwcEJDN1A1QVJLVjhnM2RqaXdQODl2ejFqTEsyM1YyR0JqdUFFR0IifQ",
+      "subscriptionServer": {
+        "amount": "10000000",
+        "decimals": 6,
+        "mint": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+        "network": "devnet",
+        "periodCount": 30,
+        "periodUnit": "day",
+        "planAddress": "HwAK86K8LTVqmactps2Dro8oCqBvJyPwVWiZo4FiT6dK",
+        "puller": "FMUEmtxhU46GzhKF4FW9MLJdQWiLgjiXP9TYRWSrqTpV",
+        "realm": "api.example.com",
+        "recipient": "AoVsGaj8MSJ6xwKxfFxo9iZWH3enC8RRTXKH2fx2F8os",
+        "secretKey": "subscription-conformance-binding-secret",
+        "subscriptionProgram": "De1egAFMkMWZSN5rYXRj9CAdheBamobVNubTsi9avR44",
+        "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+      }
+    },
+    "intent": "subscription",
+    "mode": "verify-transaction",
+    "provenance": "generated",
+    "requirements": [
+      "MPP-89be025a89"
+    ],
+    "role": "server",
+    "spec": {
+      "doc": "mpp-specs-solana/specs/methods/solana/draft-solana-subscription-00.md",
+      "quote": "uses a receiver ATA whose token-account owner equals `recipient`;",
+      "section": "Authorization Scope Verification"
+    },
+    "tier": "offline"
+  },
+  {
+    "bugType": "auth-bypass",
     "description": "subscribe removed: a transfer without the delegation it should create.",
     "expect": {
       "outcome": "reject",

@@ -489,6 +489,15 @@ impl X402 {
         };
 
         let mut requirements = payment_config.to_requirements();
+        // x402-specification-v2.md: `asset` is the token contract address,
+        // and scheme_exact_svm.md: "`asset`: The public key of the token
+        // mint." A configured symbol goes on the wire as its mint, so a
+        // client never has to resolve a ticker (native SOL stays "SOL").
+        if let Some(mint) =
+            crate::x402::exact::try_resolve_stablecoin_mint(currency, Some(cluster))?
+        {
+            requirements.currency = mint.to_string();
+        }
         requirements.network = caip2_network_for_cluster(cluster).to_string();
         requirements.cluster = Some(cluster.to_string());
         // Apply the facilitator-fee-payer enhancement so the 402 envelope
@@ -1100,11 +1109,17 @@ impl X402 {
 
     /// True if `currency` is one of the symbols this X402 instance is
     /// configured to accept (`Config.currencies`).
+    /// A configured symbol is advertised as its mint on this cluster, so a
+    /// requirement matches a configured currency by symbol or by that mint.
     fn is_accepted_currency(&self, currency: &str) -> bool {
-        self.config
-            .currencies
-            .iter()
-            .any(|c| c.currency == currency)
+        let cluster = cluster_for_caip2_network(&self.config.network)
+            .map(|_| self.config.network.as_str())
+            .unwrap_or(self.config.network.as_str());
+        self.config.currencies.iter().any(|c| {
+            c.currency == currency
+                || crate::x402::exact::resolve_stablecoin_mint(&c.currency, Some(cluster))
+                    == Some(currency)
+        })
     }
 }
 
@@ -1628,7 +1643,7 @@ mod tests {
             Some("/fortune")
         );
         assert_eq!(req.amount, "1250000");
-        assert_eq!(req.currency, "USDC");
+        assert_eq!(req.currency, crate::core::mints::USDC_DEVNET);
         assert_eq!(req.network, SOLANA_DEVNET);
         assert_eq!(req.resource, "/fortune");
     }
@@ -1908,8 +1923,14 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(envelope.accepts.len(), 2);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
-        assert_eq!(envelope.accepts[1].currency, "PYUSD");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
+        assert_eq!(
+            envelope.accepts[1].currency,
+            crate::core::mints::PYUSD_DEVNET
+        );
     }
 
     /// A credential whose `accepted` doesn't match ANY offered option must
@@ -2001,7 +2022,7 @@ mod tests {
         let matched = x402
             .find_matching_requirement(&available, &envelope)
             .expect("hint-carrying credential should match its offered option");
-        assert_eq!(matched.currency, "USDC");
+        assert_eq!(matched.currency, crate::core::mints::USDC_DEVNET);
     }
 
     /// The SINGLE-method gateway path (`exact_with_options`, called by
@@ -2017,8 +2038,14 @@ mod tests {
             .exact_with_options("1.0", ExactOptions::default())
             .unwrap();
         assert_eq!(envelope.accepts.len(), 2);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
-        assert_eq!(envelope.accepts[1].currency, "PYUSD");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
+        assert_eq!(
+            envelope.accepts[1].currency,
+            crate::core::mints::PYUSD_DEVNET
+        );
         // Distinct token programs per currency (legacy SPL for USDC,
         // Token-2022 for PYUSD).
         assert_ne!(
@@ -2063,7 +2090,10 @@ mod tests {
             .exact_with_options("1.0", ExactOptions::default())
             .unwrap();
         assert_eq!(envelope.accepts.len(), 1);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
     }
 
     /// Tier-2 backstop for multi-currency: even if a route hand-builds
@@ -2829,6 +2859,62 @@ mod tests {
         });
         assert!(matches!(
             settle().await.unwrap_err(),
+            Error::SignatureConsumed
+        ));
+    }
+
+    /// A pending payment is resumed only for the route it was verified
+    /// against: `settle_exact` takes a `VerifiedExactPayment`, which a route
+    /// obtains by verifying the credential against its own requirements. The
+    /// same bytes presented to a pricier route with that route's `accepted`
+    /// are refused before the pending claim is read, and the honest retry
+    /// still settles (x402 #9: a pending reconcile keyed on the transaction
+    /// alone settled any requirements).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_payment_is_not_resumed_for_another_route() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let sponsor = memory_signer(9);
+        let mut cfg = config();
+        cfg.fee_payer_key = Some(sponsor.pubkey().to_string());
+        cfg.resource = String::new();
+        let status = Arc::new(AtomicU8::new(0));
+        let x402 = with_rpc(
+            X402::new(cfg).unwrap(),
+            accepting_rpc(status.clone(), Arc::new(AtomicBool::new(true))).await,
+        );
+        let cheap = x402
+            .exact_requirements("0.01", ExactOptions::default())
+            .unwrap();
+        let tx = exact_transaction(&cheap, &test_client(), &sponsor.pubkey());
+        let header = transaction_header(&cheap, None, &tx);
+        let verify_and_settle = |header: String, amount: &'static str| {
+            let x402 = &x402;
+            let sponsor = &sponsor;
+            async move {
+                let verified = x402
+                    .process_payment(&header, amount, ExactOptions::default())
+                    .await?;
+                x402.settle_exact(verified, sponsor.as_ref()).await
+            }
+        };
+
+        let err = verify_and_settle(header.clone(), "0.01").await.unwrap_err();
+        assert!(matches!(err, Error::SettlementPending(_)), "{err:?}");
+
+        status.store(1, Ordering::SeqCst);
+        let expensive = x402
+            .exact_requirements("100", ExactOptions::default())
+            .unwrap();
+        let replay = transaction_header(&expensive, None, &tx);
+        let err = verify_and_settle(replay, "100").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Other(code) if code == "invalid_exact_svm_payload_amount_mismatch"),
+            "refused by verification, before the pending claim is read: {err:?}"
+        );
+
+        verify_and_settle(header.clone(), "0.01").await.unwrap();
+        assert!(matches!(
+            verify_and_settle(header, "0.01").await.unwrap_err(),
             Error::SignatureConsumed
         ));
     }

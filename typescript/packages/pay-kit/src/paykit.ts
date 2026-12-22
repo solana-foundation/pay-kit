@@ -1,6 +1,6 @@
 import type { ProtocolAdapter } from './adapter.js';
 import { createMppAdapter } from './adapters/mpp.js';
-import { createSessionEngine, type SessionEngine } from './adapters/mpp-session.js';
+import { createSessionEngine, type SessionEngine, sessionManagementResponse } from './adapters/mpp-session.js';
 import { createX402ExactAdapter } from './adapters/x402.js';
 import { Charge, X402Upto } from './adapters/x402-upto.js';
 import type { AcceptsEntry, Challenge } from './challenge.js';
@@ -493,6 +493,12 @@ export async function createPayKit<const P extends PricingDef = PricingDef>(
                 status: 402,
             };
         }
+        // A replayed request (a repeated open, a landed top-up again) was
+        // already served: the session method answers it with the receipt
+        // alone, and the route handler must not run again
+        // (draft-solana-session-00 §Concurrency and Idempotency).
+        const replayed = sessionManagementResponse(result);
+        if (replayed) return { respond: replayed };
         // The channel opened. Lift the open-receipt headers onto the response, but
         // do NOT settle here — session settlement is out-of-band (idle-close
         // watchdog + the `/sessions/receipt/:id` poll), and the handler may stream.

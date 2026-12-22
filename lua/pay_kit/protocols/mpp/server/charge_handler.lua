@@ -178,7 +178,9 @@ function M.new(config)
     -- shape only ("first accepted presentation wins"); a server that does not
     -- need push should not carry that trade-off. Mirrors the Rust spine's
     -- default-off posture.
-    accept_push_mode = config.accept_push_mode or false,
+    -- Only the boolean true opts in: a flag read from the environment as the
+    -- string "false" is truthy in Lua and would otherwise enable push mode.
+    accept_push_mode = config.accept_push_mode == true,
     transaction_verifier = config.transaction_verifier,
     pull_transaction_signer = config.pull_transaction_signer,
     pull_blockhash_extractor = config.pull_blockhash_extractor,
