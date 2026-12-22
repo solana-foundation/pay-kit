@@ -10,6 +10,7 @@ import (
 	solana "github.com/gagliardetto/solana-go"
 
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/program/subscriptions"
@@ -118,7 +119,8 @@ func verifyActivationExpiry(challengeExpires string, subscriptionExpires *string
 }
 
 // decodeActivation parses the activation payload and its pull-mode
-// transaction, refusing push mode and the Surfpool blockhash off localnet.
+// transaction, refusing push mode, the Surfpool blockhash off localnet and
+// an envelope the route does not accept.
 func (s *SubscriptionServer) decodeActivation(payload []byte) (*solana.Transaction, intents.ActivatePayload, error) {
 	activate, err := intents.DecodeActivatePayload(payload)
 	if err != nil {
@@ -145,7 +147,26 @@ func (s *SubscriptionServer) decodeActivation(payload []byte) (*solana.Transacti
 	if err := CheckNetworkBlockhash(s.config.Network, tx.Message.RecentBlockhash.String()); err != nil {
 		return nil, intents.ActivatePayload{}, err
 	}
+	if err := checkActivationEnvelope(*activate.Transaction); err != nil {
+		return nil, intents.ActivatePayload{}, err
+	}
 	return tx, activate, nil
+}
+
+// checkActivationEnvelope admits the activation's envelope as every other
+// verify path does (txv1.CheckEnvelope): a version this route accepts, no
+// address lookup tables and the version's limits. A lookup table loads
+// accounts the scope check cannot see, so the sponsor must refuse it before
+// co-signing. The route advertises no transactionVersions, so version 0.
+func checkActivationEnvelope(encoded string) error {
+	wire, err := txv1.DecodeBase64(encoded)
+	if err != nil {
+		return subscriptionInvalid("Tx decode: " + err.Error())
+	}
+	if _, err := txv1.CheckEnvelope(wire, txv1.DefaultAcceptedVersions); err != nil {
+		return subscriptionInvalid(err.Error())
+	}
+	return nil
 }
 
 // extractSubscriber is account_keys[0], or under fee sponsorship the first

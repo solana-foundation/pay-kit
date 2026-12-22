@@ -388,6 +388,19 @@ the activation list and say the authority MUST exist before the client signs
 the activation (or let `subscribe` take the `init_id` from the same
 transaction).
 
+**SUB5. An activation carries no address lookup table.** The draft does not
+name lookup tables, but the server MUST verify that the activation “uses a
+receiver ATA whose token-account owner equals `recipient`;” and the other
+accounts of the scope list. An account loaded from a lookup table is not in
+the transaction: the server can only check it by trusting the table's
+current on-chain contents, which the table's authority may change before the
+transaction lands, and under fee sponsorship it co-signs whatever the table
+resolves to. As on the charge and session paths, the envelope check refuses
+any lookup table before the scope check (`invalid-payload`):
+`subscription-verify-receiver-in-lookup-table-reject`, paired with
+`subscription-verify-activation`. Upstream: state the static-accounts rule in
+the activation's server checks.
+
 ## x402 batch-settlement on SVM
 
 Pinned `scheme_batch_settlement_svm.md` (x402 @03b3919b); transaction-version

@@ -257,7 +257,7 @@ var subscriptionCategories = []struct {
 		"invalid amount"}},
 	{"invalid-payload", []string{"push-mode", "unsupported payload type", "payload type", "missing `transaction`",
 		"missing transaction", "failed to decode", "tx decode", "invalid transaction", "could not identify subscriber",
-		"subscriber cannot", "does not verify", "cannot be used with fee sponsorship"}},
+		"subscriber cannot", "does not verify", "cannot be used with fee sponsorship", "address lookup tables"}},
 }
 
 // classifySubscription maps an SDK subscription error message onto the

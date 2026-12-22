@@ -189,6 +189,40 @@ func TestSubscriptionActivationRefusals(t *testing.T) {
 	}
 }
 
+// An activation carrying an address lookup table is refused at the envelope,
+// before the sponsor co-signs: its accounts are not all visible to the scope
+// check. The unedited activation is the positive control.
+func TestSponsoredSubscriptionActivationRefusesALookupTable(t *testing.T) {
+	s := newSubscriptionScenario(t)
+	config := s.config()
+	config.FeePayerSigner = subscriptionKeySigner{key: testutil.NewPrivateKey()}
+	srv := s.server(t, config)
+	credential := s.activate(t, srv)
+	if _, err := srv.VerifyActivation(credential, s.now); err != nil {
+		t.Fatalf("positive control: %v", err)
+	}
+	payload, err := intents.DecodeActivatePayload(*credential.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := solanatx.DecodeTransactionBase64(*payload.Transaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Message.SetVersion(solana.MessageVersionV0)
+	tx.Message.AddressTableLookups = solana.MessageAddressTableLookupSlice{{
+		AccountKey: solana.NewWallet().PublicKey(), WritableIndexes: []uint8{}, ReadonlyIndexes: []uint8{0},
+	}}
+	encoded, err := tx.ToBase64()
+	if err != nil {
+		t.Fatal(err)
+	}
+	withTable := mutateActivation(t, credential, func(p map[string]any) { p["transaction"] = encoded })
+	if _, err := srv.VerifyActivation(withTable, s.now); err == nil || !strings.Contains(err.Error(), "address lookup tables") {
+		t.Fatalf("lookup-table activation err = %v, want an address lookup table refusal", err)
+	}
+}
+
 // A program outside the activation allowlist is refused by the scope check.
 func TestSubscriptionScopeRefusesAnExtraInstruction(t *testing.T) {
 	s := newSubscriptionScenario(t)
