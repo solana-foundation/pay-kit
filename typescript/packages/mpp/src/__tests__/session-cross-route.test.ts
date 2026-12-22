@@ -46,13 +46,13 @@ async function makeHandler() {
 }
 
 async function present(handler: Awaited<ReturnType<typeof makeHandler>>, amount: string, credential: string) {
-    return await handler.session({ amount })(
+    return await handler.session({ amount } as never)(
         new Request('https://example.com/paid', { headers: { Authorization: credential } }),
     );
 }
 
 async function challengeFor(handler: Awaited<ReturnType<typeof makeHandler>>, amount: string) {
-    const result = await handler.session({ amount })(new Request('https://example.com/paid'));
+    const result = await handler.session({ amount } as never)(new Request('https://example.com/paid'));
     if (result.status !== 402) throw new Error(`expected a 402 challenge, got ${result.status}`);
     return Challenge.fromResponse(result.challenge);
 }
