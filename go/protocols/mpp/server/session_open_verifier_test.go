@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/gagliardetto/solana-go/rpc"
+
+	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
 )
 
 // A lost open broadcast is recovered when the confirmed channel matches the
@@ -25,10 +27,22 @@ func TestOpenVerifierRecoversALandedOpenAfterASendFailure(t *testing.T) {
 	missing := newPendingOpen(t)
 	missing.fake.SendErr = sendErr
 	delete(missing.fake.Accounts, missing.channelID)
+	// A nil status is the node's "signature not found": the open never landed.
+	missing.fake.Statuses[openSignature(t, missing)] = nil
 	_, err := missing.session.VerifyCredential(ctx, credentialFor(t, missing.challenge, missing.action), SessionChallengeOptions{}, "")
 	if !errors.Is(err, sendErr) || !strings.Contains(err.Error(), "confirmed channel") {
 		t.Fatalf("a lost send with no channel: %v", err)
 	}
+}
+
+// openSignature is the id of the transaction a pending open carries.
+func openSignature(t *testing.T, opened openedSession) string {
+	t.Helper()
+	decoded, err := solanatx.DecodeTransactionBase64(opened.action.Open.Transaction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decoded.Signatures[0].String()
 }
 
 func TestOpenVerifierRefusesAMalformedConfirmedChannel(t *testing.T) {

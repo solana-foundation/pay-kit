@@ -97,13 +97,41 @@ func NewTopUpTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Ses
 }
 
 // broadcastAndConfirm sends a fully signed transaction and waits for
-// confirmed commitment.
+// confirmed commitment. A send error is not authoritative: the retry of a
+// transaction that landed after its first request ended (for example during
+// a top-up's finalized wait) is refused at preflight as already processed,
+// so the status of this exact signature decides whether to carry on.
 func broadcastAndConfirm(ctx context.Context, rpcClient solanatx.RPCClient, tx *txv1.Transaction, label string) error {
-	if err := sendSessionTransaction(ctx, rpcClient, tx); err != nil {
-		return fmt.Errorf("send %s transaction: %w", label, err)
+	signature := tx.Signatures[0]
+	if sendErr := sendSessionTransaction(ctx, rpcClient, tx); sendErr != nil {
+		landed, err := signatureLanded(ctx, rpcClient, signature)
+		if err != nil {
+			return fmt.Errorf("send %s transaction: %w (status of %s: %w)", label, sendErr, signature, err)
+		}
+		if !landed {
+			return fmt.Errorf("send %s transaction: %w", label, sendErr)
+		}
 	}
-	_, err := waitForStatus(ctx, rpcClient, tx.Signatures[0], rpc.ConfirmationStatusConfirmed, label)
+	_, err := waitForStatus(ctx, rpcClient, signature, rpc.ConfirmationStatusConfirmed, label)
 	return err
+}
+
+// signatureLanded reports whether signature executed successfully and
+// reached confirmed or finalized commitment.
+func signatureLanded(ctx context.Context, rpcClient solanatx.RPCClient, signature solana.Signature) (bool, error) {
+	out, err := rpcClient.GetSignatureStatuses(ctx, true, signature)
+	if err != nil {
+		return false, err
+	}
+	if out == nil || len(out.Value) == 0 || out.Value[0] == nil {
+		return false, nil
+	}
+	status := out.Value[0]
+	if status.Err != nil {
+		return false, nil
+	}
+	return status.ConfirmationStatus == rpc.ConfirmationStatusConfirmed ||
+		status.ConfirmationStatus == rpc.ConfirmationStatusFinalized, nil
 }
 
 // waitForStatus polls getSignatureStatuses until signature reaches level,

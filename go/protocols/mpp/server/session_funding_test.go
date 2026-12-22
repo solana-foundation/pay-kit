@@ -184,6 +184,14 @@ func TestOpenVerifierRequiresTheConfirmedChannel(t *testing.T) {
 		if !tc.missing {
 			fake.Accounts[payload.ChannelID] = confirmedChannel(t, params, server.distributionHash(), tc.mutate)
 		}
+		if tc.missing && tc.sendErr != nil {
+			// A nil status is the node's "signature not found": the open never landed.
+			decoded, err := solanatx.DecodeTransactionBase64(payload.Transaction)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake.Statuses[decoded.Signatures[0].String()] = nil
+		}
 		err := NewOpenTxVerifier(server, fake)(context.Background(), &payload, fx.context())
 		if tc.want == "" {
 			if err != nil {
