@@ -105,7 +105,6 @@ func (s *Session) Routes() SessionRoutes {
 				writeSessionRouteError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			s.touch(body.SessionID)
 			writeSessionRouteJSON(w, http.StatusOK, directive)
 		},
 		Commit: func(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +133,7 @@ func (s *Session) Routes() SessionRoutes {
 				writeSessionRouteError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			s.touch(receipt.SessionID)
+			s.touch(r.Context(), receipt.SessionID)
 			writeSessionRouteJSON(w, http.StatusOK, receipt)
 		},
 	}

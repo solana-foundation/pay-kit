@@ -47,11 +47,21 @@ func newOpenedSession(t *testing.T) openedSession {
 // channel account it creates.
 func newPendingOpen(t *testing.T) openedSession {
 	t.Helper()
+	return newPendingOpenWith(t, nil, client.PaymentChannelSessionOpenOptions{})
+}
+
+// newPendingOpenWith is newPendingOpen with the server and open options
+// under test.
+func newPendingOpenWith(t *testing.T, mutate func(*SessionOptions), openOptions client.PaymentChannelSessionOpenOptions) openedSession {
+	t.Helper()
 	ctx := context.Background()
 	fake := testutil.NewFakeRPC()
 	fake.Slot = sessionTestSlot
 	session := newTestSession(t, func(o *SessionOptions) {
 		o.Network, o.RPC, o.Signer = "devnet", fake, keySigner{newKey(t)}
+		if mutate != nil {
+			mutate(o)
+		}
 	})
 	challenge, err := session.Challenge(ctx, SessionChallengeOptions{})
 	if err != nil {
@@ -63,7 +73,7 @@ func newPendingOpen(t *testing.T) openedSession {
 	}
 	payer, sessionKey := newKey(t), newKey(t)
 	opened, err := client.CreatePaymentChannelSessionOpener(request, keySigner{payer}, keySigner{sessionKey},
-		client.OpenBlockhashFromClientCluster(fake.Blockhash), client.ClientSignedOpen(1000), client.PaymentChannelSessionOpenOptions{})
+		client.OpenBlockhashFromClientCluster(fake.Blockhash), client.ClientSignedOpen(1000), openOptions)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

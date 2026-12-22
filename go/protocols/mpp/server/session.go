@@ -397,7 +397,10 @@ func (s *SessionServer) ProcessOpenWithOutcome(ctx context.Context, payload *int
 	if err != nil {
 		return SessionAcceptance{}, err
 	}
-	fresh := s.openedChannel(payload, open, validated)
+	fresh, err := s.openedChannel(payload, open, validated)
+	if err != nil {
+		return SessionAcceptance{}, err
+	}
 	existing, err := s.store.GetChannel(ctx, payload.ChannelID)
 	if err != nil {
 		return SessionAcceptance{}, err
@@ -436,7 +439,11 @@ func (s *SessionServer) ProcessOpenWithOutcome(ctx context.Context, payload *int
 }
 
 // openedChannel is the record a verified open creates.
-func (s *SessionServer) openedChannel(payload *intents.OpenPayload, open SessionOpenContext, validated ValidatedOpen) ChannelState {
+func (s *SessionServer) openedChannel(payload *intents.OpenPayload, open SessionOpenContext, validated ValidatedOpen) (ChannelState, error) {
+	terms, err := s.settlementTerms()
+	if err != nil {
+		return ChannelState{}, err
+	}
 	rentPayer := payload.Payer
 	if s.config.FeePayer != nil {
 		rentPayer = s.config.FeePayer.PublicKey().String()
@@ -453,7 +460,8 @@ func (s *SessionServer) openedChannel(payload *intents.OpenPayload, open Session
 		Authentication:     payload.Authentication,
 		VoucherSigner:      s.voucherSigner(),
 		IdleTimeoutSeconds: &idle,
-	}
+		SettlementTerms:    terms,
+	}, nil
 }
 
 // checkOpenReplay accepts a replayed open only when it is the same open.

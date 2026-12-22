@@ -8,12 +8,42 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 
 	solana "github.com/gagliardetto/solana-go"
 
+	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 )
+
+// SettlementTerms are the server settings a channel is bound to on-chain:
+// only a server configured with the same ones can settle it. Sessions that
+// share a store use them to tell their channels apart.
+type SettlementTerms struct {
+	Network   string `json:"network"`
+	ProgramID string `json:"programId"`
+	Mint      string `json:"mint"`
+	Recipient string `json:"recipient"`
+	// DistributionHash is the hex form of the hash the channel commits its
+	// splits to.
+	DistributionHash string `json:"distributionHash"`
+}
+
+func (s *SessionServer) settlementTerms() (SettlementTerms, error) {
+	mint, err := s.mint()
+	if err != nil {
+		return SettlementTerms{}, err
+	}
+	distribution := s.distributionHash()
+	return SettlementTerms{
+		Network:          paycore.ParseSolanaNetwork(s.config.Network).String(),
+		ProgramID:        s.channelProgram().String(),
+		Mint:             mint.String(),
+		Recipient:        s.config.Recipient,
+		DistributionHash: hex.EncodeToString(distribution[:]),
+	}, nil
+}
 
 func sessionDistributionHash(splits []Split) [32]byte {
 	hasher := sha256.New()
