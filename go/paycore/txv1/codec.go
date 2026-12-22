@@ -405,14 +405,15 @@ func decodeV1Message(r *reader) (*Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	if int(numAddresses) > maxAccountKeys {
-		return nil, fmt.Errorf("version-1 message address count %d exceeds the %d a transaction can hold", numAddresses, maxAccountKeys)
+	addressCount := int(numAddresses)
+	if addressCount > maxAccountKeys {
+		return nil, fmt.Errorf("version-1 message address count %d exceeds the %d a transaction can hold", addressCount, maxAccountKeys)
 	}
-	if err := r.reserve(int(numAddresses), solana.PublicKeyLength, "address count"); err != nil {
+	if err := r.reserve(addressCount, solana.PublicKeyLength, "address count"); err != nil {
 		return nil, err
 	}
-	message.AccountKeys = make([]solana.PublicKey, 0, numAddresses)
-	for i := 0; i < int(numAddresses); i++ {
+	message.AccountKeys = make([]solana.PublicKey, 0, addressCount)
+	for i := 0; i < addressCount; i++ {
 		key, err := r.take(32)
 		if err != nil {
 			return nil, err
