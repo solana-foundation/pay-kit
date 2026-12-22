@@ -300,4 +300,44 @@ mod tests {
             .is_err());
         assert!(TypedTransaction::deserialize(&bytes[..bytes.len() - 1]).is_err());
     }
+
+    #[test]
+    fn cosigns_v2_with_ml_dsa_fee_payer_before_ed25519_sender() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+
+        // One-lamport transfer encoded by @solana/kit 8.7.0-experimental-20261221105106.
+        // The sender signed first. Growing the payer slot from 65 to 3,734 bytes
+        // must preserve the Ed25519 signature that follows it.
+        let wire = STANDARD
+            .decode(concat!(
+                "ggIAAQwAAAABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEEi1MAojrslqDfalPYnbbq+tGd",
+                "By/qP6xk/IqHKBofT8egmqX0emdZgC/5VfjcLSoUpcmdI76X+GQSf/k4NFWk8FtbW1tbW1tbW1tbW1tb",
+                "W1tbW1tbW1tbW1tbW1tbW1tbAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgTgAAAAABAAMC",
+                "DAABAgIAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAGRdI8ekD6A7H1t9i0LJhtDO/Pzc+zoX1AW5N1GMTMX44pMsoPaS",
+                "KlNDsaSWj7mgoxbRx5fba4JpdwPtRhIyHgQ="
+            ))
+            .unwrap();
+        let payer = MlDsa44Keypair::from_seed(&std::array::from_fn(|i| i as u8));
+        let mut tx = TypedTransaction::deserialize(&wire).unwrap();
+        assert_eq!(tx.message.account_keys[0], payer.address());
+        assert_eq!(tx.serialize().unwrap(), wire);
+        tx.verify(&[payer.address()]).unwrap();
+        assert!(tx.verify(&[]).is_err());
+
+        let sender_signature = tx.signatures[1].clone();
+        tx.sign_typed(&payer).unwrap();
+        let signed = tx.serialize().unwrap();
+        let parsed = TypedTransaction::deserialize(&signed).unwrap();
+        assert_eq!(parsed.signatures[1], sender_signature);
+        parsed.verify(&[]).unwrap();
+
+        // Same Kit encoder, @noble/post-quantum 0.7.1 with extraEntropy: false
+        // and the payer address bytes as the ML-DSA context.
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&signed)),
+            "27c8565950871dee79429d172b1e73cbc3a291d27bc8c3076656b18995e8c5fd"
+        );
+    }
 }
