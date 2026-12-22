@@ -21,6 +21,7 @@ the resulting channel account before state is persisted.
 from __future__ import annotations
 
 import asyncio
+import enum
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -97,6 +98,9 @@ __all__ = [
     "SessionServer",
     "AuthenticatedUse",
     "OperatorCharge",
+    "SessionOutcome",
+    "SessionAcceptance",
+    "UseAcceptance",
 ]
 
 _U64_MAX = (1 << 64) - 1
@@ -119,6 +123,37 @@ SessionTxVerifier = Callable[[_P], Awaitable[None]]
 # empty/stale (the challenge builder then falls back to a direct RPC fetch).
 # Same provider shape as the x402 ``upto`` ``recent_state_provider``.
 BlockhashProvider = Callable[[], "tuple[str, int] | None"]
+
+
+class SessionOutcome(enum.Enum):
+    """Whether a verified session action changed channel state now or had
+    already been applied by an earlier identical request. A replayed request
+    must not be served again (draft-solana-session-00 §Concurrency and
+    Idempotency)."""
+
+    #: This request applied the action.
+    APPLIED = "applied"
+    #: An earlier identical request applied it; this one changed nothing and
+    #: is answered with the receipt alone.
+    REPLAYED = "replayed"
+
+
+@dataclass(frozen=True)
+class SessionAcceptance:
+    """The channel state after an open or top-up and whether this request
+    applied it."""
+
+    state: ChannelState
+    outcome: SessionOutcome
+
+
+@dataclass(frozen=True)
+class UseAcceptance:
+    """The operator voucher a ``use`` is answered with and whether this
+    request charged it or replayed an earlier charge."""
+
+    voucher: SignedVoucher
+    outcome: SessionOutcome
 
 
 @dataclass(frozen=True)
@@ -562,6 +597,11 @@ class SessionServer:
         when the channel is sealed or when the payload's authorized signer
         differs from the stored one.
         """
+        return (await self.process_open_with_outcome(payload, challenge)).state
+
+    async def process_open_with_outcome(self, payload: OpenPayload, challenge: PaymentChallenge) -> SessionAcceptance:
+        """:meth:`process_open` reporting whether the open replayed one
+        already recorded."""
         async with self._channel_lock(payload.channel_id):
             return await self._process_open_locked(payload, challenge)
 
@@ -700,7 +740,7 @@ class SessionServer:
             raise ValueError("authentication is only valid when voucherSigner is operator")
         return deposit, effective_idle_timeout
 
-    async def _process_open_locked(self, payload: OpenPayload, challenge: PaymentChallenge) -> ChannelState:
+    async def _process_open_locked(self, payload: OpenPayload, challenge: PaymentChallenge) -> SessionAcceptance:
         """Verify and persist an open while holding its channel lock."""
         if challenge.is_expired():
             raise ValueError(f"challenge expired at {challenge.expires}")
@@ -734,7 +774,7 @@ class SessionServer:
                 or existing.authentication != authentication
             ):
                 raise ValueError(f"open replay does not match existing channel {session_id}")
-            return existing
+            return SessionAcceptance(state=existing, outcome=SessionOutcome.REPLAYED)
 
         if self._config.verify_open_tx is None:
             raise ValueError("open transaction verification requires a configured RPC verifier")
@@ -758,11 +798,14 @@ class SessionServer:
             last_activity_at=now_ms,
         )
 
+        outcome = [SessionOutcome.APPLIED]
+
         def mutator(existing: ChannelState | None) -> ChannelState:
             # Atomic check-and-insert: a replayed open re-passes all checks
             # above (the referenced tx is genuinely confirmed), so it MUST NOT
             # overwrite existing state; that would reset the voucher watermark
             # and erase accepted vouchers before close.
+            outcome[0] = SessionOutcome.APPLIED if existing is None else SessionOutcome.REPLAYED
             if existing is not None:
                 if existing.sealed:
                     raise ValueError(f"channel {session_id} is already sealed")
@@ -779,7 +822,8 @@ class SessionServer:
                 return existing
             return fresh
 
-        return await self._store.update_channel(session_id, mutator)
+        state = await self._store.update_channel(session_id, mutator)
+        return SessionAcceptance(state=state, outcome=outcome[0])
 
     async def process_use(
         self,
@@ -794,6 +838,17 @@ class SessionServer:
         price). Hosts whose cost is known only after serving use
         :meth:`authenticate_use` then :meth:`charge_operator_request`.
         """
+        return (await self.process_use_with_outcome(payload, challenge_id, idempotency_key, amount)).voucher
+
+    async def process_use_with_outcome(
+        self,
+        payload: UsePayload,
+        challenge_id: str,
+        idempotency_key: str,
+        amount: int | None = None,
+    ) -> UseAcceptance:
+        """:meth:`process_use` reporting whether the Idempotency-Key had
+        already been charged."""
         if self._config.voucher_signer != "operator" or self._config.operator_signer is None:
             raise ValueError("use is only valid for an operator-signed channel")
         _check_idempotency_key(idempotency_key)
@@ -803,7 +858,7 @@ class SessionServer:
         if price <= 0 or price > _U64_MAX:
             raise ValueError("use amount must be a positive u64")
 
-        result: list[SignedVoucher] = []
+        result: list[UseAcceptance] = []
 
         async def mutator(current: ChannelState | None) -> ChannelState:
             if current is None:
@@ -816,17 +871,16 @@ class SessionServer:
                 None,
             )
             if replay is not None:
-                result.append(
-                    SignedVoucher(
-                        data=VoucherData(
-                            channel_id=current.channel_id,
-                            cumulative_amount=str(replay.cumulative),
-                            expires_at=DEFAULT_SESSION_EXPIRES_AT,
-                        ),
-                        signer=current.authorized_signer,
-                        signature=replay.voucher_signature,
-                    )
+                recorded = SignedVoucher(
+                    data=VoucherData(
+                        channel_id=current.channel_id,
+                        cumulative_amount=str(replay.cumulative),
+                        expires_at=DEFAULT_SESSION_EXPIRES_AT,
+                    ),
+                    signer=current.authorized_signer,
+                    signature=replay.voucher_signature,
                 )
+                result.append(UseAcceptance(voucher=recorded, outcome=SessionOutcome.REPLAYED))
                 return current
             if price > _U64_MAX - current.cumulative:
                 raise ValueError("use cumulative overflows u64")
@@ -862,11 +916,14 @@ class SessionServer:
                     amount=price,
                 ),
             )
-            result.append(voucher)
+            result.append(UseAcceptance(voucher=voucher, outcome=SessionOutcome.APPLIED))
             return nxt
 
         await self._store.update_channel(payload.channel_id, mutator)
-        return result[0]
+        # The store runs the mutator once per committed update; the last
+        # run is the one that committed.
+        assert result, "use mutator did not run"
+        return result[-1]
 
     async def authenticate_use(self, payload: UsePayload, challenge_id: str, idempotency_key: str) -> AuthenticatedUse:
         """Authenticate a request under an operator-signed session with its
@@ -1060,6 +1117,11 @@ class SessionServer:
         channel deposit. Top-ups are rejected once the channel is sealed
         or a close has been requested.
         """
+        return (await self.process_top_up_with_outcome(payload)).state
+
+    async def process_top_up_with_outcome(self, payload: TopUpPayload) -> SessionAcceptance:
+        """:meth:`process_top_up` reporting whether the top-up's transaction
+        had already been credited."""
         async with self._channel_lock(payload.channel_id):
             return await self._process_top_up_locked(payload)
 
@@ -1077,7 +1139,7 @@ class SessionServer:
             raise ValueError("channel is closed or close is pending")
         return existing
 
-    async def _process_top_up_locked(self, payload: TopUpPayload) -> ChannelState:
+    async def _process_top_up_locked(self, payload: TopUpPayload) -> SessionAcceptance:
         """Verify and apply a top-up while holding its channel lock."""
         # Refuse before anything is broadcast: a top-up to a closing channel
         # would lock funds the close no longer accounts for.
@@ -1098,7 +1160,7 @@ class SessionServer:
                 # Idempotent replay: this exact transaction was already
                 # credited, so report the stored state without re-broadcasting
                 # (a re-broadcast of a landed transaction fails at preflight).
-                return existing
+                return SessionAcceptance(state=existing, outcome=SessionOutcome.REPLAYED)
 
         # On-chain verification seam (same shape as process_open).
         if self._config.verify_top_up_tx is None:
@@ -1108,6 +1170,8 @@ class SessionServer:
         except Exception as exc:
             raise _wrap("top-up tx verification failed", exc) from exc
 
+        outcome = [SessionOutcome.APPLIED]
+
         def mutator(current: ChannelState | None) -> ChannelState:
             if current is None:
                 raise ValueError(f"channel {channel_id} not found")
@@ -1115,7 +1179,9 @@ class SessionServer:
             # in-flight submissions of the same signed top-up both confirm
             # the same landed transaction, so only the first check-and-record
             # may credit the deposit.
+            outcome[0] = SessionOutcome.APPLIED
             if topup_signature is not None and topup_signature in current.processed_topup_signatures:
+                outcome[0] = SessionOutcome.REPLAYED
                 return current.clone()
             if current.sealed:
                 raise ValueError(f"channel {channel_id} is already sealed")
@@ -1130,7 +1196,8 @@ class SessionServer:
                 nxt.processed_topup_signatures = [*current.processed_topup_signatures, topup_signature]
             return nxt
 
-        return await self._store.update_channel(channel_id, mutator)
+        state = await self._store.update_channel(channel_id, mutator)
+        return SessionAcceptance(state=state, outcome=outcome[0])
 
     async def begin_delivery(self, request: DeliveryRequest) -> MeteringDirective:
         """Reserve capacity for a delivered message/response and return the

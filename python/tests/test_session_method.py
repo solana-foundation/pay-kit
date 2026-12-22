@@ -27,6 +27,7 @@ from solana_pay_kit.protocols.mpp.server.session_method import (
     Session,
     SessionChallengeOptions,
     SessionOptions,
+    SessionOutcome,
     new_session,
 )
 from solana_pay_kit.protocols.mpp.server.session_store import ChannelState, MemoryChannelStore
@@ -686,3 +687,55 @@ async def test_idle_close_rearms_when_another_settle_is_in_flight() -> None:
 
     assert spy.removed == []
     assert spy.touches == [(RECIPIENT, 60.0)]
+
+
+async def test_handle_reports_a_replayed_use_and_answers_it_with_the_receipt() -> None:
+    payer = Keypair.from_seed(bytes([14] * 32))
+    operator = Keypair.from_seed(bytes([15] * 32))
+    config = SessionConfig(
+        operator=str(operator.pubkey()),
+        recipient=RECIPIENT,
+        amount=25,
+        currency="USDC",
+        network="localnet",
+        channel_program=str(PROGRAM_ID),
+        voucher_signer="operator",
+        operator_signer=MemorySigner(operator),
+    )
+    store = MemoryChannelStore()
+    core = _core(config, store)
+    session = _session(core)
+    challenge = await _challenge(core, "2099-01-01T00:00:00Z")
+    authentication = await sign_session_authentication(challenge.id, RECIPIENT, MemorySigner(payer))
+    await store.update_channel(
+        RECIPIENT,
+        lambda _: ChannelState(
+            channel_id=RECIPIENT,
+            authorized_signer=str(operator.pubkey()),
+            payer=str(payer.pubkey()),
+            deposit=1_000,
+            idle_timeout_seconds=300,
+            opening_challenge_id=challenge.id,
+            authentication=authentication.to_dict(),
+            voucher_signer="operator",
+        ),
+    )
+    use = format_authorization(
+        PaymentCredential(
+            challenge=challenge.to_echo(),
+            payload=SessionAction.use_action(UsePayload(RECIPIENT, authentication)).to_dict(),
+        )
+    )
+
+    applied = await session.handle(use, SessionChallengeOptions(), idempotency_key="request-1")
+    replayed = await session.handle(use, SessionChallengeOptions(), idempotency_key="request-1")
+    other = await session.handle(use, SessionChallengeOptions(), idempotency_key="request-2")
+
+    assert applied.ok and applied.outcome is SessionOutcome.APPLIED and applied.body is None
+    assert replayed.ok and replayed.replayed and replayed.outcome is SessionOutcome.REPLAYED
+    assert replayed.body is not None and replayed.body["intent"] == "session"
+    assert replayed.body["acceptedCumulative"] == "25"
+    assert "payment-receipt" in replayed.headers
+    assert other.outcome is SessionOutcome.APPLIED and not other.replayed
+    state = await store.get_channel(RECIPIENT)
+    assert state is not None and state.cumulative == 50
