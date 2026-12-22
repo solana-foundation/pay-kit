@@ -142,8 +142,18 @@ func (o object) u32(key string) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	parsed, err := integer(value, 0, math.MaxUint32, o.what+"."+key)
-	return uint32(parsed), err
+	label := o.what + "." + key
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0, wireErr("%s must be an integer in 0..=%d", label, uint32(math.MaxUint32))
+	}
+	// ParseUint with bitSize 32 bounds the value, so the conversion below
+	// cannot truncate.
+	parsed, err := strconv.ParseUint(string(number), 10, 32)
+	if err != nil {
+		return 0, wireErr("%s must be an integer in 0..=%d", label, uint32(math.MaxUint32))
+	}
+	return uint32(parsed), nil
 }
 
 func (o object) optU32(key string) (*uint32, error) {
