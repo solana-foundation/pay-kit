@@ -292,88 +292,122 @@ func (s *Session) Challenge(ctx context.Context, options SessionChallengeOptions
 		core.NewIntentName("session"), requestValue, expires, "", options.Description, nil), nil
 }
 
+// SessionVerification is a verified credential's receipt and whether its
+// request applied the action or replayed one already applied. A replayed
+// request MUST NOT be served again: answer it with the receipt alone.
+type SessionVerification struct {
+	Receipt core.Receipt
+	Outcome SessionOutcome
+}
+
 // VerifyCredential verifies a session Authorization credential: Tier-1
 // HMAC, the Tier-2 pinned-field backstop, then dispatch on the action.
 // Challenge expiry gates open only: an opened channel's vouchers and proof
 // stay valid until close. idempotencyKey is the request's Idempotency-Key
 // (operator-signed use only).
-func (s *Session) VerifyCredential(ctx context.Context, credential core.PaymentCredential, idempotencyKey string) (core.Receipt, error) {
+func (s *Session) VerifyCredential(ctx context.Context, credential core.PaymentCredential, idempotencyKey string) (SessionVerification, error) {
 	challenge := core.PaymentChallenge{
 		ID: credential.Challenge.ID, Realm: credential.Challenge.Realm, Method: credential.Challenge.Method,
 		Intent: credential.Challenge.Intent, Request: credential.Challenge.Request,
 		Expires: credential.Challenge.Expires, Digest: credential.Challenge.Digest, Opaque: credential.Challenge.Opaque,
 	}
 	if !challenge.Verify(s.secretKey) {
-		return core.Receipt{}, core.NewError(core.ErrCodeChallengeMismatch, "challenge ID mismatch")
+		return SessionVerification{}, core.NewError(core.ErrCodeChallengeMismatch, "challenge ID mismatch")
 	}
 	var request intents.SessionRequest
 	if err := challenge.Request.Decode(&request); err != nil {
-		return core.Receipt{}, core.WrapError(core.ErrCodeInvalidPayload, "decode session request", err)
+		return SessionVerification{}, core.WrapError(core.ErrCodeInvalidPayload, "decode session request", err)
 	}
 	if err := s.verifyPinnedSessionFields(credential, request); err != nil {
-		return core.Receipt{}, err
+		return SessionVerification{}, err
 	}
 	var action intents.SessionAction
 	if err := credential.PayloadAs(&action); err != nil {
-		return core.Receipt{}, core.WrapError(core.ErrCodeInvalidPayload, "decode session action", err)
+		return SessionVerification{}, core.WrapError(core.ErrCodeInvalidPayload, "decode session action", err)
 	}
 	price, err := intents.ParseBaseUnits(request.Amount, "amount")
 	if err != nil {
-		return core.Receipt{}, core.WrapError(core.ErrCodeInvalidPayload, "invalid challenge amount", err)
+		return SessionVerification{}, core.WrapError(core.ErrCodeInvalidPayload, "invalid challenge amount", err)
 	}
-	reference, err := s.dispatch(ctx, challenge, request, action, price, idempotencyKey)
+	applied, err := s.dispatch(ctx, challenge, request, action, price, idempotencyKey)
 	if err != nil {
-		return core.Receipt{}, core.WrapError(core.ErrCodeInvalidPayload, "session action refused", err)
+		return SessionVerification{}, core.WrapError(core.ErrCodeInvalidPayload, "session action refused", err)
 	}
 	externalID := ""
 	if request.ExternalID != nil {
 		externalID = *request.ExternalID
 	}
-	return successReceipt(reference, credential.Challenge.ID, externalID), nil
+	return SessionVerification{
+		Receipt: successReceipt(applied.reference, credential.Challenge.ID, externalID),
+		Outcome: applied.outcome,
+	}, nil
 }
 
-// dispatch runs one session action and returns the receipt reference.
+// appliedAction is one dispatched action's receipt reference and outcome.
+type appliedAction struct {
+	reference string
+	outcome   SessionOutcome
+}
+
+func applied(reference string) appliedAction {
+	return appliedAction{reference: reference, outcome: SessionOutcomeApplied}
+}
+
+// dispatch runs one session action and returns the receipt reference and
+// whether this request applied it or replayed an earlier one.
 func (s *Session) dispatch(ctx context.Context, challenge core.PaymentChallenge, request intents.SessionRequest,
-	action intents.SessionAction, price uint64, idempotencyKey string) (string, error) {
+	action intents.SessionAction, price uint64, idempotencyKey string) (appliedAction, error) {
 	switch {
 	case action.Open != nil:
 		if challenge.IsExpired(time.Now()) {
-			return "", core.NewError(core.ErrCodeChallengeExpired, fmt.Sprintf("challenge expired at %s", challenge.Expires))
+			return appliedAction{}, core.NewError(core.ErrCodeChallengeExpired, fmt.Sprintf("challenge expired at %s", challenge.Expires))
 		}
 		open, err := openContext(challenge, request)
 		if err != nil {
-			return "", err
+			return appliedAction{}, err
 		}
-		state, err := s.core.ProcessOpen(ctx, action.Open, open)
+		accepted, err := s.core.ProcessOpenWithOutcome(ctx, action.Open, open)
 		if err != nil {
-			return "", err
+			return appliedAction{}, err
 		}
-		s.touch(state.ChannelID)
-		return state.ChannelID, nil
+		s.touch(accepted.State.ChannelID)
+		return appliedAction{reference: accepted.State.ChannelID, outcome: accepted.Outcome}, nil
 	case action.Voucher != nil:
+		// An exact voucher replay is refused, not replayed: each voucher
+		// authorizes one request.
 		cumulative, err := s.core.VerifyVoucher(ctx, action.Voucher, price)
 		if err != nil {
-			return "", err
+			return appliedAction{}, err
 		}
 		s.touch(action.Voucher.ChannelID)
-		return action.Voucher.ChannelID + ":" + strconv.FormatUint(cumulative, 10), nil
+		return applied(action.Voucher.ChannelID + ":" + strconv.FormatUint(cumulative, 10)), nil
 	case action.Use != nil:
 		charge, err := s.core.ProcessUse(ctx, action.Use, challenge.ID, idempotencyKey)
 		if err != nil {
-			return "", err
+			return appliedAction{}, err
 		}
 		s.touch(action.Use.ChannelID)
-		return action.Use.ChannelID + ":" + charge.Voucher.Data.CumulativeAmount + ":" + charge.Voucher.Signature, nil
+		outcome := SessionOutcomeApplied
+		if charge.Replay {
+			outcome = SessionOutcomeReplayed
+		}
+		reference := action.Use.ChannelID + ":" + charge.Voucher.Data.CumulativeAmount + ":" + charge.Voucher.Signature
+		return appliedAction{reference: reference, outcome: outcome}, nil
 	case action.TopUp != nil:
-		if _, err := s.core.ProcessTopUp(ctx, action.TopUp); err != nil {
-			return "", err
+		accepted, err := s.core.ProcessTopUpWithOutcome(ctx, action.TopUp)
+		if err != nil {
+			return appliedAction{}, err
 		}
 		s.touch(action.TopUp.ChannelID)
-		return action.TopUp.ChannelID, nil
+		return appliedAction{reference: action.TopUp.ChannelID, outcome: accepted.Outcome}, nil
 	case action.Close != nil:
-		return s.handleClose(ctx, action.Close)
+		reference, err := s.handleClose(ctx, action.Close)
+		if err != nil {
+			return appliedAction{}, err
+		}
+		return applied(reference), nil
 	default:
-		return "", fmt.Errorf("unknown session action")
+		return appliedAction{}, fmt.Errorf("unknown session action")
 	}
 }
 

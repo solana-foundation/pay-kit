@@ -357,44 +357,82 @@ func (s *SessionServer) methodDetails(blockhash string, slot uint64) (intents.Se
 	return details, nil
 }
 
+// SessionOutcome says whether a verified action changed channel state now
+// or had already been applied by an earlier identical request. A replayed
+// request must not be served again (draft-solana-session-00 §Concurrency
+// and Idempotency).
+type SessionOutcome uint8
+
+const (
+	// SessionOutcomeApplied: this request applied the action.
+	SessionOutcomeApplied SessionOutcome = iota + 1
+	// SessionOutcomeReplayed: an earlier identical request applied it; this
+	// one changed nothing and is answered with the receipt alone.
+	SessionOutcomeReplayed
+)
+
+// SessionAcceptance is the channel state after an open or top-up and
+// whether this request applied it.
+type SessionAcceptance struct {
+	State   ChannelState
+	Outcome SessionOutcome
+}
+
 // ProcessOpen validates an open credential against its challenge, verifies
 // and broadcasts the open transaction, and records the channel. A replay of
 // the same open returns the stored state without resetting its watermark.
 func (s *SessionServer) ProcessOpen(ctx context.Context, payload *intents.OpenPayload, open SessionOpenContext) (ChannelState, error) {
+	accepted, err := s.ProcessOpenWithOutcome(ctx, payload, open)
+	return accepted.State, err
+}
+
+// ProcessOpenWithOutcome is ProcessOpen reporting whether the open was a
+// replay of one already recorded.
+func (s *SessionServer) ProcessOpenWithOutcome(ctx context.Context, payload *intents.OpenPayload, open SessionOpenContext) (SessionAcceptance, error) {
 	lock := s.channelLock(payload.ChannelID)
 	lock.Lock()
 	defer lock.Unlock()
 
 	validated, err := s.ValidateOpenRequest(payload, open)
 	if err != nil {
-		return ChannelState{}, err
+		return SessionAcceptance{}, err
 	}
 	fresh := s.openedChannel(payload, open, validated)
 	existing, err := s.store.GetChannel(ctx, payload.ChannelID)
 	if err != nil {
-		return ChannelState{}, err
+		return SessionAcceptance{}, err
 	}
 	if existing != nil {
-		return *existing, checkOpenReplay(existing, &fresh)
+		if err := checkOpenReplay(existing, &fresh); err != nil {
+			return SessionAcceptance{}, err
+		}
+		return SessionAcceptance{State: *existing, Outcome: SessionOutcomeReplayed}, nil
 	}
 	if err := s.checkOpenSlotIsCurrent(ctx, uint64(payload.OpenSlot)); err != nil {
-		return ChannelState{}, err
+		return SessionAcceptance{}, err
 	}
 	if s.config.VerifyOpenTx == nil {
-		return ChannelState{}, fmt.Errorf("open transaction verification requires a configured RPC verifier")
+		return SessionAcceptance{}, fmt.Errorf("open transaction verification requires a configured RPC verifier")
 	}
 	if err := s.config.VerifyOpenTx(ctx, payload, open); err != nil {
-		return ChannelState{}, fmt.Errorf("open tx verification failed: %w", err)
+		return SessionAcceptance{}, fmt.Errorf("open tx verification failed: %w", err)
 	}
 	fresh.LastActivityAtMs = time.Now().UnixMilli()
-	return s.store.UpdateChannel(ctx, payload.ChannelID, func(current *ChannelState) (ChannelState, error) {
+	outcome := SessionOutcomeApplied
+	state, err := s.store.UpdateChannel(ctx, payload.ChannelID, func(current *ChannelState) (ChannelState, error) {
 		// Atomic check-and-insert: a replayed open must never overwrite
 		// existing state (it would reset the voucher watermark).
 		if current != nil {
+			outcome = SessionOutcomeReplayed
 			return *current, checkOpenReplay(current, &fresh)
 		}
+		outcome = SessionOutcomeApplied
 		return fresh, nil
 	})
+	if err != nil {
+		return SessionAcceptance{}, err
+	}
+	return SessionAcceptance{State: state, Outcome: outcome}, nil
 }
 
 // openedChannel is the record a verified open creates.
@@ -566,15 +604,22 @@ func (s *SessionServer) TopUpChannel(ctx context.Context, payload *intents.TopUp
 }
 
 // ProcessTopUp verifies and broadcasts a top-up and credits the deposit
-// exactly once per transaction.
+// once per landed transaction.
 func (s *SessionServer) ProcessTopUp(ctx context.Context, payload *intents.TopUpPayload) (ChannelState, error) {
+	accepted, err := s.ProcessTopUpWithOutcome(ctx, payload)
+	return accepted.State, err
+}
+
+// ProcessTopUpWithOutcome is ProcessTopUp reporting whether the top-up's
+// transaction had already been credited.
+func (s *SessionServer) ProcessTopUpWithOutcome(ctx context.Context, payload *intents.TopUpPayload) (SessionAcceptance, error) {
 	lock := s.channelLock(payload.ChannelID)
 	lock.Lock()
 	defer lock.Unlock()
 
 	state, amount, err := s.TopUpChannel(ctx, payload)
 	if err != nil {
-		return ChannelState{}, err
+		return SessionAcceptance{}, err
 	}
 	// The replay key is the id of the transaction that is broadcast. A
 	// sponsored top-up arrives with the sponsor's slot 0 empty, so its id
@@ -582,24 +627,33 @@ func (s *SessionServer) ProcessTopUp(ctx context.Context, payload *intents.TopUp
 	// client's bytes would make every later sponsored top-up a "replay".
 	prepared, err := s.PrepareTopUpTransaction(payload, state, amount)
 	if err != nil {
-		return ChannelState{}, err
+		return SessionAcceptance{}, err
 	}
 	if prepared.Tx.Signatures[0].IsZero() {
-		return ChannelState{}, fmt.Errorf("top-up transaction id is missing after co-signing")
+		return SessionAcceptance{}, fmt.Errorf("top-up transaction id is missing after co-signing")
 	}
 	signature := prepared.Tx.Signatures[0].String()
 	if containsString(state.ProcessedTopUpSignatures, signature) {
-		return state, nil
+		return SessionAcceptance{State: state, Outcome: SessionOutcomeReplayed}, nil
 	}
 	if s.config.VerifyTopUpTx == nil {
-		return ChannelState{}, fmt.Errorf("top-up transaction verification requires a configured RPC verifier")
+		return SessionAcceptance{}, fmt.Errorf("top-up transaction verification requires a configured RPC verifier")
 	}
 	if err := s.config.VerifyTopUpTx(ctx, payload); err != nil {
-		return ChannelState{}, fmt.Errorf("top-up tx verification failed: %w", err)
+		return SessionAcceptance{}, fmt.Errorf("top-up tx verification failed: %w", err)
 	}
-	return s.store.UpdateChannel(ctx, payload.ChannelID, func(current *ChannelState) (ChannelState, error) {
+	outcome := SessionOutcomeApplied
+	credited, err := s.store.UpdateChannel(ctx, payload.ChannelID, func(current *ChannelState) (ChannelState, error) {
+		outcome = SessionOutcomeApplied
+		if current != nil && containsString(current.ProcessedTopUpSignatures, signature) {
+			outcome = SessionOutcomeReplayed
+		}
 		return creditTopUp(current, payload.ChannelID, amount, signature)
 	})
+	if err != nil {
+		return SessionAcceptance{}, err
+	}
+	return SessionAcceptance{State: credited, Outcome: outcome}, nil
 }
 
 func creditTopUp(current *ChannelState, channelID string, amount uint64, signature string) (ChannelState, error) {

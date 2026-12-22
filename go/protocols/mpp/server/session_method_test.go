@@ -160,9 +160,9 @@ func TestSessionLifecycleEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt, err := session.VerifyCredential(ctx, credentialFor(t, challenge, voucher), "")
-	if err != nil || receipt.Reference != open.ChannelID+":100" {
-		t.Fatalf("voucher: %v %+v", err, receipt)
+	verified, err := session.VerifyCredential(ctx, credentialFor(t, challenge, voucher), "")
+	if err != nil || verified.Receipt.Reference != open.ChannelID+":100" || verified.Outcome != SessionOutcomeApplied {
+		t.Fatalf("voucher: %v %+v", err, verified)
 	}
 	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, voucher), ""); err == nil {
 		t.Fatal("a replayed voucher was accepted")

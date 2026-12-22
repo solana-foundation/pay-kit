@@ -49,16 +49,18 @@ func TestTopUpCreditsAFinalizedDepositOnce(t *testing.T) {
 	ctx := context.Background()
 	topUp := opened.topUp(t, 500, 1500, nil)
 	credential := credentialFor(t, opened.challenge, topUp)
-	receipt, err := opened.session.VerifyCredential(ctx, credential, "")
+	verified, err := opened.session.VerifyCredential(ctx, credential, "")
 	if err != nil {
 		t.Fatalf("top up: %v", err)
 	}
-	if receipt.Reference != opened.channelID || opened.deposit(t) != 1500 {
-		t.Fatalf("receipt %+v, deposit %d", receipt, opened.deposit(t))
+	if verified.Receipt.Reference != opened.channelID || verified.Outcome != SessionOutcomeApplied || opened.deposit(t) != 1500 {
+		t.Fatalf("verified %+v, deposit %d", verified, opened.deposit(t))
 	}
-	// The same top-up again is recognised by its signature and not credited twice.
-	if _, err := opened.session.VerifyCredential(ctx, credential, ""); err != nil {
-		t.Fatalf("replayed top up: %v", err)
+	// The same top-up again is recognised by its signature, reported as a
+	// replay and not credited twice.
+	replayed, err := opened.session.VerifyCredential(ctx, credential, "")
+	if err != nil || replayed.Outcome != SessionOutcomeReplayed {
+		t.Fatalf("replayed top up: %v %+v", err, replayed)
 	}
 	if opened.deposit(t) != 1500 {
 		t.Fatalf("a replayed top up was credited again: %d", opened.deposit(t))
