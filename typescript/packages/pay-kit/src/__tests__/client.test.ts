@@ -425,6 +425,60 @@ describe('createPayKitClient', () => {
         });
     });
 
+    it.each([
+        ['2000000', 'second', 200],
+        ['800000', 'first', 200],
+        ['2000000', 'second', 402],
+    ])(
+        'uses the first authorized MPP charge with %s offered first, selecting %s and returning %i',
+        async (firstAmount, selected, paidStatus) => {
+            const recipient = (await generateKeyPairSigner()).address;
+            const headers = new Headers();
+            for (const [id, amount] of [
+                ['first', firstAmount],
+                ['second', '500000'],
+                ['third', '250000'],
+            ] as const) {
+                headers.append(
+                    'www-authenticate',
+                    Challenge.serialize({
+                        id,
+                        intent: 'charge',
+                        method: 'solana',
+                        realm: 'test',
+                        request: {
+                            amount,
+                            currency: 'USDC',
+                            methodDetails: {
+                                decimals: 6,
+                                network: 'mainnet',
+                                tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                                recentBlockhash: 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N',
+                            },
+                            recipient,
+                        },
+                    }),
+                );
+            }
+            mockFetch.mockResolvedValueOnce(new Response(null, { headers, status: 402 }));
+            mockFetch.mockResolvedValueOnce(response(paidStatus));
+            const client = await createPayKitClient({ accept: ['mpp'], rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(paidStatus);
+            expect(mockFetch).toHaveBeenCalledTimes(2);
+            const paidRequest = mockFetch.mock.calls[1]?.[0];
+            if (!(paidRequest instanceof Request)) throw new Error('missing paid request');
+            const authorization = paidRequest.headers.get('authorization');
+            if (!authorization?.startsWith('Payment ')) throw new Error('missing MPP credential');
+            const credential = JSON.parse(
+                Buffer.from(authorization.slice('Payment '.length), 'base64url').toString(),
+            ) as {
+                challenge: { id: string };
+            };
+            expect(credential.challenge.id).toBe(selected);
+        },
+    );
+
     describe('MPP charge transaction versions', () => {
         /** Pays a USDC charge advertising `[0, 1]` and returns the message version byte of the credential. */
         async function payMppCharge(maxTransactionVersion?: 0 | 1): Promise<number> {

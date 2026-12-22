@@ -160,6 +160,46 @@ def test_destinations_must_be_valid_and_add_up_to_the_amount(destinations: tuple
     assert raised.value.rejections[0].code == "invalid_challenge_terms"
 
 
+@pytest.mark.parametrize(
+    ("first_amount", "selected", "paid_status"),
+    [("2000000", "500000", 200), ("800000", "800000", 200), ("2000000", "500000", 402)],
+)
+async def test_mpp_pays_first_authorized_charge(
+    monkeypatch: pytest.MonkeyPatch, first_amount: str, selected: str, paid_status: int
+) -> None:
+    headers = []
+    for amount in (first_amount, "500000", "250000"):
+        offer = PaymentChallenge.with_secret_key(
+            secret_key="secret",
+            realm="api",
+            method="solana",
+            intent="charge",
+            request=encode_json(
+                {"amount": amount, "currency": "USDC", "recipient": PAYEE, "methodDetails": {"network": "mainnet"}}
+            ),
+        )
+        headers.append(("www-authenticate", format_www_authenticate(offer)))
+
+    inner = MockTransport([httpx.Response(402, headers=headers), httpx.Response(paid_status)])
+    build = AsyncMock(return_value="Payment credential")
+    monkeypatch.setattr("solana_pay_kit.client.client.build_credential_header", build)
+    transport = PermissionedPaymentTransport(
+        MagicMock(),
+        MagicMock(),
+        network="mainnet",
+        permissions=ClientPermissions.builder().build(),
+        protocols=("mpp",),
+        base_transport=inner,
+    )
+
+    result = await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+
+    assert result.status_code == paid_status
+    assert len(inner.requests) == 2
+    build.assert_awaited_once()
+    assert build.call_args.kwargs["challenge"].decode_request()["amount"] == selected
+
+
 async def test_mpp_split_to_an_unapproved_recipient_is_not_signed(monkeypatch: pytest.MonkeyPatch) -> None:
     challenge = PaymentChallenge.with_secret_key(
         secret_key="secret",
@@ -213,6 +253,55 @@ async def test_mpp_split_to_an_unapproved_recipient_is_not_signed(monkeypatch: p
             assert SPLIT in raised.value.rejections[0].message
             build.assert_not_called()
             assert len(inner.requests) == 1
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_x402_skips_the_cheapest_offer_when_denied(monkeypatch: pytest.MonkeyPatch, version: int) -> None:
+    asset = resolve_stablecoin_mint("USDC", "mainnet")
+    common = {
+        "scheme": "exact",
+        "network": SOLANA_MAINNET_CAIP2,
+        "payTo": PAYEE,
+        "maxTimeoutSeconds": 60,
+    }
+    amount_field = "maxAmountRequired" if version == 1 else "amount"
+    accepts = [
+        {**common, amount_field: "100000", "asset": UNKNOWN_MINT},
+        {**common, amount_field: "800000", "asset": asset},
+        {**common, amount_field: "500000", "asset": asset},
+    ]
+    envelope = json.dumps({"x402Version": version, "accepts": accepts})
+    header = "X-PAYMENT" if version == 1 else "PAYMENT-SIGNATURE"
+    probe = (
+        httpx.Response(402, content=envelope)
+        if version == 1
+        else httpx.Response(402, headers={"payment-required": base64.b64encode(envelope.encode()).decode()})
+    )
+    build = AsyncMock(return_value="credential")
+    monkeypatch.setattr(
+        "solana_pay_kit.client.client.build_payment_header_legacy"
+        if version == 1
+        else "solana_pay_kit.client.client.build_payment_header",
+        build,
+    )
+    inner = MockTransport([probe, httpx.Response(200)])
+    transport = PermissionedPaymentTransport(
+        MagicMock(),
+        MagicMock(),
+        network="mainnet",
+        permissions=ClientPermissions.builder().build(),
+        protocols=("x402",),
+        base_transport=inner,
+    )
+
+    result = await transport.handle_async_request(httpx.Request("GET", "https://api.example/paid"))
+
+    assert result.status_code == 200
+    assert len(inner.requests) == 2
+    assert inner.requests[1].headers[header] == "credential"
+    build.assert_awaited_once()
+    assert build.call_args.args[2][amount_field] == "500000"
+    assert build.call_args.args[2]["asset"] == asset
 
 
 async def test_x402_split_recipients_are_authorized_before_signing() -> None:
@@ -468,7 +557,7 @@ async def test_x402_offer_without_network_is_not_signed(monkeypatch: pytest.Monk
         offer["network"] = network
     # Hand the transport the offer directly: the selector already skips
     # network-less offers, and the permission layer must not rely on that.
-    monkeypatch.setattr("solana_pay_kit.client.client.parse_x402_challenge_with_version", lambda *_args: (offer, 2))
+    monkeypatch.setattr("solana_pay_kit.client.client.parse_x402_challenges_with_version", lambda *_args: ([offer], 2))
 
     async def x402_credential(*_args: object, **_kwargs: object) -> str:
         return "x402 credential"
@@ -562,7 +651,7 @@ async def test_x402_v1_offer_is_approved_on_max_amount_required(
         amount_field: amount,
         "payTo": PAYEE,
     }
-    monkeypatch.setattr("solana_pay_kit.client.client.parse_x402_challenge_with_version", lambda *_args: (offer, 1))
+    monkeypatch.setattr("solana_pay_kit.client.client.parse_x402_challenges_with_version", lambda *_args: ([offer], 1))
 
     async def x402_credential(*_args: object, **_kwargs: object) -> str:
         return "x402 credential"
@@ -897,7 +986,7 @@ async def test_denied_x402_offer_falls_back_to_mpp(
         "payTo": UNKNOWN_MINT,
     }
     monkeypatch.setattr(
-        "solana_pay_kit.client.client.parse_x402_challenge_with_version", lambda *_args: (devnet_offer, 2)
+        "solana_pay_kit.client.client.parse_x402_challenges_with_version", lambda *_args: ([devnet_offer], 2)
     )
     inner = MockTransport([_dual_offer(), httpx.Response(200)])
 

@@ -16,7 +16,7 @@ import type { KeyPairSigner } from '@solana/kit';
 import {
     Challenge,
     resolveStablecoinMint,
-    selectSolanaChargeChallengeFromResponse,
+    selectSolanaChargeChallenge,
     serializeSubscriptionAccessCredential,
     solana,
 } from '@solana/mpp/client';
@@ -365,15 +365,22 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                 'Session payments are streaming; use the dedicated session client (createSessionFetch), not client.fetch.',
             );
         }
-        const challenge = selectSolanaChargeChallengeFromResponse(probe);
-        if (challenge) {
+        const charges = Challenge.fromResponseList(probe)
+            .map(candidate => selectSolanaChargeChallenge([candidate]))
+            .filter(candidate => candidate !== undefined);
+        if (charges.length === 0) {
+            return intent === 'subscription' ? await payMppSubscription(attempt) : undefined;
+        }
+
+        for (const challenge of charges) {
             const challengeNetwork = normalizeNetwork(challenge.request.methodDetails.network ?? 'mainnet', network);
             const mint = resolveStablecoinMint(challenge.request.currency, challengeNetwork);
-            if (!mint) return undefined;
-            let authorizationHeader: string | undefined;
+            if (!mint) continue;
+
+            let authorization;
             try {
                 const amount = challengeAmount(challenge.request.amount);
-                const authorization = permissions.authorize({
+                authorization = permissions.authorize({
                     amount,
                     destinations: chargeDestinations(
                         challenge.request.recipient,
@@ -384,6 +391,14 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                     network: challengeNetwork,
                     origin,
                 });
+            } catch (error) {
+                recordUnpaid(attempt, error);
+                if (error instanceof PermissionDeniedError) continue;
+                return undefined;
+            }
+
+            let authorizationHeader: string;
+            try {
                 const method = solana.charge({
                     expectedNetwork: challengeNetwork,
                     maxAmount: authorization.maxAmountAtomic,
@@ -395,11 +410,12 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                 authorizationHeader = await method.createCredential({ challenge });
             } catch (error) {
                 recordUnpaid(attempt, error);
+                return undefined;
             }
-            if (authorizationHeader === undefined) return undefined;
             return await sendPaid(request, authorizationHeader);
         }
-        return intent === 'subscription' ? await payMppSubscription(attempt) : undefined;
+
+        return undefined;
     }
 
     /** The `subscription` half of {@link payMpp}: same contract. */

@@ -27,7 +27,7 @@ from solana_pay_kit.protocols.x402.client.exact.payment import (
     ChallengeSelection,
     build_payment_header,
     build_payment_header_legacy,
-    parse_x402_challenge_with_version,
+    parse_x402_challenges_with_version,
     x402_exact_pay_to,
 )
 from solana_pay_kit.protocols.x402.client.exact.transport import PAYMENT_SIGNATURE_HEADER
@@ -120,46 +120,48 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         Nothing here sends the paid request.
         """
         challenges = parse_www_authenticate_all(response.headers.get_list("www-authenticate"))
-        challenge = next(
-            (item for item in challenges if item.method == "solana" and item.intent == "charge"),
-            None,
-        )
-        if challenge is None:
-            return None
-        try:
-            raw = challenge.decode_request()
-            amount = _amount(raw.get("amount"))
-            currency: object = raw.get("currency")
-            details_value: object = raw.get("methodDetails")
-            invalid_details = details_value is not None and not isinstance(details_value, dict)
-            if not isinstance(currency, str) or invalid_details:
-                raise _invalid("invalid MPP charge terms")
-            details = {} if details_value is None else cast("dict[str, object]", details_value)
-            challenge_network = details.get("network")
-            if challenge_network is not None and not isinstance(challenge_network, str):
-                raise _invalid("invalid MPP network")
-            # draft-solana-charge-00: methodDetails.network "Defaults to
-            # "mainnet" if omitted". x402 has no such default.
-            network = _network(challenge_network or "mainnet", self._network)
-            mint = resolve_stablecoin_mint(currency, network) or currency
-            destinations = _charge_destinations(raw.get("recipient"), amount, details.get("splits"))
-            authorized = self._permissions.authorize(
-                PaymentCandidate(amount, mint, network, origin, destinations=destinations)
-            )
-            header = await build_credential_header(
-                signer=self._signer,
-                rpc_client=self._rpc,
-                challenge=challenge,
-                max_amount_base_units=authorized.max_amount_atomic,
-                expected_network=challenge_network,
-            )
-        except PermissionDeniedError as exc:
-            rejections.extend(exc.rejections)
-            return None
-        except Exception:  # noqa: BLE001 - an unusable MPP offer may fall back to the next protocol
-            logger.warning("failed to build MPP payment credential", exc_info=True)
-            return None
-        return _Credential("authorization", header)
+        for challenge in challenges:
+            if challenge.method != "solana" or challenge.intent != "charge":
+                continue
+            try:
+                raw = challenge.decode_request()
+                amount = _amount(raw.get("amount"))
+                currency: object = raw.get("currency")
+                details_value: object = raw.get("methodDetails")
+                invalid_details = details_value is not None and not isinstance(details_value, dict)
+                if not isinstance(currency, str) or invalid_details:
+                    raise _invalid("invalid MPP charge terms")
+                details = {} if details_value is None else cast("dict[str, object]", details_value)
+                challenge_network = details.get("network")
+                if challenge_network is not None and not isinstance(challenge_network, str):
+                    raise _invalid("invalid MPP network")
+                # draft-solana-charge-00: methodDetails.network "Defaults to
+                # "mainnet" if omitted". x402 has no such default.
+                network = _network(challenge_network or "mainnet", self._network)
+                mint = resolve_stablecoin_mint(currency, network) or currency
+                destinations = _charge_destinations(raw.get("recipient"), amount, details.get("splits"))
+                try:
+                    authorized = self._permissions.authorize(
+                        PaymentCandidate(amount, mint, network, origin, destinations=destinations)
+                    )
+                except PermissionDeniedError as exc:
+                    rejections.extend(exc.rejections)
+                    continue
+                header = await build_credential_header(
+                    signer=self._signer,
+                    rpc_client=self._rpc,
+                    challenge=challenge,
+                    max_amount_base_units=authorized.max_amount_atomic,
+                    expected_network=challenge_network,
+                )
+            except PermissionDeniedError as exc:
+                rejections.extend(exc.rejections)
+                return None
+            except Exception:  # noqa: BLE001 - an unusable MPP offer may fall back to the next protocol
+                logger.warning("failed to build MPP payment credential", exc_info=True)
+                return None
+            return _Credential("authorization", header)
+        return None
 
     async def _x402_credential(
         self,
@@ -174,51 +176,57 @@ class PermissionedPaymentTransport(httpx.AsyncBaseTransport):
         Nothing here sends the paid request.
         """
         body = response.text if response.content else None
-        requirement, version = parse_x402_challenge_with_version(
+        requirements, version = parse_x402_challenges_with_version(
             dict(response.headers),
             body,
             ChallengeSelection(network=self._network),
         )
-        if requirement is None:
-            return None
-        try:
-            network = _network(requirement.get("network"), self._network)
-            # The same fields build_payment signs (RULINGS X1): payTo
-            # and asset come from their x402 fields only, so a legacy
-            # alias such as recipient is ignored. The amount alone
-            # falls back to the v1 maxAmountRequired, exactly as the
-            # builder reads it, so approval and transfer agree.
-            terms = cast("dict[str, object]", requirement)
-            raw_amount = terms.get("amount")
-            if raw_amount is None:
-                raw_amount = terms.get("maxAmountRequired")
-            amount = _amount(raw_amount)
-            asset = requirement.get("asset")
-            if uses_split_terms(terms):
+        for requirement in requirements:
+            try:
+                network = _network(requirement.get("network"), self._network)
+                # The same fields build_payment signs (RULINGS X1): payTo
+                # and asset come from their x402 fields only, so a legacy
+                # alias such as recipient is ignored. The amount alone
+                # falls back to the v1 maxAmountRequired, exactly as the
+                # builder reads it, so approval and transfer agree.
+                terms = cast("dict[str, object]", requirement)
+                raw_amount = terms.get("amount")
+                if raw_amount is None:
+                    raw_amount = terms.get("maxAmountRequired")
+                amount = _amount(raw_amount)
+                asset = requirement.get("asset")
+                if uses_split_terms(terms):
+                    try:
+                        legs = payment_legs({**requirement, "amount": str(amount)})
+                    except ValueError as error:
+                        raise _invalid(str(error)) from error
+                    destinations = tuple(PaymentDestination(leg.owner, leg.amount) for leg in legs)
+                else:
+                    destinations = (PaymentDestination(x402_exact_pay_to(requirement), amount),)
                 try:
-                    legs = payment_legs({**requirement, "amount": str(amount)})
-                except ValueError as error:
-                    raise _invalid(str(error)) from error
-                destinations = tuple(PaymentDestination(leg.owner, leg.amount) for leg in legs)
-            else:
-                destinations = (PaymentDestination(x402_exact_pay_to(requirement), amount),)
-            self._permissions.authorize(PaymentCandidate(amount, asset, network, origin, destinations=destinations))
-            legacy = version == X402_VERSION_V1
-            builder = build_payment_header_legacy if legacy else build_payment_header
-            header = await builder(
-                self._signer,
-                self._rpc,
-                requirement,
-                recent_blockhash_provider=self._recent_blockhash_provider,
-            )
-        except PermissionDeniedError as exc:
-            rejections.extend(exc.rejections)
-            return None
-        except Exception:  # noqa: BLE001 - an unusable x402 offer may fall back to the next protocol
-            logger.warning("failed to build x402 payment credential", exc_info=True)
-            return None
-        name = X402_LEGACY_PAYMENT_HEADER if legacy else PAYMENT_SIGNATURE_HEADER
-        return _Credential(name, header)
+                    self._permissions.authorize(
+                        PaymentCandidate(amount, asset, network, origin, destinations=destinations)
+                    )
+                except PermissionDeniedError as exc:
+                    rejections.extend(exc.rejections)
+                    continue
+                legacy = version == X402_VERSION_V1
+                builder = build_payment_header_legacy if legacy else build_payment_header
+                header = await builder(
+                    self._signer,
+                    self._rpc,
+                    requirement,
+                    recent_blockhash_provider=self._recent_blockhash_provider,
+                )
+            except PermissionDeniedError as exc:
+                rejections.extend(exc.rejections)
+                return None
+            except Exception:  # noqa: BLE001 - an unusable x402 offer may fall back to the next protocol
+                logger.warning("failed to build x402 payment credential", exc_info=True)
+                return None
+            name = X402_LEGACY_PAYMENT_HEADER if legacy else PAYMENT_SIGNATURE_HEADER
+            return _Credential(name, header)
+        return None
 
     async def _retry(self, request: httpx.Request, credential: _Credential) -> httpx.Response:
         headers = dict(request.headers)

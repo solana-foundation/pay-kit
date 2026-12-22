@@ -189,11 +189,21 @@ def parse_x402_challenge_with_version(
     go ``ParseChallengeVersioned`` / swift ``parseX402ChallengeWithVersion``.
     Returns ``(None, X402_VERSION)`` when no supported offer matches.
     """
+    offers, version = parse_x402_challenges_with_version(headers, body, selection)
+    return (offers[0], version) if offers else (None, X402_VERSION)
+
+
+def parse_x402_challenges_with_version(
+    headers: Mapping[str, str],
+    body: str | None,
+    selection: ChallengeSelection,
+) -> tuple[list[X402AcceptsEntry], int]:
+    """Rank offers from the first supported envelope for policy selection."""
     header_value = _lookup_header(headers, "payment-required")
     if header_value:
-        offer, version = _select_from_header(header_value, selection)
-        if offer is not None:
-            return offer, version
+        offers, version = _select_from_header(header_value, selection)
+        if offers:
+            return offers, version
 
     # Legacy precedence after the canonical (v2) header: the ``X-PAYMENT-REQUIRED``
     # header carries the legacy challenge as a plain (not base64) JSON object, the
@@ -202,19 +212,19 @@ def parse_x402_challenge_with_version(
     # (rust/crates/x402/src/client/exact/payment.rs:246-253).
     legacy_header = _lookup_header(headers, X402_LEGACY_PAYMENT_REQUIRED_HEADER)
     if legacy_header:
-        offer, version = _select_from_body(legacy_header, selection)
-        if offer is not None:
-            return offer, version
+        offers, version = _select_from_body(legacy_header, selection)
+        if offers:
+            return offers, version
 
     # Final fallback: the legacy 402 JSON body ``{"accepts": [...]}`` with plain
     # SVM network slugs and ``maxAmountRequired``. Mirrors rust ``parse_accepts_
     # body`` (payment.rs:255-259).
     if body is not None:
-        offer, version = _select_from_body(body, selection)
-        if offer is not None:
-            return offer, version
+        offers, version = _select_from_body(body, selection)
+        if offers:
+            return offers, version
 
-    return None, X402_VERSION
+    return [], X402_VERSION
 
 
 def _lookup_header(headers: Mapping[str, str], name: str) -> str | None:
@@ -225,36 +235,36 @@ def _lookup_header(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
-def _select_from_header(header_value: str, selection: ChallengeSelection) -> tuple[X402AcceptsEntry | None, int]:
+def _select_from_header(header_value: str, selection: ChallengeSelection) -> tuple[list[X402AcceptsEntry], int]:
     try:
         decoded = base64.b64decode(header_value, validate=True)
         envelope = json.loads(decoded)
     except Exception:  # noqa: BLE001 - any decode failure means "no challenge here"
-        return None, X402_VERSION
+        return [], X402_VERSION
     return _select_from_envelope(envelope, selection)
 
 
-def _select_from_body(body: str, selection: ChallengeSelection) -> tuple[X402AcceptsEntry | None, int]:
+def _select_from_body(body: str, selection: ChallengeSelection) -> tuple[list[X402AcceptsEntry], int]:
     try:
         envelope = json.loads(body)
     except Exception:  # noqa: BLE001
-        return None, X402_VERSION
+        return [], X402_VERSION
     return _select_from_envelope(envelope, selection)
 
 
-def _select_from_envelope(envelope: object, selection: ChallengeSelection) -> tuple[X402AcceptsEntry | None, int]:
+def _select_from_envelope(envelope: object, selection: ChallengeSelection) -> tuple[list[X402AcceptsEntry], int]:
     if not isinstance(envelope, dict):
-        return None, X402_VERSION
+        return [], X402_VERSION
     envelope_dict = cast("dict[str, object]", envelope)
     raw_version = envelope_dict.get("x402Version")
     version = raw_version if isinstance(raw_version, int) else X402_VERSION
     accepts_raw = envelope_dict.get("accepts")
     if not isinstance(accepts_raw, list):
-        return None, version
+        return [], version
     entries = cast("list[object]", accepts_raw)
     accepts = [cast("dict[str, object]", entry) for entry in entries if isinstance(entry, dict)]
     _attach_envelope_resource(envelope_dict, accepts)
-    return _select_requirement(accepts, selection), version
+    return _rank_requirements(accepts, selection), version
 
 
 #: Private (non-wire) key under which the envelope-level v2 ``resource`` info is
@@ -360,10 +370,10 @@ def _currencies_match(offered: str, accepted: str, label: str) -> bool:
     return offered_mint == accepted_mint
 
 
-def _select_requirement(
+def _rank_requirements(
     accepts: list[dict[str, object]],
     selection: ChallengeSelection,
-) -> X402AcceptsEntry | None:
+) -> list[X402AcceptsEntry]:
     preferred = _caip2_for_selection(selection.network)
     label = _mints_label_for_caip2(preferred)
 
@@ -374,21 +384,15 @@ def _select_requirement(
 
     if selection.currencies is not None:
         for wanted in selection.currencies:
-            for offer in on_preferred:
-                if _currencies_match(_currency_of(offer), wanted, label):
-                    return cast("X402AcceptsEntry", offer)
-        # The client explicitly listed currencies; do not fall back to an
-        # unlisted one (mirror rust).
-        return None
+            matches = [offer for offer in on_preferred if _currencies_match(_currency_of(offer), wanted, label)]
+            if matches:
+                return [cast("X402AcceptsEntry", offer) for offer in matches]
+        return []
 
-    # No currency preference: pick the cheapest on the preferred network. Only
-    # a client that pinned no network falls back to the overall cheapest; a
-    # configured network is a requirement, never a preference (mirror rust).
+    # A configured network is a requirement. An unpinned client prefers
+    # mainnet. The stable sort keeps server order when amounts are equal.
     candidates = on_preferred if selection.network is not None else (on_preferred or solana)
-    if not candidates:
-        return None
-    cheapest = min(candidates, key=_amount_of)
-    return cast("X402AcceptsEntry", cheapest)
+    return [cast("X402AcceptsEntry", offer) for offer in sorted(candidates, key=_amount_of)]
 
 
 def _compute_unit_limit_ix(instruction_cls: Any, pubkey_cls: Any, units: int) -> Any:
