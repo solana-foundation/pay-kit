@@ -553,6 +553,8 @@ export class ActiveSession {
     readonly #channelId: string;
     #cumulative: bigint;
     #expiresAt: number;
+    /** The last voucher given to `recordVoucher`, always at the watermark. */
+    #recorded: SignedVoucher | undefined;
     readonly #signer: SessionSigner;
 
     constructor(channelId: string, signer: SessionSigner, options?: ActiveSession.Options);
@@ -622,10 +624,13 @@ export class ActiveSession {
                 `Voucher cumulative ${nextCumulative.toString()} must exceed current watermark ${this.#cumulative.toString()}`,
             );
         }
+        return await this.#sign(nextCumulative);
+    }
 
+    async #sign(cumulative: bigint): Promise<SignedVoucher> {
         const data: VoucherData = {
             channelId: this.#channelId,
-            cumulativeAmount: nextCumulative.toString(),
+            cumulativeAmount: cumulative.toString(),
             expiresAt: this.#expiresAt,
         };
 
@@ -670,6 +675,7 @@ export class ActiveSession {
         }
 
         this.#cumulative = cumulative;
+        this.#recorded = voucher;
     }
 
     /**
@@ -750,21 +756,31 @@ export class ActiveSession {
     }
 
     /**
-     * Builds a cooperative `close` action, optionally signing a final increment.
+     * Builds a cooperative `close` action. A close with `authentication` is the
+     * operator-signed path. A client-signed close always carries a voucher: a
+     * final increment when given, otherwise the voucher at the watermark. It
+     * throws before the first voucher.
      */
     async closeAction(finalIncrement?: AmountLike, authentication?: SessionAuthentication): Promise<SessionAction> {
         if (authentication) {
             return { action: 'close', authentication, channelId: this.#channelId };
         }
-        if (finalIncrement === undefined || parseAmount(finalIncrement, 'finalIncrement') === 0n) {
-            throw new Error('client-mode close requires a voucher');
-        }
+        const voucher =
+            finalIncrement === undefined || parseAmount(finalIncrement, 'finalIncrement') === 0n
+                ? await this.#watermarkVoucher()
+                : await this.signIncrement(finalIncrement);
 
-        return {
-            action: 'close',
-            channelId: this.#channelId,
-            voucher: await this.signIncrement(finalIncrement),
-        };
+        return { action: 'close', channelId: this.#channelId, voucher };
+    }
+
+    // The server matches the recorded voucher's signature, so prefer it; a
+    // resumed session has none and signs the same amount again.
+    async #watermarkVoucher(): Promise<SignedVoucher> {
+        if (this.#recorded) return this.#recorded;
+        if (this.#cumulative === 0n) {
+            throw new Error('client-mode close needs a voucher and nothing was spent on this channel yet');
+        }
+        return await this.#sign(this.#cumulative);
     }
 }
 
