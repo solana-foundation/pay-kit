@@ -308,9 +308,17 @@ class Session:
             description=options.description,
         )
 
-    async def verify_credential(self, credential: PaymentCredential, *, idempotency_key: str = "") -> Receipt:
+    async def verify_credential(
+        self,
+        credential: PaymentCredential,
+        *,
+        route: SessionChallengeOptions | None = None,
+        idempotency_key: str = "",
+    ) -> Receipt:
         """Verify a session Authorization credential: Tier-1 HMAC, the Tier-2
-        pinned-field backstop, then dispatch on the payload action. Challenge
+        pinned-field backstop, the challenged amount against ``route`` (the
+        options this route issues its challenges with; ``None`` is the
+        configured price), then dispatch on the payload action. Challenge
         expiry gates ``open`` only; an opened channel's stored authentication
         proof remains valid until idle timeout or closure.
         """
@@ -331,6 +339,7 @@ class Session:
 
         request = SessionRequest.from_dict(challenge.decode_request())
         self._verify_pinned_session_fields(credential, request)
+        self._verify_route_price(request.amount, route)
 
         try:
             action = SessionAction.from_dict(credential.payload)
@@ -383,7 +392,7 @@ class Session:
         if authorization:
             try:
                 receipt = await self.verify_credential(
-                    parse_authorization(authorization), idempotency_key=idempotency_key
+                    parse_authorization(authorization), route=challenge_options, idempotency_key=idempotency_key
                 )
                 return SessionGateResult(
                     ok=True,
@@ -406,6 +415,23 @@ class Session:
             headers=problem["headers"],
             body=problem["body"],
         )
+
+    def _verify_route_price(self, challenged: str, route: SessionChallengeOptions | None) -> None:
+        """Require the challenged amount to be this route's price. Routes
+        sharing a session share its secret, realm, recipient and currency, so
+        without it a challenge issued by a cheap route pays for a dear one."""
+        try:
+            price = _parse_session_u64(challenged, "amount")
+            expected = self._amount
+            if route is not None and route.amount != "":
+                expected = _parse_session_u64(route.amount, "route amount")
+        except ValueError as exc:
+            raise PaymentError(str(exc), code="invalid-payload") from exc
+        if price != expected:
+            raise PaymentError(
+                f"credential amount {price} does not match this route (expected {expected})",
+                code="challenge-route-mismatch",
+            )
 
     def _verify_pinned_session_fields(self, credential: PaymentCredential, request: Any) -> None:
         """Tier-2 backstop for session credentials: after Tier-1 HMAC confirms

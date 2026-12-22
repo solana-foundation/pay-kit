@@ -268,6 +268,7 @@ async def test_operator_use_survives_challenge_expiry_and_is_idempotent() -> Non
     refreshed = await session.challenge(SessionChallengeOptions(amount="999", expires="2030-01-01T00:00:00Z"))
     replay = await session.verify_credential(
         PaymentCredential(challenge=refreshed.to_echo(), payload=action.to_dict()),
+        route=SessionChallengeOptions(amount="999"),
         idempotency_key="request-1",
     )
     state = await store.get_channel(RECIPIENT)
