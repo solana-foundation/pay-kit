@@ -385,8 +385,13 @@ ids = [
   "cross/charge-build-v1-sponsored/typescript/lua",
   "cross/x402-build-duplicate-advertisement/python/lua",
   "cross/x402-build-v1-advertised/python/lua",
+  "cross/charge-build-v1-advertised/go/lua",
+  "cross/charge-build-v1-sol/go/lua",
+  "cross/charge-build-v1-sponsored/go/lua",
+  "cross/x402-build-duplicate-advertisement/go/lua",
+  "cross/x402-build-v1-advertised/go/lua",
 ]
-reason = "the existing Lua transaction-v1 decoder gap also affects the Python and TypeScript producers; these missing pairings were exposed by the complete matrix"
+reason = "the existing Lua transaction-v1 decoder gap also affects the Python, TypeScript and Go producers; these missing pairings were exposed by the complete matrix"
 tracking = "FINDINGS.md#txv1-lua"
 
 [[known_failing]]

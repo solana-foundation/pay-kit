@@ -248,6 +248,9 @@ ids = [
   "cross/charge-build-v1-sponsored/rust/php",
   "cross/charge-build-v1-sponsored/typescript/php",
   "cross/charge-build-v1-sponsored/python/php",
+  "cross/charge-build-v1-advertised/go/php",
+  "cross/charge-build-v1-sol/go/php",
+  "cross/charge-build-v1-sponsored/go/php",
 ]
 reason = "refuses a valid version-1 charge build (the Rust kit's, or another SDK's that the Rust judge accepts): the verifier cannot decode or admit version 1"
 tracking = "FINDINGS.md#txv1-php"
@@ -260,6 +263,8 @@ ids = [
   "cross/x402-build-v1-advertised/python/php",
   "cross/x402-build-duplicate-advertisement/typescript/php",
   "cross/x402-build-v1-advertised/typescript/php",
+  "cross/x402-build-duplicate-advertisement/go/php",
+  "cross/x402-build-v1-advertised/go/php",
 ]
 reason = "refuses a valid version-1 x402 build: the verifier cannot decode or admit version 1"
 tracking = "FINDINGS.md#txv1-php"

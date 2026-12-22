@@ -36,7 +36,6 @@ ids = [
 reason = "the offline verifier accepts a transfer without required ATA creation; token-account initialization failure is deferred to simulation, outside this static adapter"
 tracking = "FINDINGS.md#exact-prefunded-ata"
 ids = [
-  "cross/x402-split-build-prefunded-primary-ata/go/typescript",
   "cross/x402-split-build-prefunded-primary-ata/swift/typescript",
 ]
 

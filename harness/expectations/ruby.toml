@@ -216,6 +216,9 @@ ids = [
   "cross/charge-build-v1-sponsored/rust/ruby",
   "cross/charge-build-v1-sponsored/typescript/ruby",
   "cross/charge-build-v1-sponsored/python/ruby",
+  "cross/charge-build-v1-advertised/go/ruby",
+  "cross/charge-build-v1-sol/go/ruby",
+  "cross/charge-build-v1-sponsored/go/ruby",
 ]
 reason = "refuses a valid version-1 charge build (the Rust kit's, or another SDK's that the Rust judge accepts): the verifier cannot decode or admit version 1"
 tracking = "FINDINGS.md#txv1-ruby"
@@ -228,6 +231,8 @@ ids = [
   "cross/x402-build-v1-advertised/python/ruby",
   "cross/x402-build-duplicate-advertisement/typescript/ruby",
   "cross/x402-build-v1-advertised/typescript/ruby",
+  "cross/x402-build-duplicate-advertisement/go/ruby",
+  "cross/x402-build-v1-advertised/go/ruby",
 ]
 reason = "refuses a valid version-1 x402 build: the verifier cannot decode or admit version 1"
 tracking = "FINDINGS.md#txv1-ruby"

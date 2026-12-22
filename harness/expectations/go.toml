@@ -71,33 +71,6 @@ ids = [
 reason = "the x402 server adapter does not mount MPP_HARNESS_REPLAY_SOURCE_PATH, so the cheap route a cross-route payment comes from does not exist"
 tracking = "FINDINGS.md#x402-replay-route-missing"
 
-# Transaction versions (SIMD-0385; mpp-specs-txv1, x402-txv1).
-
-# Cross-verification of the transaction-version builds.
-
-[[known_failing]]
-ids = [
-  "cross/charge-build-duplicate-advertisement/swift/go",
-  "cross/charge-build-v1-large-memos/swift/go",
-  "cross/charge-build-v1-only-advertised/swift/go",
-]
-reason = "accepts a version-0 charge build the Rust verifier refuses: version 0 for a challenge advertising [1] only, or over the 1232-byte version-0 limit (mpp-specs-txv1 Transaction Versions)"
-tracking = "FINDINGS.md#txv1-go"
-
-[[known_failing]]
-ids = [
-  "cross/x402-split-build-eight-v1/swift/go",
-  "cross/x402-split-build-label-boundary/swift/go",
-  "cross/x402-split-build-label/swift/go",
-  "cross/x402-split-build-sponsored-ata/swift/go",
-  "cross/x402-split-build-token-2022/swift/go",
-  "cross/x402-split-build-v0/swift/go",
-  "cross/x402-split-build-v1-nine-atas/swift/go",
-  "cross/x402-split-build-v1/swift/go",
-]
-reason = "the verifier predates exact splits and disagrees with the Rust judge on split client builds"
-tracking = "FINDINGS.md#exact-split-sdk-gaps"
-
 [[known_failing]]
 reason = "the offline verifier accepts a transfer without required ATA creation; token-account initialization failure is deferred to simulation, outside this static adapter"
 tracking = "FINDINGS.md#exact-prefunded-ata"

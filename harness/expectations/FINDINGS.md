@@ -259,14 +259,12 @@ broadcasts).
 
 ## txv1-go
 
-**Cases:** the charge and x402 transaction-version vectors listed in `go.toml`
+**Cases:** none remaining
 **SDKs:** go
 
-No transaction-version negotiation: the Go SDK builds version 0 only
-(`go/paycore/solanatx/solanatx.go` `NewV0Transaction`), `DecodeTransaction`
-refuses every prefix but legacy and version 0, and no charge or x402 type
-carries `transactionVersions`. Session wire vectors are unsupported (the Go
-session types are on the superseded draft).
+Resolved: the Go SDK negotiates `transactionVersions` and builds and verifies
+version-1 charge and x402 transactions (`go/paycore/txv1`); its vectors and
+its cross cells for the Swift builds pass.
 
 **Cases:** the charge and x402 transaction-version vectors listed in `python.toml`
 ## txv1-swift
@@ -699,7 +697,7 @@ split naming another asset before any RPC work or signing.
 ## exact-split-sdk-gaps
 
 The exact split corpus implements canonical `scheme_exact_svm.md` §5.
-Rust and Python build and verify these payment legs. Go, Swift, Ruby, PHP and
+Rust, Python and Go build and verify these payment legs. Swift, Ruby, PHP and
 Lua predate the extension. Their new case results record the precise gaps:
 clients ignore split terms, and sponsors do not enforce the split layout or
 its explicit ATA-rent capability. These gaps stay visible in their individual
@@ -711,7 +709,7 @@ The exact client must not accept recipient ATA rent outside the wallet's
 quoted token spend. Section 5.4 states, "Client-funded ATA creation is not
 part of this extension." Naming the payment wallet as `extra.feePayer`
 does not authorize extra SOL rent. Rust, Python and TypeScript decline such
-requests before signing. Go and Swift still sign them. Both primary and
+requests before signing, and so does Go. Swift still signs them. Both primary and
 split recipient flags are covered by shared rejection cases.
 
 ## exact-prefunded-ata
@@ -722,17 +720,18 @@ address is not an initialized token account. Rust and Python inspect the
 account program, base state, mint and recipient before omitting creation.
 TypeScript does the same in pay-kit's own exact scheme, since canonical
 `@x402/svm` 2.33.0 (`exact/client/scheme.ts`, `accountExists`) checks only
-non-null account existence. The shared initialized-account control passes in
-Go and Swift, but their prefunded-account case omits the required creation:
-they ignore the primary creation flag. Their exact failing case remains
-explicit.
+non-null account existence. Go now does the same, so its prefunded build
+carries the creation and every server judges it as Rust does. The shared
+initialized-account control passes in Swift, but its prefunded-account case
+omits the required creation: it ignores the primary creation flag. Its exact
+failing case remains explicit.
 
 Cross-verification also records the static-adapter boundary. A failed build
 judgment expects rejection, but the prefunded account's missing creation
 is caught by token-program execution, not static transfer matching. All
 offline verifiers accept those otherwise matching transfers. These cells
 record missing simulation coverage, not an extra static-check requirement
-on sponsors. Go, Ruby, PHP and Lua additionally reject valid Rust, Python
+on sponsors. Ruby, PHP and Lua additionally reject valid Rust, Python
 and TypeScript builds because they do not support the authorized creation
 instruction.
 
