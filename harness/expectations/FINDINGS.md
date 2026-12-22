@@ -735,3 +735,25 @@ record missing simulation coverage, not an extra static-check requirement
 on sponsors. Go, Ruby, PHP and Lua additionally reject valid Rust, Python
 and TypeScript builds because they do not support the authorized creation
 instruction.
+
+## batch-voucher-weak-points
+
+Batch-settlement vouchers are redeemed through the Solana Ed25519 precompile,
+which verifies strictly (RULINGS B4). A verifier that checks the signature
+cofactorlessly accepts a voucher whose `R` is the identity point (signed by
+the real authorizer, `S = k * a`) and any signature under a small-order
+`payerAuthorizer`; the server serves the request and the claim later fails,
+so the payer spends its deposit on vouchers that can never be claimed.
+
+Rust (`verify_strict`) and Python already refused both. Go's batch verifier
+used `solana.Signature.Verify`; it now shares the MPP session server's strict
+point check from `paycore/paymentchannels.VerifyVoucherSignature`.
+TypeScript runs the canonical `@x402/svm` 2.33.0, whose
+`payment-channels/voucher.ts` `verifyEd25519Signature` calls
+`crypto.subtle.verify("Ed25519", ...)` and accepts both forgeries
+(`batch-verify-voucher-identity-r-reject`,
+`batch-verify-voucher-small-order-authorizer-reject`). Fix upstream: reject a
+small-order or noncanonical key and `R` before verifying (as pay-kit's
+`packages/mpp/src/shared/voucher.ts` does with noble), then re-vendor the
+tarball.
+

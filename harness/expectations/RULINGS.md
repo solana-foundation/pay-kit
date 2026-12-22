@@ -422,6 +422,25 @@ requirements is `accepted-mismatch` and a non-v2 envelope `unsupported-version`
 requirement) is `invalid-challenge`; wire objects that do not parse are
 `invalid-payload`.
 
+**B4. A voucher signature verifies as the claim's precompile verifies it.**
+Phase 3: “In client mode, verify the Ed25519 signature over the 50-byte voucher
+message using `channelConfig.payerAuthorizer`.” The text does not say which
+Ed25519 verification, but the voucher is only worth what the claim redeems:
+“For each claim it emits an Ed25519 precompile instruction immediately
+followed by the program `settle` instruction.” The Solana Ed25519 precompile
+verifies strictly (ed25519-dalek `verify_strict`): it refuses a small-order or
+noncanonical signer key and a small-order `R`, which a cofactorless check
+(Go's `ed25519.Verify`, OpenSSL through WebCrypto) accepts. A payer controls
+both its `payerAuthorizer` and its signatures, so a server that verifies
+loosely serves requests against vouchers it can never claim and the payer
+spends its deposit for free. The verify vectors therefore reject an identity
+`R` signed by the real authorizer and a small-order `payerAuthorizer` with
+`voucher-signature`: `batch-verify-voucher-identity-r-reject` (pairs with
+`batch-verify-voucher-accept`) and
+`batch-verify-voucher-small-order-authorizer-reject` (pairs with
+`batch-verify-voucher-delegated-authorizer-accept`). Upstream: name the
+precompile's strict verification in Phase 3 step 1.
+
 ## Transaction versions (SIMD-0385)
 
 Pinned drafts: `external/mpp-specs-txv1` (solana-foundation/mpp-specs

@@ -358,6 +358,28 @@ fn voucher_input(
     )
 }
 
+/// A `voucher` payload whose own `config` is the channel the store and the
+/// chain hold: for cases that vary the payerAuthorizer, which the channel
+/// PDA binds.
+fn voucher_input_on(config: &Value, voucher: Value, charged: u64, deposit: u64) -> Value {
+    let account = ChannelAccount {
+        deposit,
+        ..ChannelAccount::default()
+    };
+    verify_input(
+        &route(),
+        &requirements(),
+        &voucher_payload(config, voucher),
+        Some(fx::store_record(config, charged, deposit)),
+        fx::rpc_fixtures(Some((config, &account)), Atas::Healthy, TOKEN_PROGRAM),
+    )
+}
+
+/// The fixture channel with `authorizer` as its payerAuthorizer.
+fn cfg_authorized_by(authorizer: &str) -> Value {
+    with(cfg(), "payerAuthorizer", json!(authorizer))
+}
+
 fn honest_voucher(cumulative: u64) -> Value {
     fx::voucher(&channel(&cfg()), cumulative, 0, fx::PAYER_SEED)
 }
@@ -1452,6 +1474,24 @@ crate::registry! {
         voucher_input(&cfg(), with(honest_voucher(4_000), "signature", json!(fx::sign_voucher(&channel(&cfg()), 3_000, 0, fx::PAYER_SEED))), 3_000, 10_000, ChannelAccount::default()),
         rej(RejectCode::VoucherSignature),
     ).requirements(&[EVERY_PAID_REQUEST]).build();
+    batch_verify_voucher_identity_r_reject => voucher_case(
+        "batch-verify-voucher-identity-r-reject", signature_spec(), BugType::AuthBypass,
+        "The accept case re-signed by payerAuthorizer with R the identity point (S = k * a): a cofactorless verifier accepts it, the Ed25519 precompile the claim runs through refuses a small-order R, so the server would serve a voucher it can never claim (RULINGS B4). Pairs with batch-verify-voucher-accept.",
+        voucher_input(&cfg(), with(honest_voucher(4_000), "signature", json!(fx::sign_voucher_identity_r(&channel(&cfg()), 4_000, 0, fx::PAYER_SEED))), 3_000, 10_000, ChannelAccount::default()),
+        rej(RejectCode::VoucherSignature),
+    ).requirements(&[EVERY_PAID_REQUEST, AUTHORIZER_IS_SIGNER]).build();
+    batch_verify_voucher_delegated_authorizer_accept => voucher_case(
+        "batch-verify-voucher-delegated-authorizer-accept", signature_spec(), BugType::AuthBypass,
+        "Client mode with a payerAuthorizer other than the payer (\"MAY equal `payer`\"): the channel binds that key, the voucher at 4000 is signed by it, and is accepted. Pairs with batch-verify-voucher-small-order-authorizer-reject.",
+        { let config = cfg_authorized_by(&fx::addr(fx::DELEGATE_SEED)); voucher_input_on(&config, fx::voucher(&channel(&config), 4_000, 0, fx::DELEGATE_SEED), 3_000, 10_000) },
+        Expect::Accept(Pin::Outcome),
+    ).requirements(&[EVERY_PAID_REQUEST, AUTHORIZER_IS_SIGNER]).build();
+    batch_verify_voucher_small_order_authorizer_reject => voucher_case(
+        "batch-verify-voucher-small-order-authorizer-reject", signature_spec(), BugType::AuthBypass,
+        "The delegated-authorizer accept case with payerAuthorizer the identity point (a small-order key) and a voucher that verifies cofactorlessly under it (R = [S]B): the Ed25519 precompile refuses a small-order key, so the server would serve against a deposit it can never claim (RULINGS B4).",
+        { let config = cfg_authorized_by(&fx::small_order_authorizer()); let id = channel(&config); voucher_input_on(&config, with(fx::voucher(&id, 4_000, 0, fx::PAYER_SEED), "signature", json!(fx::sign_voucher_small_order_key(&id, 4_000, 0))), 3_000, 10_000) },
+        rej(RejectCode::VoucherSignature),
+    ).requirements(&[EVERY_PAID_REQUEST, AUTHORIZER_IS_SIGNER]).build();
     batch_verify_voucher_channel_id_mismatch_reject => voucher_case(
         "batch-verify-voucher-channel-id-mismatch-reject", channel_id_spec(), BugType::AuthBypass,
         "voucher.channelId names the channel of salt 43 (validly signed for it) while channelConfig derives the salt-42 PDA.",

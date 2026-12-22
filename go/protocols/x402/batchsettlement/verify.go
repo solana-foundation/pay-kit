@@ -224,7 +224,7 @@ func CheckVoucherExpiry(expiresAt int64) error {
 }
 
 // VerifyVoucherSignature verifies an Ed25519 voucher signature over the
-// canonical 50-byte message.
+// canonical 50-byte message, with the precompile's strict point checks.
 func VerifyVoucherSignature(channelID string, maxClaimable uint64, expiresAt int64, signature, payerAuthorizer string) error {
 	channel, err := solana.PublicKeyFromBase58(channelID)
 	if err != nil {
@@ -242,8 +242,10 @@ func VerifyVoucherSignature(channelID string, maxClaimable uint64, expiresAt int
 	if err != nil {
 		return fail(CodeVoucherSignature, "invalid authorized_signer: "+err.Error())
 	}
-	if !parsed.Verify(key, message) {
-		return fail(CodeVoucherSignature, "voucher signature verification failed")
+	// The precompile a claim runs through verifies strictly: a weak point
+	// that a plain Ed25519 check accepts would leave the voucher unclaimable.
+	if err := paymentchannels.VerifyVoucherSignature(key, message, parsed); err != nil {
+		return fail(CodeVoucherSignature, err.Error())
 	}
 	return nil
 }

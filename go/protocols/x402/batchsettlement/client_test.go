@@ -11,6 +11,7 @@ import (
 	solana "github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
 
+	"github.com/solana-foundation/pay-kit/go/internal/testutil"
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
@@ -263,6 +264,37 @@ func TestCheckVoucherRefusals(t *testing.T) {
 	}
 	if err := VerifyVoucherSignature("x", 1, 0, valid.Signature, config.PayerAuthorizer); codeOf(t, err) != CodeVoucherSignature {
 		t.Errorf("bad channel id: %v", err)
+	}
+}
+
+// A cofactorless Ed25519 check accepts an identity R and a small-order key;
+// the precompile every claim runs through refuses both, so a voucher
+// carrying either would let a client spend its deposit unclaimably.
+func TestCheckVoucherRefusesWeakPoints(t *testing.T) {
+	channel := newKeySigner(6).PublicKey()
+	message, err := paymentchannels.VoucherMessageBytes(channel, 3000, VoucherExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	voucher := func(signature solana.Signature) Voucher {
+		return Voucher{ChannelID: channel.String(), MaxClaimableAmount: "3000", ExpiresAt: VoucherExpiresAt, Signature: signature.String()}
+	}
+
+	key, identityR := testutil.ForgeIdentityRSignature(bytes.Repeat([]byte{2}, 32), message)
+	if _, err := CheckVoucher(voucher(identityR), ChannelConfig{PayerAuthorizer: key.String()}, channel); codeOf(t, err) != CodeVoucherSignature {
+		t.Errorf("identity R: %v", err)
+	}
+	weakKey, anyMessage := testutil.ForgeSmallOrderKeySignature()
+	if _, err := CheckVoucher(voucher(anyMessage), ChannelConfig{PayerAuthorizer: weakKey.String()}, channel); codeOf(t, err) != CodeVoucherSignature {
+		t.Errorf("small-order key: %v", err)
+	}
+
+	honest, err := SignVoucher(newKeySigner(2), channel, 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if amount, err := CheckVoucher(honest, ChannelConfig{PayerAuthorizer: key.String()}, channel); err != nil || amount != 3000 {
+		t.Fatalf("positive control: %d %v", amount, err)
 	}
 }
 
