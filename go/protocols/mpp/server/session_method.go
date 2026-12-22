@@ -88,6 +88,8 @@ type Session struct {
 	recipient string
 	signer    solanatx.Signer
 	rpc       solanatx.RPCClient
+	// terms select the stored channels this session's watchdog closes.
+	terms SettlementTerms
 }
 
 // NewSession creates the server-side session method.
@@ -111,8 +113,12 @@ func NewSession(options SessionOptions) (*Session, error) {
 	server := NewSessionServer(config, store)
 	server.config.VerifyOpenTx = NewOpenTxVerifier(server, options.RPC)
 	server.config.VerifyTopUpTx = NewTopUpTxVerifier(server, options.RPC)
+	terms, err := server.settlementTerms()
+	if err != nil {
+		return nil, err
+	}
 	session := &Session{
-		core: server, secretKey: options.SecretKey, realm: options.Realm,
+		terms: terms, core: server, secretKey: options.SecretKey, realm: options.Realm,
 		currency: asset.currency, recipient: options.Recipient, signer: options.Signer, rpc: options.RPC,
 	}
 	session.lifecycle = NewSessionLifecycle(session.closeOnIdle)
@@ -124,15 +130,24 @@ func NewSession(options SessionOptions) (*Session, error) {
 }
 
 // restoreIdleTimers arms the timers of the channels a previous process left
-// open in the store.
+// open in the store. Channels this session cannot settle are left to the
+// session that can.
 func (s *Session) restoreIdleTimers(ctx context.Context) error {
 	sealed := false
 	channels, err := s.core.store.ListChannels(ctx, &ListChannelsFilter{Sealed: &sealed})
 	if err != nil {
 		return fmt.Errorf("restore session idle timers: %w", err)
 	}
+	skipped := 0
 	for i := range channels {
+		if channels[i].SettlementTerms != s.terms {
+			skipped++
+			continue
+		}
 		s.armIdleTimer(&channels[i])
+	}
+	if skipped > 0 {
+		log.Printf("[solana-mpp] %d open channels in the store have other settlement terms; this session will not close them when idle", skipped)
 	}
 	return nil
 }
@@ -242,9 +257,19 @@ func (s *Session) touch(ctx context.Context, channelID string) {
 }
 
 func (s *Session) armIdleTimer(state *ChannelState) {
-	if deadline, ok := idleDeadline(state, s.core.settlementWindow()); ok {
+	if deadline, ok := s.idleDeadline(state); ok {
 		s.lifecycle.Touch(state.ChannelID, time.Until(deadline))
 	}
+}
+
+// idleDeadline is when this session's watchdog acts on a channel. False also
+// for a channel it cannot settle: closing that one would only stop its
+// payments.
+func (s *Session) idleDeadline(state *ChannelState) (time.Time, bool) {
+	if state.SettlementTerms != s.terms {
+		return time.Time{}, false
+	}
+	return idleDeadline(state, s.core.settlementWindow())
 }
 
 // closeOnIdle is the idle-close watchdog handler: re-check the stored idle
@@ -259,7 +284,7 @@ func (s *Session) closeOnIdle(channelID string) {
 		if current == nil {
 			return ChannelState{}, errNothingToClose
 		}
-		deadline, ok := idleDeadline(current, s.core.settlementWindow())
+		deadline, ok := s.idleDeadline(current)
 		if !ok {
 			return ChannelState{}, errNothingToClose
 		}

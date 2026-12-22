@@ -13,6 +13,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	solana "github.com/gagliardetto/solana-go"
+
+	"github.com/solana-foundation/pay-kit/go/internal/testutil"
+	"github.com/solana-foundation/pay-kit/go/paycore"
+	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/client"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
@@ -172,6 +177,154 @@ func TestIdleCloseRechecksActivitySeenByAnotherReplica(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// otherSettlements are sessions that could not settle the channel openIdle
+// opens.
+var otherSettlements = map[string]func(*SessionOptions){
+	"currency":  func(o *SessionOptions) { o.Currency = "USDT" },
+	"recipient": func(o *SessionOptions) { o.Recipient = paycore.USDCDevnetMint },
+	"network":   func(o *SessionOptions) { o.Network, o.Currency = "localnet", paycore.USDCDevnetMint },
+	"program": func(o *SessionOptions) {
+		canary := solana.MustPublicKeyFromBase58(paymentchannels.CanaryProgramID)
+		o.ChannelProgram = &canary
+	},
+	"splits": func(o *SessionOptions) {
+		o.Splits = []Split{{Recipient: solana.MustPublicKeyFromBase58(paycore.USDCDevnetMint), BPS: 100}}
+	},
+}
+
+// startOther starts another session over the channel's store.
+func (o openedSession) startOther(t *testing.T, mutate func(*SessionOptions)) (*Session, *testutil.FakeRPC) {
+	t.Helper()
+	fake := testutil.NewFakeRPC()
+	fake.Slot = sessionTestSlot
+	return newTestSession(t, func(options *SessionOptions) {
+		options.Network, options.RPC, options.Signer = "devnet", fake, o.session.signer
+		options.Store = o.session.core.store
+		mutate(options)
+	}), fake
+}
+
+func TestASessionLeavesChannelsItCannotSettleOpen(t *testing.T) {
+	for name, mutate := range otherSettlements {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				opened := openIdle(t, 600)
+				opened.pay(t)
+				opened.session.Shutdown()
+				_, running := opened.startOther(t, mutate)
+				opened.requireOpenAfter(t, time.Hour)
+				_, late := opened.startOther(t, mutate)
+				opened.requireOpenAfter(t, time.Hour)
+				if sent := len(running.Sent) + len(late.Sent); sent != 0 {
+					t.Fatalf("broadcast %d settlements of another session's channel", sent)
+				}
+				opened.restart(t)
+				opened.requireSettledAfter(t, 0)
+			})
+		})
+	}
+}
+
+func TestActivitySeenByAnotherSessionDoesNotHandItTheIdleClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opened := openIdle(t, 600)
+		other, fake := opened.startOther(t, otherSettlements["currency"])
+		opened.session.Shutdown()
+		other.touch(context.Background(), opened.channelID)
+		opened.requireOpenAfter(t, time.Hour)
+		if len(fake.Sent) != 0 {
+			t.Fatal("settled another session's channel")
+		}
+	})
+}
+
+// The same settings can be written as a symbol or as the mint it stands for.
+func TestIdleTimersAreRestoredWhenTheCurrencyIsWrittenAsItsMint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opened := openIdle(t, 600)
+		opened.session.Shutdown()
+		opened.startOther(t, func(o *SessionOptions) { o.Currency, o.RPC = paycore.USDCDevnetMint, opened.session.rpc })
+		opened.requireOpenAfter(t, 10*time.Minute-time.Millisecond)
+		opened.requireSettledAfter(t, time.Millisecond)
+	})
+}
+
+// jsonStore keeps the record as a durable store does.
+type jsonStore struct {
+	ChannelStore
+	rewrite func(record map[string]any)
+}
+
+func (s jsonStore) ListChannels(ctx context.Context, filter *ListChannelsFilter) ([]ChannelState, error) {
+	channels, err := s.ChannelStore.ListChannels(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	for i := range channels {
+		if channels[i], err = s.reload(channels[i]); err != nil {
+			return nil, err
+		}
+	}
+	return channels, nil
+}
+
+func (s jsonStore) reload(state ChannelState) (ChannelState, error) {
+	record := map[string]any{}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return ChannelState{}, err
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		return ChannelState{}, err
+	}
+	s.rewrite(record)
+	if data, err = json.Marshal(record); err != nil {
+		return ChannelState{}, err
+	}
+	var out ChannelState
+	return out, json.Unmarshal(data, &out)
+}
+
+func TestIdleTimersAreRestoredFromADurableRecord(t *testing.T) {
+	for name, c := range map[string]struct {
+		rewrite func(map[string]any)
+		closes  bool
+	}{
+		"as written":                   {func(map[string]any) {}, true},
+		"without its settlement terms": {func(record map[string]any) { delete(record, "settlement_terms") }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				opened := openIdle(t, 600)
+				opened.session.Shutdown()
+				opened.startOther(t, func(o *SessionOptions) {
+					o.RPC, o.Store = opened.session.rpc, jsonStore{opened.session.core.store, c.rewrite}
+				})
+				opened.requireOpenAfter(t, 10*time.Minute-time.Millisecond)
+				if c.closes {
+					opened.requireSettledAfter(t, time.Millisecond)
+				} else {
+					opened.requireOpenAfter(t, time.Hour)
+				}
+			})
+		})
+	}
+}
+
+func TestSettlementTermsTreatNetworkAliasesAsOneNetwork(t *testing.T) {
+	terms := func(network string) SettlementTerms {
+		t.Helper()
+		terms, err := NewSessionServer(SessionConfig{Network: network, Currency: "USDC", Recipient: sessionTestRecipient}, NewMemoryChannelStore()).settlementTerms()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return terms
+	}
+	if terms("mainnet") != terms("mainnet-beta") {
+		t.Fatal("mainnet-beta is another network than mainnet")
 	}
 }
 

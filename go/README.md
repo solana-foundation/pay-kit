@@ -202,7 +202,9 @@ over the rust `SessionServer` core):
 - an idle-close watchdog that closes a channel once it has been idle for
   its negotiated `idleTimeoutSeconds` (`IdleTimeoutOptionsSeconds` lets
   the client choose, `IdleTimeoutSeconds` sets it otherwise)
-  and restores its timers from the `Store` on start, and close settlement
+  and restores its timers from the `Store` on start, for the channels
+  opened with its own network, program, mint, recipient and splits, and
+  close settlement
   (settle_and_seal + Ed25519 precompile + distribute in one
   merchant-signed transaction), settled on-chain when a merchant
   `Signer` is configured.

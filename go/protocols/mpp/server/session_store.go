@@ -107,6 +107,10 @@ type ChannelState struct {
 	// IdleTimeoutSeconds is the negotiated inactivity threshold.
 	IdleTimeoutSeconds *uint32 `json:"idle_timeout_seconds"`
 
+	// SettlementTerms are the settings the channel was opened under. Empty
+	// on records another SDK wrote.
+	SettlementTerms SettlementTerms `json:"settlement_terms,omitzero"`
+
 	// LastActivityAtMs is the Unix time (milliseconds) of the last accepted
 	// voucher, use, commit or top-up.
 	LastActivityAtMs int64 `json:"last_activity_at"`
