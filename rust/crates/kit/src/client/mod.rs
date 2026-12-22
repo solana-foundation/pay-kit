@@ -707,6 +707,13 @@ impl PaymentOffer {
         mut requirement: PaymentRequirements,
         origin: &str,
     ) -> Result<Option<Self>, PermissionRejection> {
+        // An `exact` offer without the required `extra.feePayer` (RULINGS
+        // S1) names no sponsor to co-sign and broadcast, so a self-paid
+        // transaction would reach a server that cannot settle it. Skip it so
+        // the next offer or protocol answers before anything is signed.
+        if requirement.fee_payer_key.is_none() {
+            return Ok(None);
+        }
         let Some(terms) = PaymentTerms::from_x402_exact(&requirement, origin)? else {
             return Ok(None);
         };
@@ -875,6 +882,9 @@ mod tests {
         x402::exact::{SOLANA_DEVNET, SOLANA_MAINNET},
     };
 
+    /// The sponsor every x402 test offer names in `extra.feePayer` (RULINGS S1).
+    const TEST_FEE_PAYER: &str = "EwWqGE4ZFKLofuestmU4LDdK7XM1N4ALgdZccwYugwGd";
+
     #[derive(Clone)]
     struct ChallengeState {
         payment_required: String,
@@ -928,6 +938,7 @@ mod tests {
                 "payTo": recipient.to_string(),
                 "maxTimeoutSeconds": 300,
                 "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                     "decimals": 6,
                     "tokenProgram": TOKEN_PROGRAM,
                     "recentBlockhash": Hash::new_unique().to_string(),
@@ -1034,7 +1045,8 @@ mod tests {
                 "asset": USDC_MAINNET,
                 "payTo": Pubkey::new_unique().to_string(),
                 "maxTimeoutSeconds": 300,
-                "extra": { "decimals": 6, "tokenProgram": TOKEN_PROGRAM }
+                "extra": {
+                    "feePayer": TEST_FEE_PAYER, "decimals": 6, "tokenProgram": TOKEN_PROGRAM }
             }]
         });
         let payment_required = base64::engine::general_purpose::STANDARD
@@ -1074,6 +1086,7 @@ mod tests {
                 "payTo": Pubkey::new_unique().to_string(),
                 "maxTimeoutSeconds": 300,
                 "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                     "decimals": 6,
                     "tokenProgram": TOKEN_PROGRAM,
                     "recentBlockhash": Hash::new_unique().to_string(),
@@ -1116,6 +1129,7 @@ mod tests {
                 "payTo": recipient.to_string(),
                 "maxTimeoutSeconds": 300,
                 "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                     "decimals": 6,
                     "tokenProgram": TOKEN_PROGRAM,
                     "recentBlockhash": Hash::new_unique().to_string(),
@@ -1185,6 +1199,22 @@ mod tests {
     }
 
     async fn dual_server(mpp_amount: u64, x402_amount: u64, recipient: Pubkey) -> DualServer {
+        let extra = serde_json::json!({
+            "feePayer": TEST_FEE_PAYER,
+            "decimals": 6,
+            "tokenProgram": TOKEN_PROGRAM,
+            "recentBlockhash": Hash::new_unique().to_string(),
+        });
+        dual_server_with_x402_extra(mpp_amount, x402_amount, recipient, extra).await
+    }
+
+    /// A [`dual_server`] whose x402 offer carries `x402_extra` as its `extra`.
+    async fn dual_server_with_x402_extra(
+        mpp_amount: u64,
+        x402_amount: u64,
+        recipient: Pubkey,
+        x402_extra: serde_json::Value,
+    ) -> DualServer {
         let mpp_request = ChargeRequest {
             amount: mpp_amount.to_string(),
             currency: "USDC".to_string(),
@@ -1219,11 +1249,7 @@ mod tests {
                 "asset": USDC_MAINNET,
                 "payTo": recipient.to_string(),
                 "maxTimeoutSeconds": 300,
-                "extra": {
-                    "decimals": 6,
-                    "tokenProgram": TOKEN_PROGRAM,
-                    "recentBlockhash": Hash::new_unique().to_string(),
-                }
+                "extra": x402_extra,
             }]
         });
         let x402 = base64::engine::general_purpose::STANDARD
@@ -1568,6 +1594,56 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(paid_rail(&server), ClientProtocol::Mpp);
         server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn x402_offer_without_fee_payer_falls_back_to_mpp() {
+        // A gate with no sponsor cannot settle a self-paid x402 transaction,
+        // so the client skips the offer and pays the permitted MPP one.
+        let extra = serde_json::json!({
+            "decimals": 6,
+            "tokenProgram": TOKEN_PROGRAM,
+            "recentBlockhash": Hash::new_unique().to_string(),
+        });
+        let server =
+            dual_server_with_x402_extra(500_000, 500_000, Pubkey::new_unique(), extra).await;
+        let client = PayKitClient::builder()
+            .signer(test_signer())
+            .rpc_url(live_rpc().await)
+            .build()
+            .unwrap();
+
+        let response = client.get(&server.url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(paid_rail(&server), ClientProtocol::Mpp);
+        server.task.abort();
+    }
+
+    #[tokio::test]
+    async fn x402_offer_without_fee_payer_is_not_signed_alone() {
+        let (url, saw_payment, task) = x402_offer_server(serde_json::json!({
+            "scheme": "exact",
+            "network": SOLANA_MAINNET,
+            "amount": "500000",
+            "asset": USDC_MAINNET,
+            "payTo": Pubkey::new_unique().to_string(),
+            "maxTimeoutSeconds": 300,
+            "extra": {
+                "decimals": 6,
+                "tokenProgram": TOKEN_PROGRAM,
+                "recentBlockhash": Hash::new_unique().to_string(),
+            }
+        }))
+        .await;
+        let client = x402_test_client().await;
+
+        let error = client.get(url).send().await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::NoSupportedChallenge),
+            "{error:?}"
+        );
+        assert!(!saw_payment.load(Ordering::SeqCst));
+        task.abort();
     }
 
     #[tokio::test]
@@ -1977,7 +2053,7 @@ mod tests {
             let (url, saw_payment, task) = x402_offer_server(serde_json::json!({
                 "scheme":"exact", "network":SOLANA_MAINNET, "amount":"1000",
                 "asset":USDC_MAINNET, "payTo":recipient.to_string(), "maxTimeoutSeconds":300,
-                "extra":{"decimals":6,"tokenProgram":TOKEN_PROGRAM,"recentBlockhash":Hash::new_unique().to_string(),
+                "extra":{"feePayer":TEST_FEE_PAYER,"decimals":6,"tokenProgram":TOKEN_PROGRAM,"recentBlockhash":Hash::new_unique().to_string(),
                     "feePayer":Pubkey::new_unique().to_string(),"splits":[{"payTo":split.to_string(),"amount":"400"}]}
             })).await;
             let mut permissions = ClientPermissions::builder();
@@ -2029,6 +2105,7 @@ mod tests {
                 "payTo": Pubkey::new_unique().to_string(),
                 "maxTimeoutSeconds": 300,
                 "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                     "decimals": 6,
                     "tokenProgram": TOKEN_PROGRAM,
                     "recentBlockhash": Hash::new_unique().to_string(),
@@ -2078,6 +2155,7 @@ mod tests {
             "payTo": Pubkey::new_unique().to_string(),
             "maxTimeoutSeconds": 300,
             "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                 "decimals": 2,
                 "tokenProgram": TOKEN_PROGRAM,
                 "recentBlockhash": Hash::new_unique().to_string(),
@@ -2189,6 +2267,7 @@ mod tests {
                 "payTo": Pubkey::new_unique().to_string(),
                 "maxTimeoutSeconds": 300,
                 "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                     "decimals": 6,
                     "tokenProgram": TOKEN_PROGRAM,
                     "recentBlockhash": Hash::new_unique().to_string(),
@@ -2331,7 +2410,8 @@ mod tests {
                     "asset": "SOL",
                     "payTo": recipient.to_string(),
                     "maxTimeoutSeconds": 300,
-                    "extra": { "recentBlockhash": Hash::new_unique().to_string() }
+                    "extra": {
+                    "feePayer": TEST_FEE_PAYER, "recentBlockhash": Hash::new_unique().to_string() }
                 }]
             }))
             .unwrap(),
@@ -2387,6 +2467,7 @@ mod tests {
                 "payTo": Pubkey::new_unique().to_string(),
                 "maxTimeoutSeconds": 300,
                 "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                     "decimals": 6,
                     "tokenProgram": TOKEN_PROGRAM,
                     "recentBlockhash": Hash::new_unique().to_string(),
@@ -2426,6 +2507,7 @@ mod tests {
                 "payTo": Pubkey::new_unique().to_string(),
                 "maxTimeoutSeconds": 300,
                 "extra": {
+                    "feePayer": TEST_FEE_PAYER,
                     "decimals": 6,
                     "tokenProgram": TOKEN_PROGRAM,
                     "recentBlockhash": Hash::new_unique().to_string(),

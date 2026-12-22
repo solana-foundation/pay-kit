@@ -114,7 +114,15 @@ class X402Adapter:
         }
 
     def supports_gate(self, gate: Gate) -> bool:
-        """Whether the sponsor advertises enough split capacity for this route."""
+        """Whether this server can settle an x402 ``exact`` payment for ``gate``.
+
+        The scheme requires ``extra.feePayer`` (RULINGS S1) and only that
+        sponsor can co-sign and broadcast the payment, so without a cosigner
+        x402 is neither advertised nor verified. The sponsor must also cover
+        the route's splits.
+        """
+        if self._config.x402.effective_signer(self._config.operator) is None:
+            return False
         return len(gate.fees) <= self._config.x402.max_splits
 
     def accepts_entry(self, gate: Gate, request: Any) -> X402AcceptsEntry:
@@ -142,8 +150,10 @@ class X402Adapter:
                 "exceeds 6-decimal (micro-unit) precision; USDC settles in micro-units"
             ) from exc
         signer = self._config.x402.effective_signer(self._config.operator)
+        # supports_gate() keeps an unsponsored server from reaching here.
+        assert signer is not None, "x402 offer built without a sponsor"
         extra: X402Extra = {
-            "feePayer": str(signer.pubkey) if signer is not None else "",
+            "feePayer": str(signer.pubkey),
             "decimals": 6,
             "tokenProgram": token_program,
             "memo": _request_path(request),

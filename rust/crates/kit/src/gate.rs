@@ -686,7 +686,22 @@ fn challenge_response(pay: &PayKit, amount: &str, req: &Request) -> Response {
         Err(e) => tracing::warn!(amount = %amount, error = %e, "failed to build MPP challenge"),
     }
 
-    // x402: PAYMENT-REQUIRED.
+    // x402: PAYMENT-REQUIRED, only when the gate can settle an `exact`
+    // payment. The scheme requires `extra.feePayer` (RULINGS S1) and a
+    // transaction moves no funds until the sponsor co-signs and broadcasts
+    // it, so a gate with no `fee_payer_signer` offers MPP alone rather than
+    // an offer it would refuse after the client paid for it.
+    if pay.fee_payer_signer.is_some() {
+        insert_x402_challenge(pay, amount, req, headers);
+    }
+
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Attach the x402 `exact` PAYMENT-REQUIRED header. A failure drops the x402
+/// challenge from the 402 (MPP clients are unaffected), so it is logged.
+fn insert_x402_challenge(pay: &PayKit, amount: &str, req: &Request, headers: &mut HeaderMap) {
     let binding = ExactBinding::of(req);
     match pay.x402.payment_required_header(amount, binding.options()) {
         Ok((name, value)) => match (
@@ -700,9 +715,6 @@ fn challenge_response(pay: &PayKit, amount: &str, req: &Request) -> Response {
         },
         Err(e) => tracing::warn!(amount = %amount, error = %e, "failed to build x402 challenge"),
     }
-
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
 }
 
 /// Keep a paid response out of shared caches, which key on the URL and would
@@ -739,23 +751,19 @@ fn attach_mpp_receipt(resp: &mut Response, receipt: &Receipt) {
 }
 
 /// Settle a verified x402 `exact` payment and return its confirmed signature.
-/// A transaction proof moves no funds until it is broadcast, so it is never
-/// served without a fee-payer signer to settle it.
+/// Taking the sponsor as an argument keeps x402 unreachable on a gate that
+/// has none: a transaction proof moves no funds until it is broadcast.
 async fn settle_x402(
     pay: &PayKit,
+    sponsor: &dyn TransactionSigner,
     verified: VerifiedExactPayment,
 ) -> Result<String, crate::x402::Error> {
-    match (&verified, pay.fee_payer_signer.as_deref()) {
-        (VerifiedExactPayment::Signature(signature), _) => {
+    match &verified {
+        VerifiedExactPayment::Signature(signature) => {
             pay.x402.consume_signature(signature).await?;
             Ok(signature.clone())
         }
-        (VerifiedExactPayment::Transaction(_), Some(signer)) => {
-            pay.x402.settle_exact(verified, signer).await
-        }
-        (VerifiedExactPayment::Transaction(_), None) => Err(crate::x402::Error::Other(
-            "x402 transaction payments require a fee_payer_signer".into(),
-        )),
+        VerifiedExactPayment::Transaction(_) => pay.x402.settle_exact(verified, sponsor).await,
     }
 }
 
@@ -815,8 +823,10 @@ async fn gate_middleware(State(state): State<GateState>, mut req: Request, next:
         };
     }
 
-    // x402 path.
-    if let Some(header_value) = x402_header {
+    // x402 path. A gate without a sponsor does not offer x402, so it never
+    // verifies an x402 credential either (RULINGS X4); the request gets the
+    // MPP challenge below.
+    if let (Some(header_value), Some(sponsor)) = (x402_header, state.pay.fee_payer_signer.clone()) {
         let binding = ExactBinding::of(&req);
         return match state
             .pay
@@ -824,7 +834,7 @@ async fn gate_middleware(State(state): State<GateState>, mut req: Request, next:
             .process_payment(&header_value, &amount, binding.options())
             .await
         {
-            Ok(verified) => match settle_x402(&state.pay, verified).await {
+            Ok(verified) => match settle_x402(&state.pay, sponsor.as_ref(), verified).await {
                 Ok(reference) => {
                     req.extensions_mut().insert(Payment {
                         amount,
@@ -2014,6 +2024,7 @@ mod tests {
                 recipient: TEST_RECIPIENT.to_string(),
                 challenge_binding_secret: Some(TEST_SECRET.to_string()),
                 network: "devnet".to_string(),
+                fee_payer_signer: Some(test_signer()),
                 disable_hint: disabled,
                 ..Default::default()
             })
@@ -2232,12 +2243,23 @@ mod tests {
             recipient: TEST_RECIPIENT.to_string(),
             challenge_binding_secret: Some(TEST_SECRET.to_string()),
             network: "devnet".to_string(),
+            // x402 is offered only by a gate that can settle it.
+            fee_payer_signer: Some(test_signer()),
             ..Default::default()
         }
     }
 
     fn test_paykit() -> PayKit {
         PayKit::new(test_paykit_config()).expect("valid paykit config")
+    }
+
+    /// [`test_paykit`] without a fee-payer signer: MPP only.
+    fn unsponsored_paykit() -> PayKit {
+        PayKit::new(PayKitConfig {
+            fee_payer_signer: None,
+            ..test_paykit_config()
+        })
+        .expect("valid paykit config")
     }
 
     async fn report(_payment: Payment) -> &'static str {
@@ -3507,7 +3529,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn paid_upto_without_signer_returns_500() {
         // No fee_payer_signer → no upto handler → misconfiguration surfaces as 500.
-        let pay = test_paykit();
+        let pay = unsponsored_paykit();
         let app: Router = Router::new().route("/u", paid_upto_get(report, "1.00", &pay));
         let resp = app
             .oneshot(Request::builder().uri("/u").body(Body::empty()).unwrap())
@@ -3540,7 +3562,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn paid_batch_without_signer_returns_500() {
-        let pay = test_paykit();
+        let pay = unsponsored_paykit();
         let app: Router = Router::new().route("/b", paid_batch_get(report, "0.01", &pay));
         let resp = app
             .oneshot(Request::builder().uri("/b").body(Body::empty()).unwrap())
@@ -4193,10 +4215,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gate_without_fee_payer_signer_offers_mpp_only() {
+        // RULINGS S1: an `exact` offer needs `extra.feePayer`, and only a
+        // sponsor can settle the transaction, so x402 is not advertised.
+        let unsponsored = exact_paykit("http://127.0.0.1:1".to_string(), None);
+        let (app, _) = counted_route(&unsponsored);
+        let resp = app.oneshot(get_with_host("/paid", None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(!resp.headers().contains_key("payment-required"));
+
+        // Positive control: the same gate with a sponsor offers both, and its
+        // x402 offer names that sponsor.
+        let signer = fee_payer_signer();
+        let sponsored = exact_paykit("http://127.0.0.1:1".to_string(), Some(signer.clone()));
+        let (app, _) = counted_route(&sponsored);
+        let resp = app.oneshot(get_with_host("/paid", None)).await.unwrap();
+        assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+        let challenge = x402_challenge(&resp);
+        assert_eq!(
+            challenge.accepts[0].fee_payer_key.as_deref(),
+            Some(signer.pubkey().to_string().as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn x402_transaction_without_fee_payer_signer_is_not_served() {
-        let pay = exact_paykit("http://127.0.0.1:1".to_string(), None);
+        // A payment built against a sponsored gate's challenge, presented to
+        // a gate with the same terms and no sponsor: never verified or served.
+        let rpc_url = "http://127.0.0.1:1".to_string();
+        let sponsored = exact_paykit(rpc_url.clone(), Some(fee_payer_signer()));
+        let (sponsored_app, _) = counted_route(&sponsored);
+        let (header, _) = unsigned_exact_payment(&sponsored_app).await;
+        let pay = exact_paykit(rpc_url, None);
         let (app, served) = counted_route(&pay);
-        let (header, _) = unsigned_exact_payment(&app).await;
 
         let resp = app
             .oneshot(get_with_host("/paid", Some(&header)))
@@ -4204,6 +4256,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
         assert!(!resp.headers().contains_key(PAYMENT_RESPONSE_HEADER));
+        assert!(!resp.headers().contains_key("payment-required"));
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

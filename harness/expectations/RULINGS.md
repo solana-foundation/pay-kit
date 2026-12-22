@@ -136,6 +136,12 @@ so no vector expresses it; the SDKs pin it with unit tests (PHP
 `memo`, `recentBlockhash`, `lastValidBlockHeight`. A client needing decimals
 for `TransferChecked` reads the mint account. An `extra.decimals` sent by a
 server is a non-spec hint a client MAY use, but a client MUST work without it.
+Only the sponsor named in `extra.feePayer` can co-sign and broadcast the
+payment, so a server with no sponsor does not advertise `exact` (and, per X4,
+does not verify it), and a client refuses an `exact` offer without
+`extra.feePayer` before signing instead of paying its own fee; a client that
+accepts both protocols then moves to the next offer or protocol (PAY1).
+Vector: `x402-exact-v2-build-missing-fee-payer-reject`.
 
 **S2. The client builds a real transfer with a memo.** “Clients MUST include a
 Memo instruction containing either the value of `extra.memo` (when present) or

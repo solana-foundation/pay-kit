@@ -66,10 +66,10 @@ func TestSplitPaymentsNeedASponsorAndAnSPLAsset(t *testing.T) {
 	split := testutil.NewPrivateKey().PublicKey().String()
 	splits := `,"splits":[{"payTo":"` + split + `","amount":"250"}]`
 	_, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(), offerJSON(t, "", splits))
-	var verifyErr *x402.VerifyError
-	if !errors.As(err, &verifyErr) || verifyErr.Code != x402.ReasonSplitATACreationUnauthorized {
+	if err == nil || !strings.Contains(err.Error(), "missing the required extra.feePayer") {
 		t.Fatalf("unsponsored split: %v", err)
 	}
+	var verifyErr *x402.VerifyError
 	native := offerJSON(t, testutil.NewPrivateKey().PublicKey().String(), splits)
 	raw, err := json.Marshal(native)
 	if err != nil {
@@ -83,11 +83,11 @@ func TestSplitPaymentsNeedASponsorAndAnSPLAsset(t *testing.T) {
 		t.Fatalf("split of native SOL: %v", err)
 	}
 	if _, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(),
-		offerJSON(t, "", `,"memo":"`+strings.Repeat("m", maxMemoBytes+1)+`"`)); err == nil {
+		offerJSON(t, testutil.NewPrivateKey().PublicKey().String(), `,"memo":"`+strings.Repeat("m", maxMemoBytes+1)+`"`)); err == nil {
 		t.Fatal("an oversized extra.memo was signed")
 	}
 	if _, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(),
-		offerJSON(t, "", `,"splits":[{"payTo":"`+split+`","amount":"0"}]`)); err == nil {
+		offerJSON(t, testutil.NewPrivateKey().PublicKey().String(), `,"splits":[{"payTo":"`+split+`","amount":"0"}]`)); err == nil {
 		t.Fatal("malformed split terms were signed")
 	}
 }

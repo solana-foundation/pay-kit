@@ -321,6 +321,10 @@ private func classifyReject(_ message: String) -> String? {
     if has("keynotfound") {
         return "invalid-challenge"
     }
+    // An x402 exact offer naming no sponsor in extra.feePayer (RULINGS S1).
+    if has("missing") && has("extra.feepayer") {
+        return "invalid-challenge"
+    }
     if has("invalid") || has("malformed") || has("decode") || has("payload") {
         return "invalid-payload"
     }

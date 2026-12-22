@@ -114,7 +114,7 @@ describe('createPayKitClient', () => {
                     {
                         amount: '500000',
                         asset: 'USDC',
-                        extra: {},
+                        extra: { feePayer: signer.address },
                         maxTimeoutSeconds: 60,
                         network: 'solana:unsupported',
                         payTo: signer.address,
@@ -498,7 +498,13 @@ describe('createPayKitClient', () => {
     describe('rail selection and the paid retry', () => {
         const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 
-        type Offer = { mpp?: boolean; x402?: boolean; x402Network?: string };
+        type Offer = {
+            mpp?: boolean;
+            x402?: boolean;
+            x402Asset?: string;
+            x402Extra?: Record<string, unknown>;
+            x402Network?: string;
+        };
 
         /** A 402 offering a payable MPP charge and/or an x402 `exact` alternative. */
         async function dualOffer(offer: Offer = { mpp: true, x402: true }): Promise<Response> {
@@ -527,8 +533,8 @@ describe('createPayKitClient', () => {
                     accepts: [
                         {
                             amount: '1000',
-                            asset: mint,
-                            extra: { feePayer: merchant.address },
+                            asset: offer.x402Asset ?? mint,
+                            extra: offer.x402Extra ?? { feePayer: merchant.address },
                             maxTimeoutSeconds: 60,
                             network: offer.x402Network ?? 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
                             payTo: merchant.address,
@@ -618,6 +624,30 @@ describe('createPayKitClient', () => {
 
             expect((await client.fetch('https://api.test/paid')).status).toBe(200);
             expect(paidRail(sent)).toBe('mpp');
+        });
+
+        // RULINGS S1: a gate that names no sponsor cannot settle an x402
+        // payment, so the client skips the offer before signing it.
+        it('falls back to MPP when the x402 offer names no fee payer', async () => {
+            const sent = serve(await dualOffer({ mpp: true, x402: true, x402Extra: {} }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it('refuses an x402-only offer that names no fee payer without signing', async () => {
+            const sent = serve(await dualOffer({ x402: true, x402Extra: {} }), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            const error: unknown = await client.fetch('https://api.test/paid').catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(PermissionDeniedError);
+            expect((error as PermissionDeniedError).rejections).toEqual([
+                expect.objectContaining({ code: 'invalid_challenge_terms' }),
+            ]);
+            expect(sent).toHaveLength(1);
         });
 
         it('reports the x402 denial when no rail can pay', async () => {
@@ -873,7 +903,7 @@ describe('createPayKitClient', () => {
                     {
                         amount: '500000',
                         asset: resolveStablecoinMint('USDC', 'mainnet'),
-                        extra: {},
+                        extra: { feePayer: merchant.address },
                         maxTimeoutSeconds: 60,
                         network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
                         payTo: signer.address,

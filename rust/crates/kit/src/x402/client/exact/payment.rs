@@ -61,17 +61,19 @@ pub async fn build_payment(
     let recipient = Pubkey::from_str(&requirements.recipient)
         .map_err(|e| Error::Other(format!("Invalid recipient: {e}")))?;
 
-    let use_fee_payer =
-        requirements.fee_payer.unwrap_or(false) && requirements.fee_payer_key.is_some();
+    // scheme_exact_svm.md §1: the scheme "requires the following inside the
+    // `extra` field" and lists `feePayer` (RULINGS S1). An offer without a
+    // sponsor names nobody to co-sign and broadcast, so a self-paid
+    // transaction would only reach a server that cannot settle it.
+    let fee_payer_key = requirements.fee_payer_key.as_deref().ok_or_else(|| {
+        Error::Other(
+            "invalid challenge: x402 exact offer is missing the required extra.feePayer".into(),
+        )
+    })?;
+    let fee_payer_pubkey = Pubkey::from_str(fee_payer_key)
+        .map_err(|e| Error::Other(format!("Invalid fee payer: {e}")))?;
 
-    let fee_payer_pubkey = if use_fee_payer {
-        let key = requirements.fee_payer_key.as_ref().unwrap();
-        Some(Pubkey::from_str(key).map_err(|e| Error::Other(format!("Invalid fee payer: {e}")))?)
-    } else {
-        None
-    };
-
-    if fee_payer_pubkey == Some(signer_pubkey)
+    if fee_payer_pubkey == signer_pubkey
         && split_legs
             .as_ref()
             .is_some_and(|legs| legs.iter().any(|leg| leg.ata_creation_required))
@@ -103,9 +105,6 @@ pub async fn build_payment(
         resolved.token_program = Some(token_program);
         let requirements = &resolved;
         if let Some(legs) = split_legs.as_ref() {
-            let fee_payer = fee_payer_pubkey.ok_or_else(|| {
-                Error::Other("split_ata_creation_not_authorized: missing fee payer".into())
-            })?;
             let mint_key =
                 Pubkey::from_str(mint_str).map_err(|error| Error::Other(error.to_string()))?;
             let program = Pubkey::from_str(
@@ -119,7 +118,7 @@ pub async fn build_payment(
                 rpc,
                 &mut instructions,
                 legs,
-                &fee_payer,
+                &fee_payer_pubkey,
                 &mint_key,
                 &program,
             )
@@ -173,12 +172,11 @@ pub async fn build_payment(
         crate::core::blockhash::ChallengeBlockhashError::Rpc(message) => Error::Rpc(message),
     })?;
 
-    let actual_fee_payer = fee_payer_pubkey.unwrap_or(signer_pubkey);
     let version =
         crate::core::tx::negotiate(requirements.transaction_versions.as_deref(), max_tx_version)?;
     let mut tx = crate::core::tx::build_unsigned(
         version,
-        &actual_fee_payer,
+        &fee_payer_pubkey,
         &instructions,
         blockhash,
         Some(&budget),
@@ -848,6 +846,9 @@ mod tests {
         }
     }
 
+    /// The sponsor every test offer names in `extra.feePayer`.
+    const TEST_SPONSOR: &str = "EwWqGE4ZFKLofuestmU4LDdK7XM1N4ALgdZccwYugwGd";
+
     fn test_requirements(currency: &str) -> PaymentRequirements {
         PaymentRequirements {
             network: SOLANA_DEVNET.to_string(),
@@ -865,8 +866,9 @@ mod tests {
             description: Some("test".to_string()),
             max_age: Some(60),
             recent_blockhash: Some(Hash::new_from_array([5u8; 32]).to_string()),
-            fee_payer: None,
-            fee_payer_key: None,
+            // scheme_exact_svm.md §1 requires `extra.feePayer` (RULINGS S1).
+            fee_payer: Some(true),
+            fee_payer_key: Some(TEST_SPONSOR.to_string()),
             extra: None,
             accepted: None,
             resource_info: None,
@@ -1603,6 +1605,42 @@ mod tests {
         assert!(build_payment(&signer, &rpc, &requirements, None)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn build_payment_refuses_an_offer_without_a_sponsor() {
+        let signer = MockSigner {
+            pubkey: Pubkey::new_unique(),
+            fail_sign: false,
+        };
+        let rpc = crate::core::blockhash::mock_blockhash_rpc(true);
+        let mut requirements = test_requirements("SOL");
+        requirements.fee_payer = None;
+        requirements.fee_payer_key = None;
+
+        let err = build_payment(&signer, &rpc, &requirements, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Other(message) if message.contains("extra.feePayer")),
+            "{err:?}"
+        );
+
+        // Positive control: the same offer naming a sponsor is built with
+        // the sponsor as the transaction fee payer.
+        requirements.fee_payer = Some(true);
+        requirements.fee_payer_key = Some(TEST_SPONSOR.to_string());
+        let payload = build_payment(&signer, &rpc, &requirements, None)
+            .await
+            .unwrap();
+        let PaymentProof::Transaction { transaction } = payload.proof else {
+            panic!("an exact payment carries a transaction");
+        };
+        let tx = decode_tx(&transaction);
+        assert_eq!(
+            tx.message.static_account_keys()[0].to_string(),
+            TEST_SPONSOR
+        );
     }
 
     #[tokio::test]

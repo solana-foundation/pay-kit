@@ -246,7 +246,8 @@ export class PayKitExactSvmScheme implements SchemeNetworkClient {
         const legs = parseExactPaymentLegs(requirements);
         const feePayer = requirements.extra?.feePayer;
         if (typeof feePayer !== 'string' || feePayer === '') {
-            throw new Error('feePayer is required in paymentRequirements.extra for SVM transactions');
+            // scheme_exact_svm.md requires `extra.feePayer` (RULINGS S1).
+            throw new Error('x402 exact offer is missing the required extra.feePayer (scheme_exact_svm.md)');
         }
         const rpc = createRpcClient(requirements.network, this.config.rpcUrl);
         const mint = await fetchMint(rpc, address(requirements.asset));

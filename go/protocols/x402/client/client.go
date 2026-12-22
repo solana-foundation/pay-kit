@@ -539,7 +539,7 @@ func buildTransaction(
 	if err != nil {
 		return "", fmt.Errorf("x402 client: recipient %q: %w", entry.PayTo, err)
 	}
-	payer, sponsored, err := paymentFeePayer(signer, entry)
+	payer, err := paymentFeePayer(entry)
 	if err != nil {
 		return "", err
 	}
@@ -549,7 +549,7 @@ func buildTransaction(
 			return "", err
 		}
 	}
-	body, unitLimit, err := paymentInstructions(ctx, signer, rpc, entry, recipient, amount, legs, payer, sponsored)
+	body, unitLimit, err := paymentInstructions(ctx, signer, rpc, entry, recipient, amount, legs, payer)
 	if err != nil {
 		return "", err
 	}
@@ -569,24 +569,26 @@ func buildTransaction(
 	return base64.StdEncoding.EncodeToString(tx.Bytes()), nil
 }
 
-// paymentFeePayer is the server when it advertises a fee payer AND opts in
-// (Rust use_fee_payer = fee_payer.unwrap_or(false) && fee_payer_key.is_some()):
-// it cosigns the empty slot. Otherwise the local signer pays.
-func paymentFeePayer(signer solanatx.Signer, entry *x402.AcceptsEntry) (solana.PublicKey, bool, error) {
-	if !entry.Extra.FeePayer || entry.Extra.FeePayerKey == "" {
-		return signer.PublicKey(), false, nil
+// paymentFeePayer is the sponsor the offer names in `extra.feePayer`, which
+// cosigns the empty slot. scheme_exact_svm.md §1 "requires the following
+// inside the `extra` field" and lists feePayer (RULINGS S1): an offer without
+// one names nobody to settle the transaction, so it is refused rather than
+// self-paid.
+func paymentFeePayer(entry *x402.AcceptsEntry) (solana.PublicKey, error) {
+	if entry.Extra.FeePayerKey == "" {
+		return solana.PublicKey{}, errors.New("x402 client: invalid payment requirement: missing the required extra.feePayer")
 	}
 	payer, err := solana.PublicKeyFromBase58(entry.Extra.FeePayerKey)
 	if err != nil {
-		return solana.PublicKey{}, false, fmt.Errorf("x402 client: fee payer %q: %w", entry.Extra.FeePayerKey, err)
+		return solana.PublicKey{}, fmt.Errorf("x402 client: fee payer %q: %w", entry.Extra.FeePayerKey, err)
 	}
-	return payer, true, nil
+	return payer, nil
 }
 
 // paymentInstructions are the transfer (or the split layout: ATA creations,
 // then one transfer per leg) and the compute unit limit they need.
 func paymentInstructions(ctx context.Context, signer solanatx.Signer, rpc solanatx.RPCClient, entry *x402.AcceptsEntry,
-	recipient solana.PublicKey, amount uint64, legs []x402.PaymentLeg, payer solana.PublicKey, sponsored bool) ([]solana.Instruction, uint32, error) {
+	recipient solana.PublicKey, amount uint64, legs []x402.PaymentLeg, payer solana.PublicKey) ([]solana.Instruction, uint32, error) {
 	createsATA := false
 	for _, leg := range legs {
 		createsATA = createsATA || leg.AtaCreationRequired
@@ -617,10 +619,6 @@ func paymentInstructions(ctx context.Context, signer solanatx.Signer, rpc solana
 	if legs == nil {
 		transfer, err := splTransfer(signer.PublicKey(), recipient, mint, tokenProgram, amount, decimals)
 		return []solana.Instruction{transfer}, baseComputeUnits, err
-	}
-	if !sponsored {
-		return nil, 0, x402.VerifyFail(x402.ReasonSplitATACreationUnauthorized,
-			x402.ReasonSplitATACreationUnauthorized+": split payments need the offer's fee payer")
 	}
 	instructions, creations, err := splitCreations(ctx, rpc, legs, payer, mint, tokenProgram)
 	if err != nil {

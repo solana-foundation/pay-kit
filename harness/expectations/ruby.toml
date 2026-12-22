@@ -45,6 +45,7 @@ reason = "ruby SDK is server-only: x402 build-transaction has no client builder"
 ids = [
   "vector/x402-exact-v2-build-ignores-non-spec-fields",
   "vector/x402-exact-v2-build-missing-network-reject",
+  "vector/x402-exact-v2-build-missing-fee-payer-reject",
   "vector/x402-exact-v1-build-devnet",
   "vector/x402-exact-v1-build-mainnet-network-name",
   "vector/x402-exact-v2-build",

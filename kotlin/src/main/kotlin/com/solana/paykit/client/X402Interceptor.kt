@@ -4,6 +4,7 @@ import com.solana.paykit.paycore.SolanaSigner
 import com.solana.paykit.protocols.x402.client.exact.ChallengeSelection
 import com.solana.paykit.protocols.x402.client.exact.buildPaymentHeader
 import com.solana.paykit.protocols.x402.client.exact.parseX402Challenge
+import com.solana.paykit.protocols.x402.exact.effectiveFeePayerKey
 import okhttp3.Response
 
 /**
@@ -33,6 +34,10 @@ internal class X402Interceptor(
         }
         val requirement = parseX402Challenge(headers, bodyText, selection)
             ?: return null
+        // An `exact` offer without the required `extra.feePayer` (RULINGS S1)
+        // names no sponsor to settle it: decline it before signing so another
+        // configured protocol may answer the 402.
+        if (requirement.effectiveFeePayerKey == null) return null
         val paymentHeader = buildPaymentHeader(signer, requirement, rpcBlockhashProvider)
         return PaymentCredentialHeader(
             headerName = PAYMENT_SIGNATURE_HEADER,

@@ -298,6 +298,25 @@ crate::registry! {
     )
     .requirements(&[PROOF_IN_PAYLOAD])
     .build();
+    x402_exact_v2_build_missing_fee_payer_reject => CaseBuilder::new(
+        "x402-exact-v2-build-missing-fee-payer-reject",
+        "x402-build.json",
+        Suite::X402Exact,
+        Intent::X402Exact,
+        Mode::BuildTransaction,
+        Role::Client,
+        BugType::Defaults,
+        spec(SVM, "`PaymentRequirements` for `exact`", "In addition to the standard x402 `PaymentRequirements` fields, the `exact` scheme on Solana requires the following inside the `extra` field:"),
+        "The devnet USDC offer of x402-exact-v2-build without its required `extra.feePayer` (RULINGS S1): the client refuses it instead of paying its own fee. No sponsor is named to co-sign and broadcast the transaction, so a self-paid payment would reach a server that cannot settle it.",
+        Input::Static({
+            let mut offer = offer(DEVNET_CAIP2, "1000", MINT, 300);
+            offer["extra"].as_object_mut().unwrap().remove("feePayer");
+            build_input(Some(2), offer, MINT, json!({}))
+        }),
+        reject(RejectCode::InvalidChallenge, "the offer names no sponsor in extra.feePayer"),
+    )
+    .requirements(&[PROOF_IN_PAYLOAD])
+    .build();
     x402_exact_v1_build_devnet => build_case(
         "x402-exact-v1-build-devnet",
         "x402-v1-build.json",

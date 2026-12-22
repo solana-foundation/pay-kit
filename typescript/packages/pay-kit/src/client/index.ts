@@ -455,6 +455,18 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
         // (challenge → signing → paying → paid) on both rails.
         const permitted: (PaymentRequirements | PaymentRequirementsV1)[] = [];
         for (const requirement of required.accepts ?? []) {
+            // An `exact` offer without the required `extra.feePayer` (RULINGS
+            // S1) names no sponsor to co-sign and broadcast it, so a
+            // self-paid transaction would reach a server that cannot settle
+            // it. Refuse it before anything is signed; the next offer or rail
+            // may answer.
+            if (!namesExactSponsor(requirement)) {
+                rejections.push({
+                    code: 'invalid_challenge_terms',
+                    message: 'x402 exact offer is missing the required extra.feePayer',
+                });
+                continue;
+            }
             try {
                 const amount = challengeAmount(requirementAmount(requirement));
                 permissions.authorize({
@@ -532,6 +544,16 @@ async function x402PaymentRequired(
         return undefined;
     }
     return http.getPaymentRequiredResponse(() => null, body) as unknown as PaymentRequiredV1;
+}
+
+/**
+ * False for an `exact` requirement without the `extra.feePayer` the SVM
+ * scheme requires; other schemes carry their own required fields.
+ */
+function namesExactSponsor(requirement: PaymentRequirements | PaymentRequirementsV1): boolean {
+    if (requirement.scheme !== 'exact') return true;
+    const feePayer: unknown = requirement.extra?.feePayer;
+    return typeof feePayer === 'string' && feePayer !== '';
 }
 
 /** The amount an x402 requirement asks for: v2 `amount`, v1 `maxAmountRequired`. */

@@ -43,6 +43,11 @@ class StackedInterceptorsTest {
 
     private val signer = MemorySigner.fromSeed(ByteArray(32) { 0x42 })
 
+    private companion object {
+        /** The sponsor every x402 test offer names in `extra.feePayer`. */
+        const val SPONSOR = "EwWqGE4ZFKLofuestmU4LDdK7XM1N4ALgdZccwYugwGd"
+    }
+
     private enum class Order { CHARGE_THEN_X402, X402_THEN_CHARGE }
 
     private fun client(order: Order, preference: ProtocolPreference? = null): PayKitClient {
@@ -74,6 +79,7 @@ class StackedInterceptorsTest {
         mpp: Boolean = true,
         x402: Boolean = true,
         x402Network: String = Network.SOLANA_DEVNET,
+        x402Extra: String = """{"feePayer":"$SPONSOR"}""",
     ): MockResponse {
         val request = Base64Url.encode(
             """{"amount":"1000","currency":"SOL","recipient":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY","methodDetails":{"network":"localnet","recentBlockhash":"11111111111111111111111111111111"}}""".encodeToByteArray(),
@@ -83,7 +89,8 @@ class StackedInterceptorsTest {
             "network":"$x402Network",
             "asset":"SOL",
             "amount":"1000",
-            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
+            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "extra":$x402Extra
         }]}"""
         val response = MockResponse().setResponseCode(402)
         if (mpp) {
@@ -164,6 +171,16 @@ class StackedInterceptorsTest {
         // The x402 offer is on an EVM chain, which no Solana client can pay.
         for (order in Order.values()) {
             val offer = dualOffer(x402Network = "eip155:8453")
+            assertEquals(Rail.MPP, payOnce(client(order), offer), "$order")
+        }
+    }
+
+    @Test
+    fun anX402OfferNamingNoFeePayerFallsBackToMpp() {
+        // RULINGS S1: without `extra.feePayer` no sponsor can settle the
+        // payment, so the x402 interceptor declines it before signing.
+        for (order in Order.values()) {
+            val offer = dualOffer(x402Extra = "{}")
             assertEquals(Rail.MPP, payOnce(client(order), offer), "$order")
         }
     }
