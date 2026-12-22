@@ -9,8 +9,8 @@ package server
 // (Routes), and drives on-chain settlement at close when both a merchant
 // signer and an RPC client are configured.
 //
-// The close settlement path, the idle-close watchdog, the re-drivable close,
-// and the side-channel routes are extensions beyond the draft MPP spec.
+// The close settlement path, the re-drivable close, and the side-channel
+// routes are extensions beyond the draft MPP spec.
 
 import (
 	"context"
@@ -61,15 +61,14 @@ type SessionOptions struct {
 	// VoucherSigner is who signs vouchers; operator requires Signer.
 	VoucherSigner intents.SessionVoucherSigner
 	// IdleTimeoutOptionsSeconds and IdleTimeoutSeconds are the inactivity
-	// thresholds offered and selected.
+	// thresholds offered and selected. A channel idle for its negotiated
+	// threshold is closed, and settled when Signer is set.
 	IdleTimeoutOptionsSeconds []uint32
 	IdleTimeoutSeconds        uint32
 	// MinVoucherDelta is the minimum voucher increment; 0 = no minimum.
 	MinVoucherDelta uint64
 	// Splits are distribution splits committed at open. Max 8.
 	Splits []Split
-	// CloseDelay arms the idle-close watchdog when positive.
-	CloseDelay time.Duration
 	// Signer is the merchant signer: settles at close, and sponsors fees or
 	// signs operator vouchers when configured to.
 	Signer solanatx.Signer
@@ -116,10 +115,26 @@ func NewSession(options SessionOptions) (*Session, error) {
 		core: server, secretKey: options.SecretKey, realm: options.Realm,
 		currency: asset.currency, recipient: options.Recipient, signer: options.Signer, rpc: options.RPC,
 	}
-	if options.CloseDelay > 0 {
-		session.lifecycle = NewSessionLifecycle(session.closeOnIdle, options.CloseDelay)
+	session.lifecycle = NewSessionLifecycle(session.closeOnIdle)
+	if err := session.restoreIdleTimers(context.Background()); err != nil {
+		session.Shutdown()
+		return nil, err
 	}
 	return session, nil
+}
+
+// restoreIdleTimers arms the timers of the channels a previous process left
+// open in the store.
+func (s *Session) restoreIdleTimers(ctx context.Context) error {
+	sealed := false
+	channels, err := s.core.store.ListChannels(ctx, &ListChannelsFilter{Sealed: &sealed})
+	if err != nil {
+		return fmt.Errorf("restore session idle timers: %w", err)
+	}
+	for i := range channels {
+		s.armIdleTimer(&channels[i])
+	}
+	return nil
 }
 
 // validateSessionOptions checks the required options and fills defaults.
@@ -209,32 +224,63 @@ func latestBlockhash(ctx context.Context, rpcClient solanatx.RPCClient) (string,
 func (s *Session) Core() *SessionServer { return s.core }
 
 // Shutdown cancels the idle-close watchdog timers.
-func (s *Session) Shutdown() {
-	if s.lifecycle != nil {
-		s.lifecycle.Shutdown()
+func (s *Session) Shutdown() { s.lifecycle.Shutdown() }
+
+// touch re-arms channelID's idle timer from its stored state. The action
+// that called it is already applied, so a failed read is only logged: the
+// timer armed earlier stays and re-checks the store when it fires.
+func (s *Session) touch(ctx context.Context, channelID string) {
+	state, err := s.core.store.GetChannel(context.WithoutCancel(ctx), channelID)
+	if err != nil {
+		log.Printf("[solana-mpp] re-arm idle timer for %s: %v", channelID, err)
+		return
+	}
+	if state != nil {
+		s.armIdleTimer(state)
 	}
 }
 
-func (s *Session) touch(channelID string) {
-	if s.lifecycle != nil {
-		s.lifecycle.Touch(channelID)
+func (s *Session) armIdleTimer(state *ChannelState) {
+	if deadline, ok := idleDeadline(state, s.core.settlementWindow()); ok {
+		s.lifecycle.Touch(state.ChannelID, time.Until(deadline))
 	}
 }
 
-// closeOnIdle is the idle-close watchdog handler: record close-pending and
-// settle on-chain when a merchant signer and an RPC client are configured.
-// Errors have no synchronous caller and are logged.
+// closeOnIdle is the idle-close watchdog handler: re-check the stored idle
+// deadline, record close-pending in the same store update, and settle
+// on-chain when a merchant signer is configured. Errors have no synchronous
+// caller and are logged.
 func (s *Session) closeOnIdle(channelID string) {
 	ctx := context.Background()
-	now := uint64(time.Now().Unix())
-	if _, err := s.core.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
-		if current == nil || current.Sealed || current.CloseRequestedAt != nil {
+	var active *ChannelState
+	_, err := s.core.store.UpdateChannel(ctx, channelID, func(current *ChannelState) (ChannelState, error) {
+		active = nil
+		if current == nil {
+			return ChannelState{}, errNothingToClose
+		}
+		deadline, ok := idleDeadline(current, s.core.settlementWindow())
+		if !ok {
+			return ChannelState{}, errNothingToClose
+		}
+		now := time.Now()
+		if now.Before(deadline) {
+			active = current
 			return ChannelState{}, errNothingToClose
 		}
 		next := current.clone()
-		next.CloseRequestedAt = &now
+		if next.CloseRequestedAt == nil {
+			requestedAt := uint64(now.Unix())
+			next.CloseRequestedAt = &requestedAt
+		}
 		return next, nil
-	}); err != nil && !errors.Is(err, errNothingToClose) {
+	})
+	if errors.Is(err, errNothingToClose) {
+		if active != nil {
+			s.armIdleTimer(active)
+		}
+		return
+	}
+	if err != nil {
 		log.Printf("[solana-mpp] idle close failed for %s: %v", channelID, err)
 		return
 	}
@@ -246,7 +292,7 @@ func (s *Session) closeOnIdle(channelID string) {
 	}
 }
 
-var errNothingToClose = fmt.Errorf("channel needs no idle close")
+var errNothingToClose = errors.New("channel needs no idle close")
 
 // SessionChallengeOptions customize a single 402 session challenge.
 type SessionChallengeOptions struct {
@@ -375,7 +421,7 @@ func (s *Session) dispatch(ctx context.Context, challenge core.PaymentChallenge,
 		if err != nil {
 			return appliedAction{}, err
 		}
-		s.touch(accepted.State.ChannelID)
+		s.armIdleTimer(&accepted.State)
 		return appliedAction{reference: accepted.State.ChannelID, outcome: accepted.Outcome}, nil
 	case action.Voucher != nil:
 		// An exact voucher replay is refused, not replayed: each voucher
@@ -384,14 +430,14 @@ func (s *Session) dispatch(ctx context.Context, challenge core.PaymentChallenge,
 		if err != nil {
 			return appliedAction{}, err
 		}
-		s.touch(action.Voucher.ChannelID)
+		s.touch(ctx, action.Voucher.ChannelID)
 		return applied(action.Voucher.ChannelID + ":" + strconv.FormatUint(cumulative, 10)), nil
 	case action.Use != nil:
 		charge, err := s.core.ProcessUse(ctx, action.Use, challenge.ID, idempotencyKey, price)
 		if err != nil {
 			return appliedAction{}, err
 		}
-		s.touch(action.Use.ChannelID)
+		s.touch(ctx, action.Use.ChannelID)
 		outcome := SessionOutcomeApplied
 		if charge.Replay {
 			outcome = SessionOutcomeReplayed
@@ -403,7 +449,7 @@ func (s *Session) dispatch(ctx context.Context, challenge core.PaymentChallenge,
 		if err != nil {
 			return appliedAction{}, err
 		}
-		s.touch(action.TopUp.ChannelID)
+		s.touch(ctx, action.TopUp.ChannelID)
 		return appliedAction{reference: action.TopUp.ChannelID, outcome: accepted.Outcome}, nil
 	case action.Close != nil:
 		reference, err := s.handleClose(ctx, action.Close)
@@ -488,9 +534,7 @@ func (s *Session) handleClose(ctx context.Context, payload *intents.ClosePayload
 			reference = settled
 		}
 	}
-	if s.lifecycle != nil {
-		s.lifecycle.RemoveChannel(payload.ChannelID)
-	}
+	s.lifecycle.RemoveChannel(payload.ChannelID)
 	return reference, nil
 }
 

@@ -2,32 +2,25 @@ package server
 
 // Per-channel idle-close lifecycle.
 //
-// When the server accepts an open, it arms a single-shot timer keyed on the
-// channel id. Every voucher / commit / topUp Touch resets the timer. When the
-// timer fires, the closeOnIdle handler is invoked with the channel id so the
-// server can run its close-and-settle path without waiting for a client close
-// action.
-//
-// The idle-close watchdog is an extension beyond the draft MPP spec;
-// without it, hosts drive close explicitly.
+// Every channel has a single-shot timer armed for its idle deadline, which
+// is derived from the stored channel: its last activity plus the idle
+// timeout negotiated at open. The store stays the source of truth, so timers
+// can be rebuilt after a restart, and a timer that fires early (another
+// replica served the channel) is re-armed instead of closing it.
 
 import (
 	"sync"
 	"time"
 )
 
-// SessionLifecycle is the idle-close watchdog. Touch resets the per-channel
-// timer, RemoveChannel cancels it, and Shutdown cancels everything.
+// SessionLifecycle holds the idle-close timers. Touch arms or resets a
+// channel's timer, RemoveChannel cancels it, and Shutdown cancels everything.
 type SessionLifecycle struct {
 	// mu guards timers and shutdown.
 	mu sync.Mutex
 
 	// timers holds the armed single-shot idle timer per channel id.
 	timers map[string]*time.Timer
-
-	// closeDelay is the idle duration before a channel is auto-closed;
-	// <= 0 disables the watchdog entirely.
-	closeDelay time.Duration
 
 	// closeOnIdle is invoked with the channel id when its idle timer fires.
 	closeOnIdle func(channelID string)
@@ -37,43 +30,41 @@ type SessionLifecycle struct {
 	shutdown bool
 }
 
-// NewSessionLifecycle creates an idle-close watchdog. closeDelay <= 0
-// disables the timer entirely (all operations become no-ops), the right
-// default for tests and for callers that drive close explicitly.
+// NewSessionLifecycle creates an idle-close watchdog.
 //
 // closeOnIdle is invoked with the channel id when a timer fires. Errors
 // during idle close have no synchronous caller to report to; the handler is
 // expected to log internally.
-func NewSessionLifecycle(closeOnIdle func(channelID string), closeDelay time.Duration) *SessionLifecycle {
+func NewSessionLifecycle(closeOnIdle func(channelID string)) *SessionLifecycle {
 	return &SessionLifecycle{
 		timers:      map[string]*time.Timer{},
-		closeDelay:  closeDelay,
 		closeOnIdle: closeOnIdle,
 	}
 }
 
-// Touch resets the idle timer for channelID. No-op when the close delay is
-// disabled or the lifecycle is shut down.
-func (l *SessionLifecycle) Touch(channelID string) {
-	if l.closeDelay <= 0 {
-		return
-	}
+// Touch arms channelID's timer to fire after delay, replacing any earlier
+// one. A delay that already elapsed fires at once. No-op after Shutdown.
+func (l *SessionLifecycle) Touch(channelID string, delay time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.shutdown {
 		return
 	}
 	l.cancelLocked(channelID)
-	l.timers[channelID] = time.AfterFunc(l.closeDelay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		l.mu.Lock()
-		delete(l.timers, channelID)
-		stopped := l.shutdown
-		l.mu.Unlock()
-		if stopped {
-			return
+		// A timer that fired while being replaced or cancelled is stale.
+		current := l.timers[channelID] == timer
+		if current {
+			delete(l.timers, channelID)
 		}
-		l.closeOnIdle(channelID)
+		l.mu.Unlock()
+		if current {
+			l.closeOnIdle(channelID)
+		}
 	})
+	l.timers[channelID] = timer
 }
 
 // RemoveChannel cancels the idle timer for channelID.
@@ -88,9 +79,8 @@ func (l *SessionLifecycle) Shutdown() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.shutdown = true
-	for channelID, timer := range l.timers {
-		timer.Stop()
-		delete(l.timers, channelID)
+	for channelID := range l.timers {
+		l.cancelLocked(channelID)
 	}
 }
 
@@ -100,4 +90,27 @@ func (l *SessionLifecycle) cancelLocked(channelID string) {
 		timer.Stop()
 		delete(l.timers, channelID)
 	}
+}
+
+// idleDeadline is when the watchdog acts on a channel: its negotiated idle
+// timeout after the last activity, but no later than settlementWindow
+// seconds before the stored voucher expires, so that voucher can still be
+// settled. A close already pending counts from its request, which leaves
+// whoever requested it that long to settle. False means there is nothing to
+// schedule: the channel is sealed or its record has no negotiated timeout.
+func idleDeadline(state *ChannelState, settlementWindow int64) (time.Time, bool) {
+	if state.Sealed || state.IdleTimeoutSeconds == nil {
+		return time.Time{}, false
+	}
+	idleSinceMs := state.LastActivityAtMs
+	if state.CloseRequestedAt != nil {
+		idleSinceMs = max(idleSinceMs, int64(*state.CloseRequestedAt)*1000)
+	}
+	deadline := time.UnixMilli(idleSinceMs).Add(time.Duration(*state.IdleTimeoutSeconds) * time.Second)
+	if expiresAt := state.HighestVoucherExpiresAt; expiresAt != nil && *expiresAt != 0 {
+		if settleBy := *expiresAt - settlementWindow; settleBy < deadline.Unix() {
+			deadline = time.Unix(settleBy, 0)
+		}
+	}
+	return deadline, true
 }

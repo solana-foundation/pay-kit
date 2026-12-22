@@ -58,10 +58,10 @@ func registerSessions(mux *http.ServeMux, a *app) (func(), error) {
 			SponsorFees: true,
 			// Settle roughly two seconds after the stream ends so the UI's
 			// receipt poll resolves quickly.
-			CloseDelay: 2 * time.Second,
-			Signer:     a.feePayer,
-			RPC:        a.rpcClient,
-			Store:      sharedStore,
+			IdleTimeoutSeconds: 2,
+			Signer:             a.feePayer,
+			RPC:                a.rpcClient,
+			Store:              sharedStore,
 		})
 	}
 
@@ -145,8 +145,8 @@ func registerSessions(mux *http.ServeMux, a *app) (func(), error) {
 
 	// Receipt poll endpoint: the UI hits this after the stream ends to learn
 	// the on-chain settle signature. The idle-close watchdog fires about
-	// CloseDelay after the last voucher and, with Signer + RPC configured
-	// above, attempts the on-chain settle-and-distribute.
+	// IdleTimeoutSeconds after the last voucher and, with Signer + RPC
+	// configured above, attempts the on-chain settle-and-distribute.
 	mux.HandleFunc("GET /sessions/receipt/{channelId}", func(w http.ResponseWriter, r *http.Request) {
 		channelID := r.PathValue("channelId")
 		if channelID == "" {
