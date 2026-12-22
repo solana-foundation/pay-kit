@@ -262,8 +262,8 @@ regenerated with `pnpm coverage` and CI fails when it is stale.
 | protocol | 91 | 91 | — | 91 | 91 | 91 | 91 | 91 | — | 91 |
 | vector charge | 119 | 119 | — | 57 · 31u · 31k | 59 · 31u · 29k | 119 | 60 · 31u · 28k | 119 | 31 · 72u · 16k | 119 |
 | vector session | 216 | 216 | 3 · 213u | — | — | 216 | — | 216 | 3 · 213u | 216 |
-| vector subscription | 123 | 123 | — | — | — | 123 | — | 123 | — | 123 |
-| vector x402-batch-settlement | 177 | 177 | — | — | — | 177 | — | 177 | — | 177 |
+| vector subscription | 124 | 124 | — | — | — | 124 | — | 124 | — | 124 |
+| vector x402-batch-settlement | 180 | 180 | — | — | — | 180 | — | 180 | — | 178 · 2k |
 | vector x402-exact | 130 | 130 | — | 37 · 50u · 43k | 37 · 52u · 41k | 130 | 33 · 50u · 47k | 130 | 15 · 78u · 37k | 130 |
 | vector x402-upto | 128 | 128 | — | — | — | 128 | — | 128 | — | 128 |
 
@@ -501,7 +501,7 @@ come from the same extraction as `pkc req-lint`.
 | `MPP-4a9406cfcb`* | draft-solana-subscription-00.md § Amount and Period Verification | 4 | 4 | — | — | — | 4 | — | 4 | — | 4 |
 | `MPP-62866c1462`* | draft-solana-subscription-00.md § Amount and Period Verification | 4 | 4 | — | — | — | 4 | — | 4 | — | 4 |
 | `MPP-449b853cb2`* | draft-solana-subscription-00.md § Authorization Scope Verification | 1 | 1 | — | — | — | 1 | — | 1 | — | 1 |
-| `MPP-89be025a89`* | draft-solana-subscription-00.md § Authorization Scope Verification | 13 | 13 | — | — | — | 13 | — | 13 | — | 13 |
+| `MPP-89be025a89`* | draft-solana-subscription-00.md § Authorization Scope Verification | 14 | 14 | — | — | — | 14 | — | 14 | — | 14 |
 | `MPP-1ec64dcbc6`* | draft-solana-subscription-00.md § Bearer Proof Theft | 3 | 3 | — | — | — | 3 | — | 3 | — | 3 |
 | `MPP-9dab72f223`* | draft-solana-subscription-00.md § Cancellation | 1 | 1 | — | — | — | 1 | — | 1 | — | 1 |
 | `MPP-5d14dd20cb`* | draft-solana-subscription-00.md § Currency Formats | 1 | 1 | — | — | — | 1 | — | 1 | — | 1 |
@@ -632,9 +632,9 @@ come from the same extraction as `pkc req-lint`.
 | `X402-f0d0755fc9`* | scheme_batch_settlement_svm.md § Phase 1 - Open or Top Up | 2 | 2 | — | — | — | 2 | — | 2 | — | 2 |
 | `X402-2073737c58`* | scheme_batch_settlement_svm.md § Phase 3 - Voucher Acceptance (before serving) | 2 | 2 | — | — | — | 2 | — | 2 | — | 2 |
 | `X402-46d0a12f84`* | scheme_batch_settlement_svm.md § Phase 3 - Voucher Acceptance (before serving) | 2 | 2 | — | — | — | 2 | — | 2 | — | 2 |
-| `X402-5b328b9a73`* | scheme_batch_settlement_svm.md § Phase 3 - Voucher Acceptance (before serving) | 2 | 2 | — | — | — | 2 | — | 2 | — | 2 |
+| `X402-5b328b9a73`* | scheme_batch_settlement_svm.md § Phase 3 - Voucher Acceptance (before serving) | 5 | 5 | — | — | — | 5 | — | 5 | — | 3 · 2k |
 | `X402-91ecad3faa`* | scheme_batch_settlement_svm.md § Phase 3 - Voucher Acceptance (before serving) | 2 | 2 | — | — | — | 2 | — | 2 | — | 2 |
-| `X402-a6efa8062a`* | scheme_batch_settlement_svm.md § Phase 3 - Voucher Acceptance (before serving) | 22 | 22 | — | — | — | 22 | — | 22 | — | 22 |
+| `X402-a6efa8062a`* | scheme_batch_settlement_svm.md § Phase 3 - Voucher Acceptance (before serving) | 25 | 25 | — | — | — | 25 | — | 25 | — | 23 · 2k |
 | `X402-15a1a9834e`* | scheme_batch_settlement_svm.md § Top-level instruction layout | 3 | 3 | — | — | — | 3 | — | 3 | — | 3 |
 | `X402-3ed2ac9962`* | scheme_batch_settlement_svm.md § Top-level instruction layout | 1 | 1 | — | — | — | 1 | — | 1 | — | 1 |
 | `X402-536163eb05`* | scheme_batch_settlement_svm.md § Top-level instruction layout | 2 | 2 | — | — | — | 2 | — | 2 | — | 2 |
