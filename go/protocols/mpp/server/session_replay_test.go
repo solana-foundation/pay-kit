@@ -75,7 +75,7 @@ func newOpenedOperatorSession(t *testing.T) openedOperatorSession {
 	}
 	params.GracePeriod = opened.Action.Open.GracePeriodSeconds
 	fake.Accounts[channel.String()] = channelAccount(t, params)
-	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, opened.Action), ""); err != nil {
+	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, opened.Action), SessionChallengeOptions{}, ""); err != nil {
 		t.Fatalf("verify open: %v", err)
 	}
 	return openedOperatorSession{session: session, challenge: challenge, channelID: channel.String(), proof: proof}

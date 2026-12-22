@@ -301,11 +301,13 @@ type SessionVerification struct {
 }
 
 // VerifyCredential verifies a session Authorization credential: Tier-1
-// HMAC, the Tier-2 pinned-field backstop, then dispatch on the action.
-// Challenge expiry gates open only: an opened channel's vouchers and proof
-// stay valid until close. idempotencyKey is the request's Idempotency-Key
-// (operator-signed use only).
-func (s *Session) VerifyCredential(ctx context.Context, credential core.PaymentCredential, idempotencyKey string) (SessionVerification, error) {
+// HMAC, the Tier-2 pinned-field backstop, the challenged amount against
+// route (the options this route issues its challenges with), then dispatch
+// on the action. Challenge expiry gates open only: an opened channel's
+// vouchers and proof stay valid until close. idempotencyKey is the
+// request's Idempotency-Key (operator-signed use only).
+func (s *Session) VerifyCredential(ctx context.Context, credential core.PaymentCredential, route SessionChallengeOptions,
+	idempotencyKey string) (SessionVerification, error) {
 	challenge := core.PaymentChallenge{
 		ID: credential.Challenge.ID, Realm: credential.Challenge.Realm, Method: credential.Challenge.Method,
 		Intent: credential.Challenge.Intent, Request: credential.Challenge.Request,
@@ -328,6 +330,9 @@ func (s *Session) VerifyCredential(ctx context.Context, credential core.PaymentC
 	price, err := intents.ParseBaseUnits(request.Amount, "amount")
 	if err != nil {
 		return SessionVerification{}, core.WrapError(core.ErrCodeInvalidPayload, "invalid challenge amount", err)
+	}
+	if err := s.checkRoutePrice(price, route); err != nil {
+		return SessionVerification{}, err
 	}
 	applied, err := s.dispatch(ctx, challenge, request, action, price, idempotencyKey)
 	if err != nil {
@@ -423,6 +428,26 @@ func openContext(challenge core.PaymentChallenge, request intents.SessionRequest
 		ChallengeID: challenge.ID, Expires: challenge.Expires,
 		RecentBlockhash: *details.RecentBlockhash, RecentSlot: uint64(*details.RecentSlot),
 	}, nil
+}
+
+// checkRoutePrice requires the challenged price to be this route's price.
+// Routes sharing a session share its secret, realm, recipient and
+// currency, so without it a challenge issued by a cheap route pays for a
+// dear one.
+func (s *Session) checkRoutePrice(price uint64, route SessionChallengeOptions) error {
+	expected := s.core.config.Amount
+	if route.Amount != "" {
+		parsed, err := intents.ParseBaseUnits(route.Amount, "amount")
+		if err != nil {
+			return core.WrapError(core.ErrCodeInvalidConfig, "invalid route amount", err)
+		}
+		expected = parsed
+	}
+	if price != expected {
+		return core.NewError(core.ErrCodeChallengeRouteMismatch,
+			fmt.Sprintf("credential amount %d does not match this route (expected %d)", price, expected))
+	}
+	return nil
 }
 
 // verifyPinnedSessionFields is the Tier-2 backstop: fields fixed at

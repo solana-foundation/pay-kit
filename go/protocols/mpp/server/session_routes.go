@@ -193,22 +193,8 @@ type SessionChallengeFunc func(r *http.Request) (SessionChallengeOptions, error)
 func SessionMiddleware(s *Session, challengeFn SessionChallengeFunc) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var verificationErr error
-			authHeader := r.Header.Get(core.AuthorizationHeader)
-			if paymentToken, ok := core.ExtractPaymentScheme(authHeader); ok && paymentToken != "" {
-				credential, err := core.ParseAuthorization(authHeader)
-				if err != nil {
-					verificationErr = core.WrapError(core.ErrCodeInvalidPayload, "parse authorization", err)
-				} else {
-					verified, verifyErr := s.VerifyCredential(r.Context(), credential, r.Header.Get("Idempotency-Key"))
-					if verifyErr == nil {
-						serveVerifiedSession(w, r, next, verified)
-						return
-					}
-					verificationErr = verifyErr
-				}
-			}
-
+			// Resolve the route's options first: a credential is verified
+			// against this route's price, not only against itself.
 			options := SessionChallengeOptions{}
 			if challengeFn != nil {
 				var err error
@@ -218,6 +204,22 @@ func SessionMiddleware(s *Session, challengeFn SessionChallengeFunc) func(http.H
 					return
 				}
 			}
+			var verificationErr error
+			authHeader := r.Header.Get(core.AuthorizationHeader)
+			if paymentToken, ok := core.ExtractPaymentScheme(authHeader); ok && paymentToken != "" {
+				credential, err := core.ParseAuthorization(authHeader)
+				if err != nil {
+					verificationErr = core.WrapError(core.ErrCodeInvalidPayload, "parse authorization", err)
+				} else {
+					verified, verifyErr := s.VerifyCredential(r.Context(), credential, options, r.Header.Get("Idempotency-Key"))
+					if verifyErr == nil {
+						serveVerifiedSession(w, r, next, verified)
+						return
+					}
+					verificationErr = verifyErr
+				}
+			}
+
 			challenge, err := s.Challenge(r.Context(), options)
 			if err != nil {
 				http.Error(w, "failed to create challenge", http.StatusInternalServerError)

@@ -18,14 +18,14 @@ func TestOpenVerifierRecoversALandedOpenAfterASendFailure(t *testing.T) {
 
 	landed := newPendingOpen(t)
 	landed.fake.SendErr = sendErr
-	if _, err := landed.session.VerifyCredential(ctx, credentialFor(t, landed.challenge, landed.action), ""); err != nil {
+	if _, err := landed.session.VerifyCredential(ctx, credentialFor(t, landed.challenge, landed.action), SessionChallengeOptions{}, ""); err != nil {
 		t.Fatalf("an open that landed despite a lost send: %v", err)
 	}
 
 	missing := newPendingOpen(t)
 	missing.fake.SendErr = sendErr
 	delete(missing.fake.Accounts, missing.channelID)
-	_, err := missing.session.VerifyCredential(ctx, credentialFor(t, missing.challenge, missing.action), "")
+	_, err := missing.session.VerifyCredential(ctx, credentialFor(t, missing.challenge, missing.action), SessionChallengeOptions{}, "")
 	if !errors.Is(err, sendErr) || !strings.Contains(err.Error(), "confirmed channel") {
 		t.Fatalf("a lost send with no channel: %v", err)
 	}
@@ -47,7 +47,7 @@ func TestOpenVerifierRefusesAMalformedConfirmedChannel(t *testing.T) {
 		account := *opened.fake.Accounts[opened.channelID]
 		mutate(&account)
 		opened.fake.Accounts[opened.channelID] = &account
-		if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, opened.challenge, opened.action), ""); err == nil {
+		if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, opened.challenge, opened.action), SessionChallengeOptions{}, ""); err == nil {
 			t.Errorf("%s: the open was credited", name)
 		}
 	}

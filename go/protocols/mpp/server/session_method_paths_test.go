@@ -110,7 +110,7 @@ func TestVerifyCredentialPinsTheRouteFields(t *testing.T) {
 		"bad amount":      {reissue("solana", "session", withRequest(func(r *intents.SessionRequest) { r.Amount = "-1" })), core.ErrCodeInvalidPayload},
 	}
 	for name, tc := range cases {
-		_, err := session.VerifyCredential(ctx, credentialFor(t, tc.challenge, action), "")
+		_, err := session.VerifyCredential(ctx, credentialFor(t, tc.challenge, action), SessionChallengeOptions{}, "")
 		if !hasCode(err, tc.code) {
 			t.Errorf("%s: %v, want %s", name, err, tc.code)
 		}
@@ -125,7 +125,7 @@ func TestVerifyCredentialRefusesAnOpenOnAnExpiredChallenge(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := intents.NewOpenAction(intents.OpenPayload{ChannelID: sessionTestRecipient})
-	if _, err := session.VerifyCredential(ctx, credentialFor(t, expired, open), ""); !hasCode(err, core.ErrCodeChallengeExpired) {
+	if _, err := session.VerifyCredential(ctx, credentialFor(t, expired, open), SessionChallengeOptions{}, ""); !hasCode(err, core.ErrCodeChallengeExpired) {
 		t.Fatalf("open on an expired challenge: %v", err)
 	}
 }
@@ -139,7 +139,7 @@ func TestCloseOnIdleSettlesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, opened.challenge, voucher), ""); err != nil {
+	if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, opened.challenge, voucher), SessionChallengeOptions{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	fake := opened.session.rpc.(*testutil.FakeRPC)

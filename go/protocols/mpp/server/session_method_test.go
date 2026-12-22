@@ -150,7 +150,7 @@ func TestSessionLifecycleEndToEnd(t *testing.T) {
 		Mint: solana.MustPublicKeyFromBase58(paycore.USDCDevnetMint), AuthorizedSigner: sessionKey.PublicKey(),
 		Salt: uint64(open.Salt), OpenSlot: uint64(open.OpenSlot), Deposit: 1000, GracePeriod: open.GracePeriodSeconds,
 	})
-	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, opened.Action), ""); err != nil {
+	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, opened.Action), SessionChallengeOptions{}, ""); err != nil {
 		t.Fatalf("verify open: %v", err)
 	}
 	if len(fake.Sent) != 1 {
@@ -160,18 +160,18 @@ func TestSessionLifecycleEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verified, err := session.VerifyCredential(ctx, credentialFor(t, challenge, voucher), "")
+	verified, err := session.VerifyCredential(ctx, credentialFor(t, challenge, voucher), SessionChallengeOptions{}, "")
 	if err != nil || verified.Receipt.Reference != open.ChannelID+":100" || verified.Outcome != SessionOutcomeApplied {
 		t.Fatalf("voucher: %v %+v", err, verified)
 	}
-	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, voucher), ""); err == nil {
+	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, voucher), SessionChallengeOptions{}, ""); err == nil {
 		t.Fatal("a replayed voucher was accepted")
 	}
 	closing, err := opened.Session.CloseAction(100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, closing), ""); err != nil {
+	if _, err := session.VerifyCredential(ctx, credentialFor(t, challenge, closing), SessionChallengeOptions{}, ""); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	state, _ := session.Core().Store().GetChannel(ctx, open.ChannelID)
@@ -190,7 +190,7 @@ func TestVerifyCredentialRefusesForeignChallenges(t *testing.T) {
 	action := intents.NewCloseAction(intents.ClosePayload{ChannelID: sessionTestRecipient})
 	forged := credentialFor(t, challenge, action)
 	forged.Challenge.ID = "forged"
-	if _, err := session.VerifyCredential(ctx, forged, ""); err == nil {
+	if _, err := session.VerifyCredential(ctx, forged, SessionChallengeOptions{}, ""); err == nil {
 		t.Fatal("a challenge this server did not issue was accepted")
 	}
 	other := newTestSession(t, func(o *SessionOptions) { o.Realm = "other.test" })
@@ -198,7 +198,7 @@ func TestVerifyCredentialRefusesForeignChallenges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.VerifyCredential(ctx, credentialFor(t, otherChallenge, action), ""); err == nil {
+	if _, err := session.VerifyCredential(ctx, credentialFor(t, otherChallenge, action), SessionChallengeOptions{}, ""); err == nil {
 		t.Fatal("a challenge for another realm was accepted")
 	}
 }

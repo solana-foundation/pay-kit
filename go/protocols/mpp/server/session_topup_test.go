@@ -49,7 +49,7 @@ func TestTopUpCreditsAFinalizedDepositOnce(t *testing.T) {
 	ctx := context.Background()
 	topUp := opened.topUp(t, 500, 1500, nil)
 	credential := credentialFor(t, opened.challenge, topUp)
-	verified, err := opened.session.VerifyCredential(ctx, credential, "")
+	verified, err := opened.session.VerifyCredential(ctx, credential, SessionChallengeOptions{}, "")
 	if err != nil {
 		t.Fatalf("top up: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestTopUpCreditsAFinalizedDepositOnce(t *testing.T) {
 	}
 	// The same top-up again is recognised by its signature, reported as a
 	// replay and not credited twice.
-	replayed, err := opened.session.VerifyCredential(ctx, credential, "")
+	replayed, err := opened.session.VerifyCredential(ctx, credential, SessionChallengeOptions{}, "")
 	if err != nil || replayed.Outcome != SessionOutcomeReplayed {
 		t.Fatalf("replayed top up: %v %+v", err, replayed)
 	}
@@ -80,7 +80,7 @@ func TestTopUpRefusesAnUnreflectedOrFailedDeposit(t *testing.T) {
 	for name, tc := range cases {
 		opened := newOpenedSession(t)
 		topUp := opened.topUp(t, 500, tc.deposit, tc.err)
-		_, err := opened.session.VerifyCredential(ctx, credentialFor(t, opened.challenge, topUp), "")
+		_, err := opened.session.VerifyCredential(ctx, credentialFor(t, opened.challenge, topUp), SessionChallengeOptions{}, "")
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v, want %q", name, err, tc.want)
 		}

@@ -20,11 +20,12 @@ func TestOperatorUseIsChargedTheChallengedAmount(t *testing.T) {
 	}
 	for name, tc := range cases {
 		opened := newOpenedOperatorSession(t)
-		challenge, err := opened.session.Challenge(ctx, SessionChallengeOptions{Amount: tc.amount})
+		route := SessionChallengeOptions{Amount: tc.amount}
+		challenge, err := opened.session.Challenge(ctx, route)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, challenge, opened.use()), "request-1"); err != nil {
+		if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, challenge, opened.use()), route, "request-1"); err != nil {
 			t.Fatalf("%s: use: %v", name, err)
 		}
 		state := storedChannel(t, opened.session, opened.channelID)
@@ -39,11 +40,12 @@ func TestOperatorUseIsChargedTheChallengedAmount(t *testing.T) {
 func TestOperatorUseRefusesAChallengedAmountBeyondTheDeposit(t *testing.T) {
 	ctx := context.Background()
 	opened := newOpenedOperatorSession(t)
-	challenge, err := opened.session.Challenge(ctx, SessionChallengeOptions{Amount: "5000"})
+	route := SessionChallengeOptions{Amount: "5000"}
+	challenge, err := opened.session.Challenge(ctx, route)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, challenge, opened.use()), "request-1"); err == nil {
+	if _, err := opened.session.VerifyCredential(ctx, credentialFor(t, challenge, opened.use()), route, "request-1"); err == nil {
 		t.Fatal("a use priced at 5000 was accepted on a deposit of 1000")
 	}
 	if state := storedChannel(t, opened.session, opened.channelID); state.SpentAmount != 0 || state.Cumulative != 0 {

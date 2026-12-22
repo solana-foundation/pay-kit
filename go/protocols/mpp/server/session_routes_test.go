@@ -36,7 +36,7 @@ type openedSession struct {
 func newOpenedSession(t *testing.T) openedSession {
 	t.Helper()
 	opened := newPendingOpen(t)
-	if _, err := opened.session.VerifyCredential(context.Background(), credentialFor(t, opened.challenge, opened.action), ""); err != nil {
+	if _, err := opened.session.VerifyCredential(context.Background(), credentialFor(t, opened.challenge, opened.action), SessionChallengeOptions{}, ""); err != nil {
 		t.Fatalf("verify open: %v", err)
 	}
 	return opened
