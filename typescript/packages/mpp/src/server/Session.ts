@@ -100,6 +100,12 @@ function resolveSessionStore(parameters: session.Parameters): SessionStore {
  * On close, the server settles the highest accepted voucher on-chain and
  * distributes proceeds to the configured splits.
  *
+ * A replayed request (a `use` under an Idempotency-Key already charged, a
+ * landed `topUp` or an `open` submitted again) is answered with its receipt
+ * alone through mppx's management response: mppx's middlewares send it
+ * without running the route handler. A host calling the payment handler
+ * itself must check `withReceipt()` (no argument) before serving.
+ *
  * Mirrors `SessionServer` in `rust/crates/mpp/src/server/session.rs`.
  *
  * @example
@@ -188,6 +194,9 @@ export function session(parameters: session.Parameters) {
         );
     }
     const server = buildSessionServer(config, lifecycleRef);
+    // Receipts `verify` produced for a replayed request, read by `respond`
+    // for the same request (mppx hands it the object `verify` returned).
+    const replayedReceipts = new WeakSet<Receipt.Receipt>();
 
     const method = Method.toServer(Methods.session, {
         defaults: {
@@ -260,71 +269,101 @@ export function session(parameters: session.Parameters) {
             return challengeRequest as Record<string, unknown> & SessionRequest;
         },
 
-        async verify({ credential, envelope }) {
-            const cred = credential as unknown as CredentialPayload;
-            const action = cred.payload.action;
-            const receiptOptions = { challengeId: cred.challenge.id, externalId: cred.challenge.request.externalId };
+        // A replayed request was already served: answer it with the receipt
+        // alone (mppx attaches the Payment-Receipt header) so the route
+        // handler does not run again. draft-solana-session-00 §Concurrency
+        // and Idempotency: a replay "MUST NOT change channel state or
+        // deliver additional service".
+        respond({ receipt }) {
+            if (!replayedReceipts.has(receipt)) return undefined;
+            replayedReceipts.delete(receipt);
+            return Response.json(receipt);
+        },
 
-            switch (action) {
-                case 'open':
-                    assertChallengeOpenNotExpired(cred.challenge.expires);
-                    return await handleOpen({
-                        config,
-                        // Verified outer challenge facts the open is bound to
-                        // (mirrors the Rust SessionOpenContext): the challenged
-                        // blockhash + slot flow from the (HMAC-verified) echoed
-                        // challenge into open verification.
-                        context: {
-                            challengeId: cred.challenge.id ?? '',
-                            ...(cred.challenge.expires !== undefined ? { expires: cred.challenge.expires } : {}),
-                            ...challengedOpenContext(cred.challenge.request),
-                        },
-                        externalId: cred.challenge.request.externalId,
-                        lifecycle: lifecycleRef.value,
-                        payload: cred.payload,
-                    });
-                case 'use': {
-                    if (!operatorVoucherSigner) {
-                        throw new Error('use is only valid when voucherSigner is operator');
-                    }
-                    await server.processUse(
-                        cred.payload,
-                        cred.challenge.id ?? '',
-                        envelope?.capturedRequest.headers.get('Idempotency-Key') ?? '',
-                        parseU64String(cred.challenge.request.amount, 'amount'),
-                    );
-                    return await receiptFor(store, cred.payload.channelId, receiptOptions);
+        async verify({ credential, envelope }) {
+            const accepted = await verifyAction(credential as unknown as CredentialPayload, envelope);
+            if (accepted.outcome === 'replayed') replayedReceipts.add(accepted.receipt);
+            return accepted.receipt;
+        },
+    });
+
+    return method;
+
+    async function verifyAction(
+        cred: CredentialPayload,
+        envelope: { readonly capturedRequest: { readonly headers: Headers } } | undefined,
+    ): Promise<SessionAcceptance> {
+        const action = cred.payload.action;
+        const receiptOptions = { challengeId: cred.challenge.id, externalId: cred.challenge.request.externalId };
+
+        switch (action) {
+            case 'open':
+                assertChallengeOpenNotExpired(cred.challenge.expires);
+                return await handleOpen({
+                    config,
+                    // Verified outer challenge facts the open is bound to
+                    // (mirrors the Rust SessionOpenContext): the challenged
+                    // blockhash + slot flow from the (HMAC-verified) echoed
+                    // challenge into open verification.
+                    context: {
+                        challengeId: cred.challenge.id ?? '',
+                        ...(cred.challenge.expires !== undefined ? { expires: cred.challenge.expires } : {}),
+                        ...challengedOpenContext(cred.challenge.request),
+                    },
+                    externalId: cred.challenge.request.externalId,
+                    lifecycle: lifecycleRef.value,
+                    payload: cred.payload,
+                });
+            case 'use': {
+                if (!operatorVoucherSigner) {
+                    throw new Error('use is only valid when voucherSigner is operator');
                 }
-                case 'voucher':
-                    await server.verifyVoucherForAmount(
-                        cred.payload,
-                        parseU64String(cred.challenge.request.amount, 'amount'),
-                    );
-                    return await receiptFor(store, cred.payload.voucher.voucher.channelId, receiptOptions);
-                case 'topUp':
-                    return await handleTopUp({
-                        challengeId: cred.challenge.id,
-                        config,
-                        externalId: cred.challenge.request.externalId,
-                        lifecycle: lifecycleRef.value,
-                        payload: cred.payload,
-                    });
-                case 'close':
-                    return await handleClose({
+                const charge = await server.processUse(
+                    cred.payload,
+                    cred.challenge.id ?? '',
+                    envelope?.capturedRequest.headers.get('Idempotency-Key') ?? '',
+                    parseU64String(cred.challenge.request.amount, 'amount'),
+                );
+                return {
+                    outcome: charge.replay ? 'replayed' : 'applied',
+                    receipt: await receiptFor(store, cred.payload.channelId, receiptOptions),
+                };
+            }
+            case 'voucher':
+                // An exact voucher replay is refused, not replayed: each
+                // voucher pays for one request.
+                await server.verifyVoucherForAmount(
+                    cred.payload,
+                    parseU64String(cred.challenge.request.amount, 'amount'),
+                );
+                return {
+                    outcome: 'applied',
+                    receipt: await receiptFor(store, cred.payload.voucher.voucher.channelId, receiptOptions),
+                };
+            case 'topUp':
+                return await handleTopUp({
+                    challengeId: cred.challenge.id,
+                    config,
+                    externalId: cred.challenge.request.externalId,
+                    lifecycle: lifecycleRef.value,
+                    payload: cred.payload,
+                });
+            case 'close':
+                return {
+                    outcome: 'applied',
+                    receipt: await handleClose({
                         challengeId: cred.challenge.id,
                         config,
                         externalId: cred.challenge.request.externalId,
                         lifecycle: lifecycleRef.value,
                         merchantSigner: signer,
                         payload: cred.payload,
-                    });
-                default:
-                    throw new Error(`Unknown session action: ${String(action)}`);
-            }
-        },
-    });
-
-    return method;
+                    }),
+                };
+            default:
+                throw new Error(`Unknown session action: ${String(action)}`);
+        }
+    }
 }
 
 /**
@@ -687,6 +726,20 @@ export interface OperatorCharge {
     readonly voucher: SignedVoucher;
 }
 
+/**
+ * Whether a verified session action changed channel state now (`applied`)
+ * or had already been applied by an earlier identical request (`replayed`).
+ * A replayed request must not be served again (draft-solana-session-00
+ * §Concurrency and Idempotency).
+ */
+type SessionOutcome = 'applied' | 'replayed';
+
+/** A verified action's receipt and whether this request applied it. */
+interface SessionAcceptance {
+    readonly outcome: SessionOutcome;
+    readonly receipt: Receipt.Receipt;
+}
+
 type OpenAction = OpenPayload & { readonly action: 'open' };
 type VoucherAction = { readonly action: 'voucher'; readonly channelId: string; readonly voucher: SignedVoucher };
 type TopUpAction = {
@@ -1009,7 +1062,7 @@ interface HandleOpenArgs {
     readonly payload: OpenAction;
 }
 
-async function handleOpen(args: HandleOpenArgs): Promise<Receipt.Receipt> {
+async function handleOpen(args: HandleOpenArgs): Promise<SessionAcceptance> {
     const { config, context, payload } = args;
     const { expected, open: verified } = await validateOpen(config, payload, context);
     const { recentSlot } = context;
@@ -1059,7 +1112,9 @@ async function handleOpen(args: HandleOpenArgs): Promise<Receipt.Receipt> {
 
     // The existence check lives inside the atomic mutator so a concurrent
     // open replay cannot race a fresh create.
+    let outcome: SessionOutcome = 'applied';
     const persisted = await config.store.updateChannel(verified.channelId, async current => {
+        outcome = current ? 'replayed' : 'applied';
         if (current) {
             if (current.sealed) {
                 throw new Error(`Channel ${verified.channelId} is already sealed`);
@@ -1094,10 +1149,13 @@ async function handleOpen(args: HandleOpenArgs): Promise<Receipt.Receipt> {
     // txHash is reserved for the close receipt's settlement signature
     // (draft-solana-session-00 receipt table); open does not settle on-chain
     // funds, so it carries no txHash.
-    return sessionReceipt(persisted, {
-        challengeId: context.challengeId,
-        externalId: args.externalId,
-    });
+    return {
+        outcome,
+        receipt: sessionReceipt(persisted, {
+            challengeId: context.challengeId,
+            externalId: args.externalId,
+        }),
+    };
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1494,7 +1552,7 @@ interface HandleTopUpArgs {
     readonly payload: TopUpAction;
 }
 
-async function handleTopUp(args: HandleTopUpArgs): Promise<Receipt.Receipt> {
+async function handleTopUp(args: HandleTopUpArgs): Promise<SessionAcceptance> {
     const { config, payload } = args;
     const receiptOptions = { challengeId: args.challengeId, externalId: args.externalId };
     if (parseU64String(payload.additionalAmount, 'additionalAmount') === 0n) {
@@ -1511,7 +1569,9 @@ async function handleTopUp(args: HandleTopUpArgs): Promise<Receipt.Receipt> {
     // (draft-solana-session-00 receipt table); a top-up does not settle
     // on-chain funds itself, so it carries no txHash.
     const clientSignature = feePayerSignatureFromWire(payload.transaction);
-    if (stored && clientSignature && replayed(clientSignature)) return sessionReceipt(stored, receiptOptions);
+    if (stored && clientSignature && replayed(clientSignature)) {
+        return { outcome: 'replayed', receipt: sessionReceipt(stored, receiptOptions) };
+    }
 
     const { additionalAmount, existing, sponsor } = await prepareTopUp(config, payload);
 
@@ -1522,7 +1582,9 @@ async function handleTopUp(args: HandleTopUpArgs): Promise<Receipt.Receipt> {
             ? await coSignBase64Transaction(config.feePayerSigner, payload.transaction)
             : payload.transaction;
     const topUpSignature = transactionSignatureFromWire(transaction) as unknown as string;
-    if (stored && replayed(topUpSignature)) return sessionReceipt(stored, receiptOptions);
+    if (stored && replayed(topUpSignature)) {
+        return { outcome: 'replayed', receipt: sessionReceipt(stored, receiptOptions) };
+    }
 
     await submitTopUpTx({
         additionalAmount,
@@ -1534,13 +1596,15 @@ async function handleTopUp(args: HandleTopUpArgs): Promise<Receipt.Receipt> {
         transaction,
     });
 
+    let outcome: SessionOutcome = 'applied';
     const result = await config.store.updateChannel(payload.channelId, current => {
         if (!current) throw new Error(`Channel ${payload.channelId} not found`);
         // Signature dedupe must live inside the atomic mutator: two
         // in-flight submissions of the same signed top-up both confirm the
         // same landed transaction, so only the first check-and-record may
         // credit the deposit.
-        if (current.processedTopUpSignatures?.includes(topUpSignature)) return current;
+        outcome = current.processedTopUpSignatures?.includes(topUpSignature) ? 'replayed' : 'applied';
+        if (outcome === 'replayed') return current;
         assertTopUpChannelOpen(current);
         return {
             ...current,
@@ -1551,7 +1615,7 @@ async function handleTopUp(args: HandleTopUpArgs): Promise<Receipt.Receipt> {
     });
     args.lifecycle?.touch(result.channelId, result.idleTimeoutSeconds);
 
-    return sessionReceipt(result, receiptOptions);
+    return { outcome, receipt: sessionReceipt(result, receiptOptions) };
 }
 
 // ─────────────────────────────────────────────────────────────────────
