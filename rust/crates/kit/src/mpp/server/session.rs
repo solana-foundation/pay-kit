@@ -4465,7 +4465,7 @@ mod tests {
     use super::*;
     use crate::mpp::client::session::ActiveSession;
     use crate::mpp::protocol::intents::session::{
-        SessionAuthentication, SessionSplit, VoucherSignatureType,
+        SessionAction, SessionAuthentication, SessionSplit, VoucherSignatureType,
     };
     use crate::mpp::protocol::solana::{mints, programs};
     use crate::mpp::store::MemoryChannelStore;
@@ -7821,6 +7821,39 @@ mod tests {
         session.record_voucher(&retry.voucher).unwrap();
         let state = stored(&server, &channel_id).await;
         assert_eq!((state.cumulative, state.spent_amount), (50, 50));
+    }
+
+    // A client with nothing new to spend closes with the voucher the server
+    // already holds: the recorded one, or the same amount signed again after a
+    // resume.
+    #[tokio::test]
+    async fn client_close_without_a_new_increment() {
+        for before_close in ["spent", "expiry changed", "resumed"] {
+            let (server, mut session, _) = client_server().await;
+            let voucher = session.prepare_increment(100).await.unwrap();
+            server
+                .verify_voucher_for_amount(&voucher_payload(voucher.clone()), 100)
+                .await
+                .unwrap();
+            session.record_voucher(&voucher).unwrap();
+            match before_close {
+                "expiry changed" => session.set_expires_at(voucher.data.expires_at.unwrap() - 1),
+                "resumed" => {
+                    session = ActiveSession::new(session.channel_id, signer(1));
+                    session.cumulative = 100;
+                }
+                _ => {}
+            }
+
+            let SessionAction::Close(payload) = session.close_action(None).await.unwrap() else {
+                panic!("close action");
+            };
+            let seal = server
+                .process_close(&payload)
+                .await
+                .unwrap_or_else(|error| panic!("{before_close}: {error}"));
+            assert_eq!(seal.settled, 100);
+        }
     }
 
     fn close_with(voucher: SignedVoucher) -> ClosePayload {
