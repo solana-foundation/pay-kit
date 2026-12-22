@@ -135,9 +135,23 @@ async def test_top_up_and_client_close_actions() -> None:
     assert close["voucher"]["voucher"]["cumulativeAmount"] == "10"
 
 
+async def test_client_close_needs_something_to_sign() -> None:
+    with pytest.raises(ValueError, match="nothing was spent"):
+        await _session().close_action()
+
+
+async def test_client_close_signs_at_a_reconciled_watermark() -> None:
+    session = _session()
+    await session.sign_voucher(10)
+    session.reconcile_settled(25)
+    close = (await session.close_action()).to_dict()
+    assert close["voucher"]["voucher"]["cumulativeAmount"] == "25"
+    assert session.cumulative == 25
+
+
 async def test_credential_serialization_roundtrips() -> None:
     challenge = _challenge()
-    action = await _session().close_action()
+    action = await _session().close_action(final_increment=10)
     header = serialize_session_credential(challenge, action)
     credential = parse_authorization(header)
     assert credential.challenge.id == challenge.id

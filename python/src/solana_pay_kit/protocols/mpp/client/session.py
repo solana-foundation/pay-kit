@@ -103,6 +103,7 @@ class ActiveSession:
         self._signer = signer
         self._expires_at = expires_at
         self._cumulative = cumulative
+        self._recorded: SignedVoucher | None = None
 
     @classmethod
     def at_expiry(cls, channel_id: Any, signer: VoucherSigner, expires_at: int) -> ActiveSession:
@@ -150,7 +151,9 @@ class ActiveSession:
         """
         if cumulative <= self._cumulative:
             raise ValueError(f"voucher cumulative {cumulative} must exceed current watermark {self._cumulative}")
+        return await self._sign(cumulative)
 
+    async def _sign(self, cumulative: int) -> SignedVoucher:
         data = VoucherData(
             channel_id=self.channel_id_string,
             cumulative_amount=str(cumulative),
@@ -188,6 +191,7 @@ class ActiveSession:
         if cumulative <= self._cumulative:
             raise ValueError(f"voucher cumulative {cumulative} must exceed current watermark {self._cumulative}")
         self._cumulative = cumulative
+        self._recorded = voucher
 
     def reconcile_settled(self, settled: int) -> None:
         """Reconcile the watermark to a server-settled cumulative, e.g. the
@@ -229,9 +233,10 @@ class ActiveSession:
     ) -> SessionAction:
         """Build a cooperative close action.
 
-        When ``final_increment`` is greater than zero it signs one last voucher
-        for the remaining balance before closing; otherwise the close carries no
-        voucher.
+        A close with ``authentication`` is the operator-signed path and carries
+        the payer proof. A client-signed close always carries a voucher: one
+        last voucher when ``final_increment`` is greater than zero, otherwise
+        the voucher at the watermark. It raises before the first voucher.
         """
         payload = ClosePayload(
             channel_id=self.channel_id_string,
@@ -239,7 +244,19 @@ class ActiveSession:
         )
         if final_increment > 0:
             payload.voucher = await self.sign_increment(final_increment)
+        elif authentication is None:
+            payload.voucher = await self._watermark_voucher()
         return SessionAction.close_action(payload)
+
+    async def _watermark_voucher(self) -> SignedVoucher:
+        # The server matches the recorded voucher's signature, so prefer it; a
+        # resumed or reconciled session has none there and signs again.
+        recorded = self._recorded
+        if recorded is not None and _parse_base_units(recorded.data.cumulative_amount) == self._cumulative:
+            return recorded
+        if self._cumulative == 0:
+            raise ValueError("close needs a voucher and nothing was spent on this channel yet")
+        return await self._sign(self._cumulative)
 
     def open_payment_channel_action(
         self,
