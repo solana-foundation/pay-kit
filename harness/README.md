@@ -264,7 +264,7 @@ regenerated with `pnpm coverage` and CI fails when it is stale.
 | vector session | 216 | 216 | 3 · 213u | — | — | 216 | — | 216 | 3 · 213u | 216 |
 | vector subscription | 124 | 124 | — | — | — | 124 | — | 124 | — | 124 |
 | vector x402-batch-settlement | 180 | 180 | — | — | — | 180 | — | 180 | — | 178 · 2k |
-| vector x402-exact | 130 | 130 | — | 37 · 50u · 43k | 37 · 52u · 41k | 130 | 33 · 50u · 47k | 130 | 15 · 78u · 37k | 130 |
+| vector x402-exact | 131 | 131 | — | 37 · 51u · 43k | 37 · 53u · 41k | 131 | 33 · 51u · 47k | 131 | 16 · 78u · 37k | 131 |
 | vector x402-upto | 128 | 128 | — | — | — | 128 | — | 128 | — | 128 |
 
 Each cell counts the cases that must pass, then `u` unsupported (declared, executed, must report unsupported) and `k` known failing (declared with tracking, executed, must fail). `—` means the SDK does not claim the suite. Source: `harness/expectations/<language>.toml`.
@@ -643,7 +643,7 @@ come from the same extraction as `pkc req-lint`.
 | `X402-ae18578132`* | scheme_batch_settlement_svm.md § Top-level instruction layout | 2 | 2 | — | — | — | 2 | — | 2 | — | 2 |
 | `X402-ebd20058fd`* | scheme_batch_settlement_svm.md § Top-level instruction layout | 3 | 3 | — | — | — | 3 | — | 3 | — | 3 |
 | `X402-8fcdf05fbf`* | scheme_exact.md § Client-submitted (payment proof) | 2 | 2 | — | 2 | 2 | 2 | 2 | 2 | 0 · 2u | 2 |
-| `X402-f870a56d25`* | scheme_exact.md § Client-submitted (payment proof) | 19 | 19 | — | 9 · 10u | 9 · 10u | 19 | 9 · 10u | 19 | 10 · 9u | 19 |
+| `X402-f870a56d25`* | scheme_exact.md § Client-submitted (payment proof) | 20 | 20 | — | 9 · 11u | 9 · 11u | 20 | 9 · 11u | 20 | 11 · 9u | 20 |
 | `X402-fc2225a882`* | scheme_exact.md § Critical Validation Requirements | 1 | 1 | — | 1 | 1 | 1 | 1 | 1 | 0 · 1u | 1 |
 | `X402-f45fed3f51`* | scheme_exact.md § SVM | 3 | 3 | — | 2 · 1u | 2 · 1u | 3 | 2 · 1u | 3 | 1 · 2u | 3 |
 | `X402-2f0d5ef017`* | scheme_exact_svm.md § 1.4 Exactly One Matching Transfer (MUST) | 1 | 1 | — | 1 | 1 | 1 | 1 | 1 | 0 · 1u | 1 |
