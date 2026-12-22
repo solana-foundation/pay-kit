@@ -5,8 +5,10 @@ import com.solana.paykit.paycore.MemorySigner
 import com.solana.paykit.paycore.MppException
 import com.solana.paykit.paycore.Network
 import com.solana.paykit.protocols.mpp.client.BlockhashProvider
+import com.solana.paykit.protocols.mpp.client.ChargePolicy
 import com.solana.paykit.protocols.x402.client.exact.ChallengeSelection
 import java.io.IOException
+import java.math.BigInteger
 import java.util.Base64
 import kotlinx.coroutines.runBlocking
 import kotlin.test.AfterTest
@@ -81,6 +83,7 @@ class StackedInterceptorsTest {
         x402Network: String = Network.SOLANA_DEVNET,
         x402Extra: String = """{"feePayer":"$SPONSOR"}""",
         mppBlockhash: String = "11111111111111111111111111111111",
+        x402Amount: String = "1000",
     ): MockResponse {
         val request = Base64Url.encode(
             """{"amount":"1000","currency":"SOL","recipient":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY","methodDetails":{"network":"localnet","recentBlockhash":"$mppBlockhash"}}""".encodeToByteArray(),
@@ -89,7 +92,7 @@ class StackedInterceptorsTest {
             "scheme":"exact",
             "network":"$x402Network",
             "asset":"SOL",
-            "amount":"1000",
+            "amount":"$x402Amount",
             "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
             "extra":$x402Extra
         }]}"""
@@ -211,6 +214,74 @@ class StackedInterceptorsTest {
             .build()
         server.enqueue(dualOffer(mpp = false, x402Extra = """{"feePayer":"not-a-pubkey"}"""))
         assertFailsWith<Exception> {
+            runBlocking { client.get(server.url("/paid").toString()) }
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    /** A client with both protocols whose charge policy caps payments at [cap]. */
+    private fun cappedClient(order: Order, cap: Long): PayKitClient {
+        val builder = PayKitClient.Builder()
+            .signer(signer)
+            .okHttpClient(OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+        val charge = {
+            builder.charge(
+                blockhashProvider = BlockhashProvider { ByteArray(32) },
+                policy = ChargePolicy(maxAmountBaseUnits = BigInteger.valueOf(cap)),
+            )
+        }
+        val x402 = {
+            builder.x402(rpcBlockhashProvider = { ByteArray(32) }, selection = ChallengeSelection(network = "devnet"))
+        }
+        when (order) {
+            Order.CHARGE_THEN_X402 -> { charge(); x402() }
+            Order.X402_THEN_CHARGE -> { x402(); charge() }
+        }
+        return builder.build()
+    }
+
+    @Test
+    fun aChargeCapAlsoBindsX402WhateverTheRegistrationOrder() {
+        // x402 answers first, so a cap given to charge() must not let it sign
+        // more. Over the cap it falls back to the MPP charge under it.
+        for (order in Order.values()) {
+            val offer = dualOffer(x402Amount = "5000")
+            assertEquals(Rail.MPP, payOnce(cappedClient(order, cap = 1000), offer), "$order")
+        }
+    }
+
+    @Test
+    fun anX402OfferAtTheCapIsPaid() {
+        // Positive control: equal to the cap is allowed, as for MPP.
+        for (order in Order.values()) {
+            assertEquals(Rail.X402, payOnce(cappedClient(order, cap = 1000), dualOffer()), "$order")
+        }
+    }
+
+    @Test
+    fun nothingIsSignedWhenEveryOfferIsOverTheCap() {
+        for (order in Order.values()) {
+            server.enqueue(dualOffer())
+            assertFailsWith<Exception>("$order") {
+                runBlocking { cappedClient(order, cap = 999).get(server.url("/paid").toString()) }
+            }
+            assertEquals(1, server.requestCount, "$order")
+            restartServer()
+        }
+    }
+
+    @Test
+    fun anX402OnlyClientHonoursItsOwnCap() {
+        val client = PayKitClient.Builder()
+            .signer(signer)
+            .x402(
+                rpcBlockhashProvider = { ByteArray(32) },
+                selection = ChallengeSelection(network = "devnet"),
+                maxAmountBaseUnits = BigInteger.valueOf(999),
+            )
+            .build()
+        server.enqueue(dualOffer(mpp = false))
+        assertFailsWith<IllegalArgumentException> {
             runBlocking { client.get(server.url("/paid").toString()) }
         }
         assertEquals(1, server.requestCount)

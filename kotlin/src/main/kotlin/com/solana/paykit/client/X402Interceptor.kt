@@ -5,6 +5,7 @@ import com.solana.paykit.protocols.x402.client.exact.ChallengeSelection
 import com.solana.paykit.protocols.x402.client.exact.buildPaymentHeader
 import com.solana.paykit.protocols.x402.client.exact.parseX402Challenge
 import com.solana.paykit.protocols.x402.exact.effectiveFeePayerKey
+import java.math.BigInteger
 import okhttp3.Response
 
 /**
@@ -15,6 +16,8 @@ import okhttp3.Response
  * transaction, and replays with the ``Payment-Signature`` header. Settlement
  * is reported in the ``Payment-Response`` response header.
  *
+ * An offer above [maxAmountBaseUnits] is refused before signing.
+ *
  * A 402 with no supported x402 offer yields ``null`` (the caller is handed the
  * original 402), matching the rust/go/python clients. Build/sign failures on a
  * matched offer follow [buildFailure].
@@ -23,6 +26,7 @@ internal class X402Interceptor(
     private val signer: SolanaSigner,
     private val rpcBlockhashProvider: () -> ByteArray,
     private val selection: ChallengeSelection,
+    private val maxAmountBaseUnits: BigInteger?,
     buildFailure: BuildFailure,
 ) : PaymentInterceptor(buildFailure) {
 
@@ -39,6 +43,17 @@ internal class X402Interceptor(
         // names no sponsor to settle it: decline it before signing so another
         // configured protocol may answer the 402.
         if (requirement.effectiveFeePayerKey == null) return null
+        // The auto-pay cap binds x402 as it binds MPP (audit #10): refuse
+        // before signing. As a build failure it hands the 402 to the next
+        // protocol when there is one.
+        if (maxAmountBaseUnits != null) {
+            val raw = requirement.amount ?: requirement.maxAmountRequired
+            val amount = raw?.toBigIntegerOrNull()
+                ?: throw IllegalArgumentException("x402 offer has an invalid amount: $raw")
+            if (amount > maxAmountBaseUnits) {
+                throw IllegalArgumentException("x402 amount $amount exceeds max allowed $maxAmountBaseUnits")
+            }
+        }
         val paymentHeader = buildPaymentHeader(signer, requirement, rpcBlockhashProvider)
         return PaymentCredentialHeader(
             headerName = PAYMENT_SIGNATURE_HEADER,
