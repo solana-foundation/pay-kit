@@ -54,6 +54,7 @@
       "mpp:charge:server",
       "x402:exact:client",
       "x402:exact:server",
+      "x402:upto:client",
       "x402:upto:server"
     ]
   },
@@ -304,13 +305,15 @@
     "interop/x402-upto-basic/rust/rust",
     "interop/x402-upto-basic/rust/typescript",
     "interop/x402-upto-basic/swift/rust",
+    "interop/x402-upto-basic/typescript/rust",
     "interop/x402-upto-v1/rust/rust",
     "interop/x402-upto-v1/rust/typescript",
     "interop/x402-upto-zero-actual/go/rust",
     "interop/x402-upto-zero-actual/kotlin/rust",
     "interop/x402-upto-zero-actual/python/rust",
     "interop/x402-upto-zero-actual/rust/rust",
-    "interop/x402-upto-zero-actual/swift/rust"
+    "interop/x402-upto-zero-actual/swift/rust",
+    "interop/x402-upto-zero-actual/typescript/rust"
   ],
   "shards": [
     {
@@ -673,7 +676,7 @@
         "protocol": true,
         "flow": true
       },
-      "caseCount": 47,
+      "caseCount": 49,
       "cases": [
         "interop/charge-basic/rust/typescript",
         "interop/charge-basic/typescript/rust",
@@ -721,7 +724,9 @@
         "interop/x402-exact-v1/rust/typescript",
         "interop/x402-exact-v1/typescript/rust",
         "interop/x402-upto-basic/rust/typescript",
-        "interop/x402-upto-v1/rust/typescript"
+        "interop/x402-upto-basic/typescript/rust",
+        "interop/x402-upto-v1/rust/typescript",
+        "interop/x402-upto-zero-actual/typescript/rust"
       ]
     }
   ]

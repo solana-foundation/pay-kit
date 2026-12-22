@@ -1256,7 +1256,7 @@ case is in no scheduled shard.
 | --- | ---: | ---: | ---: |
 | charge | 159 | 139 | 20 |
 | x402-exact | 78 | 65 | 13 |
-| x402-upto | 15 | 15 | 0 |
+| x402-upto | 17 | 17 | 0 |
 | x402-batch | 1 | 1 | 0 |
 
 **charge**: claimed cases per SDK as client (against the Rust server) and as server (against the Rust client); `k` known failing.
@@ -1296,7 +1296,7 @@ case is in no scheduled shard.
 | python | 2 | 1 |
 | rust | 3 | (control) |
 | swift | 2 |  |
-| typescript |  | 2 |
+| typescript | 2 | 2 |
 
 **x402-batch**: claimed cases per SDK as client (against the Rust server) and as server (against the Rust client); `k` known failing.
 
