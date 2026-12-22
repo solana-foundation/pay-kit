@@ -5,22 +5,27 @@ package server
 // Every channel has a single-shot timer armed for its idle deadline, which
 // is derived from the stored channel: its last activity plus the idle
 // timeout negotiated at open. The store stays the source of truth, so timers
-// can be rebuilt after a restart, and a timer that fires early (another
-// replica served the channel) is re-armed instead of closing it.
+// can be rebuilt after a restart, and a timer that fires early (the channel
+// was active since) is re-armed instead of closing it. Only a late timer
+// does harm, so an armed one never moves later.
 
 import (
 	"sync"
 	"time"
 )
 
-// SessionLifecycle holds the idle-close timers. Touch arms or resets a
-// channel's timer, RemoveChannel cancels it, and Shutdown cancels everything.
+// idleRetryDelay is when the watchdog looks at a channel again after the
+// store failed to return or update it.
+const idleRetryDelay = time.Minute
+
+// SessionLifecycle holds the idle-close timers. Touch arms a channel's timer,
+// RemoveChannel cancels it, and Shutdown cancels everything.
 type SessionLifecycle struct {
 	// mu guards timers and shutdown.
 	mu sync.Mutex
 
 	// timers holds the armed single-shot idle timer per channel id.
-	timers map[string]*time.Timer
+	timers map[string]*idleTimer
 
 	// closeOnIdle is invoked with the channel id when its idle timer fires.
 	closeOnIdle func(channelID string)
@@ -30,6 +35,11 @@ type SessionLifecycle struct {
 	shutdown bool
 }
 
+type idleTimer struct {
+	*time.Timer
+	firesAt time.Time
+}
+
 // NewSessionLifecycle creates an idle-close watchdog.
 //
 // closeOnIdle is invoked with the channel id when a timer fires. Errors
@@ -37,22 +47,28 @@ type SessionLifecycle struct {
 // expected to log internally.
 func NewSessionLifecycle(closeOnIdle func(channelID string)) *SessionLifecycle {
 	return &SessionLifecycle{
-		timers:      map[string]*time.Timer{},
+		timers:      map[string]*idleTimer{},
 		closeOnIdle: closeOnIdle,
 	}
 }
 
-// Touch arms channelID's timer to fire after delay, replacing any earlier
-// one. A delay that already elapsed fires at once. No-op after Shutdown.
+// Touch makes channelID's timer fire within delay. A timer already armed for
+// an earlier time stays: concurrent callers may hold older snapshots of the
+// channel, and closeOnIdle re-checks the store when it fires. A delay that
+// already elapsed fires at once. No-op after Shutdown.
 func (l *SessionLifecycle) Touch(channelID string, delay time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.shutdown {
 		return
 	}
+	firesAt := time.Now().Add(delay)
+	if armed, ok := l.timers[channelID]; ok && !firesAt.Before(armed.firesAt) {
+		return
+	}
 	l.cancelLocked(channelID)
-	var timer *time.Timer
-	timer = time.AfterFunc(delay, func() {
+	timer := &idleTimer{firesAt: firesAt}
+	timer.Timer = time.AfterFunc(delay, func() {
 		l.mu.Lock()
 		// A timer that fired while being replaced or cancelled is stale.
 		current := l.timers[channelID] == timer

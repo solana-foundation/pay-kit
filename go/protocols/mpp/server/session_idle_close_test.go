@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -213,6 +214,80 @@ func TestIdleCloseComesBeforeTheStoredVoucherExpires(t *testing.T) {
 		opened.pay(t)
 		opened.requireOpenAfter(t, time.Minute-time.Millisecond)
 		opened.requireSettledAfter(t, time.Millisecond)
+	})
+}
+
+// flakyStore stalls or fails the next calls made to it.
+type flakyStore struct {
+	ChannelStore
+	stallRead, failRead, failUpdate atomic.Bool
+}
+
+func (s *flakyStore) GetChannel(ctx context.Context, channelID string) (*ChannelState, error) {
+	state, err := s.ChannelStore.GetChannel(ctx, channelID)
+	if s.stallRead.CompareAndSwap(true, false) {
+		time.Sleep(time.Second)
+	}
+	if s.failRead.CompareAndSwap(true, false) {
+		return nil, errors.New("store down")
+	}
+	return state, err
+}
+
+func (s *flakyStore) UpdateChannel(ctx context.Context, channelID string, mutator ChannelMutator) (ChannelState, error) {
+	if s.failUpdate.CompareAndSwap(true, false) {
+		return ChannelState{}, errors.New("store down")
+	}
+	return s.ChannelStore.UpdateChannel(ctx, channelID, mutator)
+}
+
+func openIdleOnFlakyStore(t *testing.T, idleSeconds uint32) (openedSession, *flakyStore) {
+	t.Helper()
+	store := &flakyStore{ChannelStore: NewMemoryChannelStore()}
+	return openIdleWith(t, idleSeconds, func(o *SessionOptions) { o.Store = store }), store
+}
+
+// One request reads the channel and stalls while another stores a voucher
+// that must be settled within the minute.
+func TestAStaleReadDoesNotPostponeTheIdleClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opened, store := openIdleOnFlakyStore(t, 86_400)
+		store.stallRead.Store(true)
+		go opened.session.touch(context.Background(), opened.channelID)
+		synctest.Wait()
+		opened.client.SetExpiresAt(time.Now().Unix() + int64(DefaultGracePeriodSeconds) + 60)
+		opened.pay(t)
+		opened.requireOpenAfter(t, time.Minute-time.Millisecond)
+		opened.requireSettledAfter(t, time.Millisecond)
+	})
+}
+
+func TestIdleCloseSurvivesAStoreFailure(t *testing.T) {
+	t.Run("while re-arming after a voucher", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			opened, store := openIdleOnFlakyStore(t, 86_400)
+			opened.client.SetExpiresAt(time.Now().Unix() + int64(DefaultGracePeriodSeconds) + 120)
+			voucher, err := opened.client.VoucherAction(100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := opened.session.core.VerifyVoucher(context.Background(), voucher.Voucher, 100); err != nil {
+				t.Fatal(err)
+			}
+			store.failRead.Store(true)
+			opened.session.touch(context.Background(), opened.channelID)
+			opened.requireOpenAfter(t, 2*time.Minute-time.Millisecond)
+			opened.requireSettledAfter(t, time.Millisecond)
+		})
+	})
+	t.Run("when the timer fires", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			opened, store := openIdleOnFlakyStore(t, 600)
+			opened.requireOpenAfter(t, 10*time.Minute-time.Millisecond)
+			store.failUpdate.Store(true)
+			opened.requireOpenAfter(t, time.Millisecond)
+			opened.requireSettledAfter(t, idleRetryDelay)
+		})
 	})
 }
 

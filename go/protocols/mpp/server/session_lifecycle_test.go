@@ -48,16 +48,33 @@ func TestSessionLifecycleFiresEachChannelAfterItsOwnDelay(t *testing.T) {
 	})
 }
 
-func TestSessionLifecycleTouchReplacesTheTimer(t *testing.T) {
+func TestSessionLifecycleTouchOnlyMovesTheTimerEarlier(t *testing.T) {
+	for name, delays := range map[string][2]time.Duration{
+		"earlier after later": {time.Hour, time.Minute},
+		"later after earlier": {time.Minute, time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recorder := &idleRecorder{}
+				lifecycle := NewSessionLifecycle(recorder.handler)
+				lifecycle.Touch("c1", delays[0])
+				lifecycle.Touch("c1", delays[1])
+				recorder.after(t, time.Minute-time.Nanosecond)
+				recorder.after(t, time.Nanosecond, "c1")
+				recorder.after(t, 2*time.Hour, "c1")
+			})
+		})
+	}
+}
+
+func TestSessionLifecycleRearmsAChannelThatFired(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		recorder := &idleRecorder{}
 		lifecycle := NewSessionLifecycle(recorder.handler)
 		lifecycle.Touch("c1", time.Minute)
-		recorder.after(t, 59*time.Second)
-		lifecycle.Touch("c1", time.Minute)
-		recorder.after(t, 59*time.Second)
-		recorder.after(t, time.Second, "c1")
-		recorder.after(t, time.Hour, "c1")
+		recorder.after(t, time.Minute, "c1")
+		lifecycle.Touch("c1", time.Hour)
+		recorder.after(t, time.Hour, "c1", "c1")
 	})
 }
 

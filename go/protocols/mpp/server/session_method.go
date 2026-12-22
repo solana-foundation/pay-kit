@@ -227,12 +227,13 @@ func (s *Session) Core() *SessionServer { return s.core }
 func (s *Session) Shutdown() { s.lifecycle.Shutdown() }
 
 // touch re-arms channelID's idle timer from its stored state. The action
-// that called it is already applied, so a failed read is only logged: the
-// timer armed earlier stays and re-checks the store when it fires.
+// that called it is already applied, so a failed read is logged and retried
+// by the watchdog.
 func (s *Session) touch(ctx context.Context, channelID string) {
 	state, err := s.core.store.GetChannel(context.WithoutCancel(ctx), channelID)
 	if err != nil {
 		log.Printf("[solana-mpp] re-arm idle timer for %s: %v", channelID, err)
+		s.lifecycle.Touch(channelID, idleRetryDelay)
 		return
 	}
 	if state != nil {
@@ -282,6 +283,7 @@ func (s *Session) closeOnIdle(channelID string) {
 	}
 	if err != nil {
 		log.Printf("[solana-mpp] idle close failed for %s: %v", channelID, err)
+		s.lifecycle.Touch(channelID, idleRetryDelay)
 		return
 	}
 	if s.signer == nil || s.rpc == nil {
