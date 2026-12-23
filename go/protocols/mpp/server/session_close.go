@@ -79,7 +79,8 @@ func checkCloseAuthorization(current *ChannelState, payload *intents.ClosePayloa
 
 // acceptFinalVoucher records a final voucher above the watermark, or
 // accepts an idempotent replay of the highest voucher; both must still
-// outlast the settlement window.
+// outlast the settlement window, except a replay while a settlement is
+// pending, whose resend is checked before it is signed.
 func (s *SessionServer) acceptFinalVoucher(next, current *ChannelState, voucher *intents.SignedVoucher, redrive bool) error {
 	cumulative, err := voucher.Data.CumulativeBaseUnits()
 	if err != nil {
@@ -95,7 +96,12 @@ func (s *SessionServer) acceptFinalVoucher(next, current *ChannelState, voucher 
 		if !replay {
 			return fmt.Errorf("final voucher cumulative %d must exceed watermark %d", cumulative, current.Cumulative)
 		}
-		if err := verifySessionVoucher(*voucher, current.AuthorizedSigner, s.settlementWindow()); err != nil {
+		if current.unconfirmedSettlement() != "" {
+			err = verifyVoucherSignatureBytes(*voucher, current.AuthorizedSigner)
+		} else {
+			err = verifySessionVoucher(*voucher, current.AuthorizedSigner, s.settlementWindow())
+		}
+		if err != nil {
 			return err
 		}
 		if next.HighestVoucherExpiresAt == nil {

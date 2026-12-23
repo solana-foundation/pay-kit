@@ -517,7 +517,7 @@ func (s *Session) closeAndSettleChannel(ctx context.Context, channelID string) (
 	}
 	state := *stored
 	for !state.Sealed {
-		if state.SettledSignature != nil {
+		if state.unconfirmedSettlement() != "" {
 			state, err = s.reconcileSettlement(ctx, state)
 		} else {
 			state, err = s.sendSettlement(ctx, state)
@@ -540,6 +540,11 @@ func (s *Session) sendSettlement(ctx context.Context, state ChannelState) (Chann
 	instructions, err := s.core.settlementInstructionsForState(state, state.ChannelID, merchant)
 	if err != nil {
 		return ChannelState{}, err
+	}
+	if state.HighestVoucherSignature != nil {
+		if rejection := voucherExpiryRejection(*state.HighestVoucherExpiresAt, time.Now().Unix(), 0); rejection != nil {
+			return ChannelState{}, fmt.Errorf("recorded final voucher: %s", rejection.Detail)
+		}
 	}
 	latest, _, err := latestBlockhash(ctx, s.rpc)
 	if err != nil {
@@ -567,12 +572,12 @@ func (s *Session) sendSettlement(ctx context.Context, state ChannelState) (Chann
 		if current == nil {
 			return ChannelState{}, fmt.Errorf("channel %s disappeared during settle", state.ChannelID)
 		}
-		if current.Sealed || current.SettledSignature != nil {
+		if current.Sealed || current.unconfirmedSettlement() != "" {
 			return *current, nil
 		}
 		claimed = true
 		next := current.clone()
-		next.SettledSignature, next.SettlementLastValidBlockHeight = &settled, &latest.LastValidBlockHeight
+		next.PendingSettlement = &PendingSettlement{Signature: settled, LastValidBlockHeight: latest.LastValidBlockHeight}
 		return next, nil
 	})
 	if err != nil || !claimed {
@@ -606,7 +611,7 @@ func (s *Session) sealSettlement(ctx context.Context, channelID, settled string)
 		}
 		next := current.clone()
 		next.Sealed = true
-		next.SettledSignature = &settled
+		next.SettledSignature, next.PendingSettlement = &settled, nil
 		return next, nil
 	})
 }
@@ -619,11 +624,11 @@ func (s *Session) clearSettlement(ctx context.Context, channelID, signature stri
 		if current == nil {
 			return ChannelState{}, fmt.Errorf("channel %s disappeared during settle", channelID)
 		}
-		if current.Sealed || current.SettledSignature == nil || *current.SettledSignature != signature {
+		if current.unconfirmedSettlement() != signature {
 			return *current, nil
 		}
 		next := current.clone()
-		next.SettledSignature, next.SettlementLastValidBlockHeight = nil, nil
+		next.SettledSignature, next.PendingSettlement = nil, nil
 		next.Sealed = sealed
 		return next, nil
 	})
@@ -666,7 +671,7 @@ const maxProcessingAge = 150
 // expired there has expired everywhere, and on an RPC that keeps transaction
 // history a status still null after that expiry can never appear.
 func (s *Session) reconcileSettlement(ctx context.Context, state ChannelState) (ChannelState, error) {
-	stored := *state.SettledSignature
+	stored := state.unconfirmedSettlement()
 	signature, err := solana.SignatureFromBase58(stored)
 	if err != nil {
 		return ChannelState{}, fmt.Errorf("invalid stored settlement signature: %w", err)
@@ -676,11 +681,11 @@ func (s *Session) reconcileSettlement(ctx context.Context, state ChannelState) (
 	// counts as expired, since a channel settles once on-chain and a resend
 	// cannot pay twice.
 	live := false
-	if state.SettlementLastValidBlockHeight != nil {
+	if pending := state.PendingSettlement; pending != nil {
 		live = true
 		if latest, _, err := latestBlockhash(ctx, s.rpc); err == nil {
 			height := latest.LastValidBlockHeight - min(latest.LastValidBlockHeight, maxProcessingAge)
-			live = height <= *state.SettlementLastValidBlockHeight
+			live = height <= pending.LastValidBlockHeight
 		}
 	}
 	out, err := s.rpc.GetSignatureStatuses(ctx, true, signature)
