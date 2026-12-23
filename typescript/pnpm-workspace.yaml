@@ -15,12 +15,20 @@ minimumReleaseAgeExclude:
 # disclosure, patched in 8.20.1). Reaches us via
 # @solana/kit > @solana/rpc-subscriptions > @solana/rpc-subscriptions-channel-websocket.
 overrides:
-  ws: '^8.21.0'
-  '@x402/core': 'file:.x402-vendor/x402-core-2.28.0.tgz'
+  # GHSA-37g9-w4hg-h9qr: unbounded automatic pong responses.
+  ws: '^8.23.0'
+  '@x402/core': 'file:.x402-vendor/x402-core-2.33.0.tgz'
   '@hono/node-server': '>=2.0.10'
   '@humanfs/node': '0.16.8'
   baseline-browser-mapping: '2.11.0'
   browserslist: '4.28.7'
+  # GHSA-ghv9-86vm-4v8m: command injection spawning batch files on Windows,
+  # patched in 7.1.0. Reaches us via eslint, execa and foreground-child.
+  'cross-spawn@7': '^7.1.0'
+  # minimatch 9.x/10.x (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4) is fixed
+  # only in 11.x, which makes `matchOne` private. typedoc 0.28.x calls it while
+  # expanding entry points, so forcing 11.x breaks `pnpm docs`; it is left
+  # until typedoc ships a release on minimatch 11.
   'brace-expansion@1.1.12': '1.1.21'
   'brace-expansion@2.0.2': '2.1.7'
   'brace-expansion@5.0.4': '5.0.12'
@@ -33,9 +41,9 @@ overrides:
   'picomatch@2.3.1': '2.3.2'
   postcss: '8.5.23'
   source-map-js: '1.2.2'
-  # GHSA-587h-7wmj-h5pm and siblings (launch-editor, fs.allow, custom
-  # middleware), patched in 8.1.6. Reaches us via vitest.
-  vite: '>=8.1.6 <9'
+  # GHSA-587h-7wmj-h5pm and siblings, patched in 8.1.6, and the network-exposed
+  # dev server RCE, patched in 8.3.7. Reaches us via vitest.
+  vite: '~8.3.7'
   # GHSA-g7r4-m6w7-qqqr: dev-server file read on Windows, patched in 0.28.1.
   # Reaches us via tsx, tsup and vite.
   esbuild: '>=0.28.1 <0.29'
@@ -67,3 +75,17 @@ overrides:
   # than floored: `incur` expects the 2.x line, and a `>=2.3.1` override would
   # resolve to the 4.x latest and carry it across two majors.
   '@toon-format/toon': '2.3.1'
+  # GHSA-c6wh-w8c3-cv3g: every glob up to 14.0.5 is affected, patched in
+  # 14.0.6. Reaches us only via jest, an installed-but-never-run peer of
+  # @solana/eslint-config-solana (tests run on vitest), so the callers that
+  # expect the 7.x and 10.x APIs are never executed. Kept on the 14.x line,
+  # the lowest patched one, rather than floored into 15.x.
+  'glob@<14.0.6': '>=14.0.6 <15'
+  # GHSA-c859-jr93-m5j4 and GHSA-g3hv-75wg-m249: minimatch 7.0.0 through
+  # 11.0.7, patched in 11.0.8; Dependabot also lists 11.0.6 through 11.0.9 as
+  # affected, so the floor is 11.0.10. Scoped to typescript-estree (and glob,
+  # which asks for 11.x itself) on purpose: typedoc 0.28.x, the other consumer,
+  # calls `Minimatch#matchOne`, which 11.x removed, and has no release on 11.x,
+  # so it stays on 10.x until one exists. The 3.x line eslint uses is not
+  # affected.
+  '@typescript-eslint/typescript-estree>minimatch': '>=11.0.10 <12'

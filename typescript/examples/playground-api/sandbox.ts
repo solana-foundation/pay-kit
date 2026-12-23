@@ -24,9 +24,11 @@ import { resolveStablecoinMint, SUBSCRIPTIONS_PROGRAM } from '@solana/mpp'
 const USDC_MINT = resolveStablecoinMint('USDC', 'mainnet') ?? ''
 const SYSTEM_PROGRAM = '11111111111111111111111111111111'
 const SOL_FUND_LAMPORTS = 100_000_000_000 // 100 SOL
+// A cold fork may fetch token state before applying a cheatcode.
+const SANDBOX_RPC_TIMEOUT_MS = 30_000
 const USDC_FUND_AMOUNT = 100_000_000 // 100 USDC (6 decimals)
 
-/** Fund the given addresses with SOL + USDC on the local sandbox. Best-effort. */
+/** Fund the given addresses with SOL + USDC, rejecting failed RPC writes. */
 export async function fundSandbox(rpcUrl: string, ...addresses: string[]): Promise<void> {
   try {
     for (const address of addresses) {
@@ -41,8 +43,8 @@ export async function fundSandbox(rpcUrl: string, ...addresses: string[]): Promi
         TOKEN_PROGRAM_ADDRESS,
       ])
     }
-  } catch {
-    console.warn('  Sandbox RPC not reachable — accounts may be unfunded.')
+  } catch (error) {
+    throw new Error('Sandbox funding failed', { cause: error })
   }
 }
 
@@ -70,7 +72,7 @@ async function rpcCall(rpcUrl: string, method: string, params: unknown[]): Promi
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(SANDBOX_RPC_TIMEOUT_MS),
   })
   const data = (await res.json()) as { error?: { message: string } }
   if (data.error) throw new Error(`${method}: ${data.error.message}`)

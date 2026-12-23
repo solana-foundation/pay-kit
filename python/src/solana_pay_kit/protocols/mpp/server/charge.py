@@ -264,7 +264,9 @@ class Mpp:
         # reach a challenge.
         self._wire_currency = "sol" if is_native_sol(self._currency) else resolve_mint(self._currency, self._network)
         self._html = config.html
-        self._accept_push_mode = config.accept_push_mode
+        # Only the boolean True opts in: a flag read from the environment as
+        # the string "false" is truthy and would otherwise enable push mode.
+        self._accept_push_mode = config.accept_push_mode is True
         self._fee_payer_signer = config.fee_payer_signer
         if config.store is None:
             # L4 lock: a missing replay store is a server misconfiguration.

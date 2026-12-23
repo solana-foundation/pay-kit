@@ -48,6 +48,7 @@ use solana_pay_kit::mpp::server::subscription::{SubscriptionConfig, Subscription
 use solana_pay_kit::solana_keychain::memory::MemorySigner;
 use solana_pay_kit::solana_keychain::SolanaSigner;
 use solana_pubkey::Pubkey;
+use solana_transaction::versioned::VersionedTransaction;
 
 use super::{Observed, Output};
 use crate::case::{Case, Expect, Intent, Mode, Provenance, RejectCode, Suite};
@@ -554,6 +555,9 @@ pub enum TxEdit {
     TransferAmount {
         delta: i64,
     },
+    /// transfer_subscription's receiver ATA moved out of the static keys
+    /// into an address lookup table.
+    ReceiverInLookupTable,
 }
 
 impl TxEdit {
@@ -574,7 +578,7 @@ impl TxEdit {
             | TxEdit::TransferFirst
             | TxEdit::SubscribePlan { .. }
             | TxEdit::TransferAmount { .. } => ActivationScope,
-            TxEdit::DemoteSubscriber => InvalidPayload,
+            TxEdit::DemoteSubscriber | TxEdit::ReceiverInLookupTable => InvalidPayload,
         }
     }
 
@@ -611,6 +615,9 @@ impl TxEdit {
             TxEdit::DemoteSubscriber => "the subscriber is no longer a signer".into(),
             TxEdit::TransferAmount { delta } => {
                 format!("transfer_subscription amount changed by {delta}")
+            }
+            TxEdit::ReceiverInLookupTable => {
+                "transfer_subscription receiver ATA loaded from an address lookup table".into()
             }
         }
     }
@@ -746,11 +753,45 @@ impl TxEdit {
                     .ok_or("amount edit overflows")?;
                 data[1..9].copy_from_slice(&bumped.to_le_bytes());
             }
+            TxEdit::ReceiverInLookupTable => {
+                let receiver = d.instructions[transfer].accounts[4].pubkey;
+                return sign_and_encode(compile_with_lookup_table(&d, receiver)?);
+            }
         }
-        let mut out = compile_v0(&d)?;
-        sign_slots(&mut out, &[keys::CLIENT_SEED]);
-        encode_b64(&out)
+        sign_and_encode(compile_v0(&d)?)
     }
+}
+
+fn sign_and_encode(mut out: VersionedTransaction) -> Result<String, String> {
+    sign_slots(&mut out, &[keys::CLIENT_SEED]);
+    encode_b64(&out)
+}
+
+/// Compile `d` as a version-0 message that loads `address` from a lookup
+/// table instead of its static keys.
+fn compile_with_lookup_table(
+    d: &crate::tx::Decompiled,
+    address: Pubkey,
+) -> Result<VersionedTransaction, String> {
+    let table = solana_message::AddressLookupTableAccount {
+        key: Pubkey::new_from_array([0x41; 32]),
+        addresses: vec![address],
+    };
+    let message = solana_message::v0::Message::try_compile(
+        &d.fee_payer,
+        &d.instructions,
+        std::slice::from_ref(&table),
+        d.blockhash,
+    )
+    .map_err(|e| format!("compile v0 message with a lookup table: {e}"))?;
+    if message.address_table_lookups.is_empty() {
+        return Err(format!("{address} did not move into the lookup table"));
+    }
+    let message = solana_message::VersionedMessage::V0(message);
+    Ok(VersionedTransaction {
+        signatures: vec![Default::default(); message.header().num_required_signatures as usize],
+        message,
+    })
 }
 
 /// One edit of the bearer proof in the activation payload.
@@ -1054,6 +1095,7 @@ pub fn classify(message: &str) -> Option<RejectCode> {
         || has("subscriber cannot")
         || has("does not verify")
         || has("cannot be used with fee sponsorship")
+        || has("address lookup tables")
     {
         InvalidPayload
     } else {

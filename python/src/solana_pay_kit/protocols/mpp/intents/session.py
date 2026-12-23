@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from solana_keychain import SolanaSigner
 
+from solana_pay_kit._paycore.channel_hooks import ChannelHooks, ChannelVersion, parse_channel_version
 from solana_pay_kit._paycore.txv1 import parse_transaction_versions
 from solana_pay_kit.protocols.mpp.intents.charge import parse_units
 
@@ -215,6 +216,13 @@ class SessionMethodDetails:
 
     network: str
     channel_program: str
+    # Channel ABI profile (mpp-specs-v2 Versioned Channel Profiles): ``None``
+    # (absent) is V1, ``V2`` selects the hooked instruction family. Parsed
+    # from a JSON integer; an unsupported value is refused, never read as V1.
+    channel_version: ChannelVersion | None = None
+    # Immutable lifecycle-hook policy a V2 channel commits at open. ``{}``
+    # (every slot disabled) is distinct from absent and stays on the wire.
+    channel_hooks: ChannelHooks | None = None
     channel_id: str | None = None
     # Base58 blockhash the client MUST use as the open transaction's recent
     # blockhash, and the RPC context slot from the same getLatestBlockhash
@@ -246,6 +254,8 @@ class SessionMethodDetails:
             "channelProgram": self.channel_program,
         }
         optional = {
+            "channelVersion": int(self.channel_version) if self.channel_version is not None else None,
+            "channelHooks": self.channel_hooks.to_dict() if self.channel_hooks is not None else None,
             "channelId": self.channel_id,
             "recentBlockhash": self.recent_blockhash,
             "recentSlot": _u64_to_wire(self.recent_slot),
@@ -282,6 +292,12 @@ class SessionMethodDetails:
         return cls(
             network=_string_from_wire(data.get("network"), "methodDetails.network"),
             channel_program=_string_from_wire(data.get("channelProgram"), "methodDetails.channelProgram"),
+            channel_version=(
+                parse_channel_version(data["channelVersion"]) if data.get("channelVersion") is not None else None
+            ),
+            channel_hooks=(
+                ChannelHooks.from_dict(data["channelHooks"]) if data.get("channelHooks") is not None else None
+            ),
             channel_id=data.get("channelId"),
             recent_blockhash=data.get("recentBlockhash"),
             recent_slot=_u64_from_wire(data.get("recentSlot"), "recentSlot"),

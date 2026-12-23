@@ -3759,8 +3759,7 @@ mod tests {
             BuildChargeTransactionOptions::default(),
         )
         .await
-        .err()
-        .expect("confidential charge should fail closed");
+        .expect_err("confidential charge should fail closed");
         assert!(
             format!("{err}").contains("feature"),
             "unexpected error: {err}"

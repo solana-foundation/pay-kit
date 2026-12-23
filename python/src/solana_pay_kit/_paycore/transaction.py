@@ -17,7 +17,7 @@ from solders.pubkey import Pubkey
 from solders.signature import Signature
 from solders.transaction import VersionedTransaction
 
-from solana_pay_kit._paycore.txv1 import MessageV1, TransactionConfig, TransactionV1
+from solana_pay_kit._paycore.txv1 import MessageV1, TransactionConfig, TransactionV1, check_limits
 
 
 def _message_offset(raw: bytes) -> int | None:
@@ -152,6 +152,7 @@ async def build_partially_signed_v0_transaction(
         raise ValueError("solana_pay_kit: signer is not a required signer of the transaction")
     signatures = [Signature.default() for _ in range(num_required)]
     transaction = VersionedTransaction.populate(message, signatures)
+    check_limits(transaction, 0)
     result = await signer.sign_transaction(transaction)
     return bytes(result.transaction)
 
@@ -184,5 +185,6 @@ async def build_partially_signed_transaction(
     if signer.pubkey not in signer_keys:
         raise ValueError("solana_pay_kit: signer is not a required signer of the transaction")
     signatures = [Signature.default() for _ in range(num_required)]
+    check_limits(TransactionV1.populate(message, signatures), 1)
     signatures[signer_keys.index(signer.pubkey)] = await signer.sign_message(bytes(message))
     return bytes(TransactionV1.populate(message, signatures))

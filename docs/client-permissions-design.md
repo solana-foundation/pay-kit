@@ -29,7 +29,7 @@ The x402 adapter owns conversion from CAIP-2 identifiers.
 - Support a safe default while keeping an explicit unrestricted escape hatch.
 - Allow a global cap and tighter or looser caps for a trusted origin.
 - Consider all supported offers and fall back when the preferred offer is
-  denied.
+  denied. x402 is preferred by default; `accept` order sets the preference.
 - Preserve the existing lower-level protocol clients.
 
 ## Non-goals
@@ -72,7 +72,7 @@ let client = PayKitClient::builder()
     .signer(signer)
     .rpc_url("https://api.mainnet-beta.solana.com")
     .network(SolanaNetwork::Mainnet)
-    .accept([ClientProtocol::Mpp, ClientProtocol::X402])
+    .accept([ClientProtocol::X402, ClientProtocol::Mpp])
     .permissions(permissions)
     .build()?;
 
@@ -219,7 +219,7 @@ The request flow is:
 ```text
 send request
   -> receive 402
-  -> parse enabled MPP and x402 offers
+  -> parse enabled offers in accept order (x402, then MPP, by default)
   -> normalize each offer
   -> filter through ClientPermissions
   -> select the first permitted offer
@@ -272,8 +272,9 @@ handle, it returns `ClientError::NoSupportedChallenge`.
 
 Rust tests cover policy defaults, strict USD parsing, exact-origin behavior,
 cap precedence, unknown assets, network refusal, unrestricted mode, signer
-non-invocation on denial, MPP and x402 paid retries, and fallback from a denied
-MPP offer to a permitted x402 offer.
+non-invocation on denial, MPP and x402 paid retries, x402 preferred by default,
+`accept` order putting MPP first, and fallback from a denied offer of the
+preferred protocol to a permitted offer of the other.
 
 Rust and TypeScript tests cover the shared policy decisions and resolved atomic
 caps. Python follows the same cases.

@@ -1,5 +1,4 @@
 import { DEFAULT_RPC_URLS } from '@solana/mpp';
-import type { PendingSettlementStore } from '@x402/core/facilitator';
 import { Store } from 'mppx';
 
 import { ConfigurationError, DemoSignerOnMainnetError, ProtocolNotSupportedError } from './errors.js';
@@ -7,8 +6,21 @@ import { type Stablecoin, STABLECOINS } from './price.js';
 import { type Network, type NetworkSlug, type Protocol, toNetwork, toSolanaNetwork } from './protocol.js';
 import { type KeychainSigner, type PayKitSigner, Signer } from './signer.js';
 
+// Public declarations must not depend on the vendored, development-only packages.
+type X402InstructionTuple = { discriminator: Uint8Array; programAddress: string }[];
+type PendingSettlementStore = {
+    delete(key: string): Promise<void>;
+    get(key: string): Promise<string | undefined>;
+    set(key: string, transactionHash: string): Promise<void>;
+};
+
 /** MPP protocol options. */
 export type MppOptions = {
+    /**
+     * Accept client-broadcast charges when fee sponsorship is off. Defaults to false.
+     * Another caller can claim a public signature against a matching challenge first.
+     */
+    readonly acceptPushMode?: boolean;
     /**
      * HMAC secret binding challenges to their contents. Resolved from
      * `PAY_KIT_MPP_SECRET` or `MPP_SECRET_KEY` when omitted; auto-generated
@@ -34,6 +46,8 @@ export type MppOptions = {
  * `simulateTransaction` returns inner instructions.
  */
 export type X402Options = {
+    /** Allow the sponsor to fund recipient ATA creation. Defaults to false. */
+    readonly ataCreationSponsored?: boolean;
     readonly enableSmartWalletVerification?: boolean;
     /**
      * Compute-unit ceiling on the static path, for a version-0
@@ -53,6 +67,8 @@ export type X402Options = {
      * exact scheme refuses any other required signer (§2.1.4). Default: 2.
      */
     readonly maxRequiredSignatures?: number;
+    /** Maximum advertised split count, from zero to eight. Defaults to zero. */
+    readonly maxSplits?: number;
     /**
      * Owner of the payment-channels treasury that `upto` settlement's
      * `distribute` pays. Default: the deployed program's owner for the
@@ -67,6 +83,10 @@ export type X402Options = {
      * network-backed implementation for multi-replica deployments.
      */
     readonly pendingSettlementStore?: PendingSettlementStore;
+    /** Trusted instruction tuples accepted after the protocol instructions. */
+    readonly postflightInstructionAllowlist?: readonly X402InstructionTuple[];
+    /** Trusted instruction tuples accepted before the protocol instructions. */
+    readonly preflightInstructionAllowlist?: readonly X402InstructionTuple[];
     readonly smartWalletAllowedPrograms?: readonly string[];
     readonly smartWalletMaxComputeUnits?: number;
     readonly smartWalletMaxPriorityFeeMicroLamports?: number;
@@ -128,6 +148,7 @@ export type ConfigureParams = {
 export type PayKitConfig = {
     readonly accept: readonly Protocol[];
     readonly mpp: {
+        readonly acceptPushMode: boolean;
         readonly challengeBindingSecret: string;
         readonly expiresIn: number;
         readonly html: boolean;
@@ -215,6 +236,12 @@ export async function configure(params: ConfigureParams = {}): Promise<PayKitCon
         signer,
     };
 
+    // Fee-sponsored routes always reject push-mode credentials, so this pair
+    // would look enabled and refuse every client-broadcast payment.
+    if (params.mpp?.acceptPushMode === true && operator.feePayer) {
+        throw new ConfigurationError('mpp.acceptPushMode requires operator.feePayer to be false.');
+    }
+
     const expiresIn = params.mpp?.expiresIn ?? DEFAULT_EXPIRES_IN_SECONDS;
     if (expiresIn < 0 || !Number.isInteger(expiresIn)) {
         throw new ConfigurationError('mpp.expiresIn must be a non-negative integer number of seconds.');
@@ -229,6 +256,7 @@ export async function configure(params: ConfigureParams = {}): Promise<PayKitCon
     return Object.freeze({
         accept: Object.freeze([...accept]),
         mpp: Object.freeze({
+            acceptPushMode: params.mpp?.acceptPushMode === true,
             challengeBindingSecret,
             expiresIn,
             html: params.mpp?.html ?? false,

@@ -11,24 +11,34 @@ import (
 	"testing"
 
 	"github.com/solana-foundation/pay-kit/go/internal/testutil"
+	x402 "github.com/solana-foundation/pay-kit/go/protocols/x402"
 )
 
-func TestBuildUptoPayloadRequiresChallengeRecentSlot(t *testing.T) {
+func TestBuildUptoPayloadWithoutSlotHintNeedsRPC(t *testing.T) {
 	priv := testutil.NewPrivateKey()
 	signer := testSigner{priv}
 
 	missing := uptoRequirements(priv.PublicKey())
-	missing.Extra.RecentSlot = ""
-	if _, err := BuildUptoPayload(context.Background(), signer, missing, 4102444800, "n-1"); err == nil ||
-		!strings.Contains(err.Error(), "missing extra.recentSlot") {
+	missing.Extra.RecentSlot = nil
+	if _, err := BuildUptoPayload(context.Background(), signer, missing, 4102444800, "n-1", UptoBuildOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "no rpc") {
 		t.Fatalf("error = %v, want missing recentSlot rejection", err)
 	}
+}
 
-	invalid := uptoRequirements(priv.PublicKey())
-	invalid.Extra.RecentSlot = "not-a-slot"
-	if _, err := BuildUptoPayload(context.Background(), signer, invalid, 4102444800, "n-1"); err == nil ||
-		!strings.Contains(err.Error(), "invalid recentSlot") {
-		t.Fatalf("error = %v, want invalid recentSlot rejection", err)
+func TestParseUptoRequirementsRejectsNonIntegerSlot(t *testing.T) {
+	raw := []byte(`{"scheme":"upto","extra":{"recentSlot":"not-a-slot"}}`)
+	if _, err := x402.ParseUptoRequirements(raw); x402.UptoReasonOf(err) != x402.UptoRejectInvalidChallenge {
+		t.Fatalf("error = %v, want invalid-challenge", err)
+	}
+	raw = []byte(`{"scheme":"upto","extra":{"recentSlot":341000000,"withdrawDelay":900}}`)
+	parsed, err := x402.ParseUptoRequirements(raw)
+	if err != nil || parsed.Extra.RecentSlot == nil || *parsed.Extra.RecentSlot != 341_000_000 {
+		t.Fatalf("a JSON-number recentSlot must parse (RULINGS U1): %v %v", parsed.Extra.RecentSlot, err)
+	}
+	raw = []byte(`{"scheme":"upto","extra":{"withdrawDelay":900.5}}`)
+	if _, err := x402.ParseUptoRequirements(raw); x402.UptoReasonOf(err) != x402.UptoRejectInvalidChallenge {
+		t.Fatalf("error = %v, want invalid-challenge for a fractional withdrawDelay", err)
 	}
 }
 
@@ -36,9 +46,9 @@ func TestBuildUptoHeaderPropagatesPayloadError(t *testing.T) {
 	priv := testutil.NewPrivateKey()
 	signer := testSigner{priv}
 	req := uptoRequirements(priv.PublicKey())
-	req.Extra.RecentSlot = ""
-	if _, err := BuildUptoHeader(context.Background(), signer, req, 4102444800, "n-1"); err == nil ||
-		!strings.Contains(err.Error(), "missing extra.recentSlot") {
+	req.Extra.RecentSlot = nil
+	if _, err := BuildUptoHeader(context.Background(), signer, req, 4102444800, "n-1", UptoBuildOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "no rpc") {
 		t.Fatalf("error = %v, want payload error propagation", err)
 	}
 }

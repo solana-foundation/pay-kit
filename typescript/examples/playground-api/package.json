@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "tsx watch --clear-screen=false index.ts",
     "start": "tsx index.ts",
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx --test sandbox.test.ts"
   },
   "dependencies": {
     "@solana-program/token": "^0.18.0",

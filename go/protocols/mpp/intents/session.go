@@ -1,20 +1,30 @@
 package intents
 
-// Session intent request and voucher types.
+// Session intent request, action and voucher types (draft-solana-session-00,
+// mpp-specs e702dd8; V2 hooked channels per mpp-specs-v2).
 //
 // The session intent opens a payment channel between a client and server,
 // allowing incremental payments via off-chain signed vouchers backed by the
 // on-chain payment-channels program. The JSON wire format is identical across
-// the language SDKs; the cross-language harness pins it.
+// the language SDKs; the cross-language harness pins it byte for byte.
+//
+// Decoding is strict where the reference is: required fields must be present
+// with their exact JSON type, u64 fields travel as decimal strings only, and
+// the open payload refuses unknown fields (a dropped field would silently
+// change what the payer funds).
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"strconv"
 
 	"github.com/gagliardetto/solana-go"
 
+	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
+	"github.com/solana-foundation/pay-kit/go/protocols/mpp/wire"
 )
 
 // DefaultSessionExpiresAt is the default session voucher/directive expiry:
@@ -24,45 +34,39 @@ import (
 // round it before the credential is decoded.
 const DefaultSessionExpiresAt int64 = 4_102_444_800
 
-// SessionMode is the on-chain funding mechanism for a session.
-//
-// Advertised by the server in SessionRequest.Modes; the client picks the mode
-// it will use when sending its open action.
-type SessionMode string
+// MaxIdleTimeoutSeconds bounds an offered or selected idle timeout (30 days).
+const MaxIdleTimeoutSeconds uint32 = 2_592_000
+
+// SessionAuthenticationDomain separates reusable session proofs from every
+// other message a payer key signs.
+const SessionAuthenticationDomain = "mpp-session-auth-v1"
+
+// SessionVoucherSigner is who holds voucher signing authority for a channel.
+type SessionVoucherSigner string
 
 const (
-	// SessionModePush is a payment channel backed by an on-chain escrow
-	// deposit (client-funded).
-	SessionModePush SessionMode = "push"
-
-	// SessionModePull is an operator-assisted pull session. Voucher authority
-	// is declared separately via SessionPullVoucherStrategy.
-	SessionModePull SessionMode = "pull"
+	// SessionVoucherSignerClient means a payer-controlled key signs each
+	// cumulative voucher.
+	SessionVoucherSignerClient SessionVoucherSigner = "client"
+	// SessionVoucherSignerOperator means the operator meters usage and signs
+	// cumulative vouchers after verifying the payer's reusable proof.
+	SessionVoucherSignerOperator SessionVoucherSigner = "operator"
 )
 
-// SessionPullVoucherStrategy is the voucher authority used when
-// SessionModePull is advertised.
-type SessionPullVoucherStrategy string
-
-const (
-	// SessionPullVoucherStrategyClientVoucher means the client signs
-	// cumulative vouchers.
-	SessionPullVoucherStrategyClientVoucher SessionPullVoucherStrategy = "clientVoucher"
-
-	// SessionPullVoucherStrategyOperatedVoucher means the operator signs
-	// vouchers after metering/receipts.
-	SessionPullVoucherStrategyOperatedVoucher SessionPullVoucherStrategy = "operatedVoucher"
-)
-
-// SessionSettlementAuthority identifies who signs cumulative session vouchers.
-type SessionSettlementAuthority string
-
-const (
-	// SessionSettlementAuthorityClientVoucher means the client signs vouchers.
-	SessionSettlementAuthorityClientVoucher SessionSettlementAuthority = "clientVoucher"
-	// SessionSettlementAuthorityDelegated means the operator signs vouchers.
-	SessionSettlementAuthorityDelegated SessionSettlementAuthority = "delegated"
-)
+// UnmarshalJSON refuses any signer other than client or operator.
+func (s *SessionVoucherSigner) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("invalid voucherSigner: %w", err)
+	}
+	switch SessionVoucherSigner(raw) {
+	case SessionVoucherSignerClient, SessionVoucherSignerOperator:
+		*s = SessionVoucherSigner(raw)
+		return nil
+	default:
+		return fmt.Errorf("invalid voucherSigner: unknown voucherSigner %q", raw)
+	}
+}
 
 // CommitStatus is the commit receipt status.
 type CommitStatus string
@@ -76,205 +80,467 @@ const (
 	CommitStatusReplayed CommitStatus = "replayed"
 )
 
-// SessionRequest is the session intent request — the payload embedded in a 402
-// challenge. Describes the channel parameters: cap, currency, splits, network,
-// etc.
-type SessionRequest struct {
-	// Cap is the maximum total amount the client may spend in this session
-	// (base units).
-	Cap string `json:"cap"`
+// ── Strict decoding helpers ──
 
-	// Currency/asset identifier (e.g., "USDC", mint address).
-	Currency string `json:"currency"`
-
-	// Decimals is the token decimals (default 6 for USDC-like tokens).
-	Decimals *uint8 `json:"decimals,omitempty"`
-
-	// Network is the Solana network: "mainnet", "devnet", "localnet".
-	Network *string `json:"network,omitempty"`
-
-	// Operator (server) public key (base58).
-	Operator string `json:"operator"`
-
-	// Recipient is the primary recipient for channel proceeds (base58).
-	Recipient string `json:"recipient"`
-
-	// Splits are optional fixed portions routed to specific recipients at
-	// close. Omitted when empty.
-	Splits []SessionSplit `json:"splits,omitempty"`
-
-	// ProgramID is the channel program ID (base58). Defaults to the canonical
-	// payment-channels program.
-	ProgramID *string `json:"programId,omitempty"`
-
-	// Description is a human-readable description.
-	Description *string `json:"description,omitempty"`
-
-	// ExternalID is a merchant reference ID.
-	ExternalID *string `json:"externalId,omitempty"`
-
-	// MinVoucherDelta is the minimum voucher increment (base units). Prevents
-	// micro-increment spam.
-	MinVoucherDelta *string `json:"minVoucherDelta,omitempty"`
-
-	// Modes are the session modes supported by this server.
-	//
-	// Omitted/empty means only SessionModePush is supported. The client MUST
-	// use one of the advertised modes in its open action.
-	Modes []SessionMode `json:"modes,omitempty"`
-
-	// PullVoucherStrategy is the voucher authority for pull-mode sessions.
-	//
-	// Required when Modes includes SessionModePull. Omitted when pull is not
-	// supported.
-	PullVoucherStrategy *SessionPullVoucherStrategy `json:"pullVoucherStrategy,omitempty"`
-
-	// SettlementAuthority identifies who signs cumulative vouchers.
-	SettlementAuthority SessionSettlementAuthority `json:"settlementAuthority,omitempty"`
-
-	// RecentBlockhash is a recent blockhash pre-fetched by the server
-	// (base58). Included when the client needs to build server-broadcast
-	// transactions without a second RPC round-trip.
-	RecentBlockhash *string `json:"recentBlockhash,omitempty"`
-
-	// RecentSlot is the current slot pre-fetched by the server at challenge
-	// time, mirroring RecentBlockhash. The client uses it as the channel
-	// open_slot (a PDA seed and open arg) and echoes it in the open payload;
-	// clients never fetch it themselves. Serialized as a base-10 string and
-	// decoded from a string or a JSON number.
-	RecentSlot *U64String `json:"recentSlot,omitempty"`
-}
-
-// U64String is a uint64 serialized as a base-10 JSON string (authorization
-// headers are JSON canonicalized, and arbitrary uint64 values are not safe
-// JSON numbers) and decoded from either a string or a JSON number, mirroring
-// the OpenPayload salt adapter.
-type U64String uint64
-
-// MarshalJSON encodes the value as a base-10 JSON string.
-func (u U64String) MarshalJSON() ([]byte, error) {
-	return json.Marshal(strconv.FormatUint(uint64(u), 10))
-}
-
-// UnmarshalJSON decodes a base-10 string or a JSON number.
-func (u *U64String) UnmarshalJSON(data []byte) error {
-	value, err := parseOptionalU64(data, "u64 value")
-	if err != nil {
+// decodeJSON decodes one JSON value into out; strict refuses unknown fields.
+func decodeJSON(data []byte, out any, strict bool) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if strict {
+		decoder.DisallowUnknownFields()
+	}
+	if err := decoder.Decode(out); err != nil {
 		return err
 	}
-	if value == nil {
-		*u = 0
-		return nil
+	if decoder.More() {
+		return fmt.Errorf("trailing data after JSON value")
 	}
-	*u = U64String(*value)
 	return nil
 }
 
-// SessionSplit is a payment split committed at channel open; distributed to a
-// specific recipient when the channel closes.
-type SessionSplit struct {
-	// Recipient address (base58).
-	Recipient string `json:"recipient"`
+// requireString returns *value or a missing-field error.
+func requireString(value *string, field string) (string, error) {
+	if value == nil {
+		return "", fmt.Errorf("missing field %s", field)
+	}
+	return *value, nil
+}
 
-	// BPS is the share in basis points.
-	BPS uint16 `json:"bps"`
+// parseDecimalU64 parses a canonical unsigned base-10 string into a u64.
+func parseDecimalU64(raw, field string) (uint64, error) {
+	if raw == "" {
+		return 0, fmt.Errorf("invalid %s: empty decimal string", field)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, fmt.Errorf("invalid %s: %q is not a decimal string", field, raw)
+		}
+	}
+	value, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %q exceeds u64", field, raw)
+	}
+	return value, nil
+}
+
+// DecimalU64 is a u64 carried on the wire as a decimal string only.
+// Authorization headers are JSON canonicalized and an arbitrary u64 is not a
+// safe JSON number, so a JSON number is refused rather than coerced.
+type DecimalU64 uint64
+
+// MarshalJSON encodes the value as a decimal string.
+func (d DecimalU64) MarshalJSON() ([]byte, error) {
+	return json.Marshal(strconv.FormatUint(uint64(d), 10))
+}
+
+// UnmarshalJSON accepts a decimal string only.
+func (d *DecimalU64) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("u64 must be a decimal string: %w", err)
+	}
+	value, err := parseDecimalU64(raw, "u64")
+	if err != nil {
+		return err
+	}
+	*d = DecimalU64(value)
+	return nil
+}
+
+// ParseBaseUnits parses a canonical base-unit amount string into a u64.
+func ParseBaseUnits(raw, field string) (uint64, error) {
+	return parseDecimalU64(raw, field)
+}
+
+// ── Session authentication ──
+
+// SessionAuthenticationType discriminates a reusable session proof.
+type SessionAuthenticationType string
+
+// SessionAuthenticationProof is the only proof type: an Ed25519 payer proof.
+const SessionAuthenticationProof SessionAuthenticationType = "proof"
+
+// SessionAuthentication is a reusable payer proof bound to one challenge and
+// one channel.
+type SessionAuthentication struct {
+	Type        SessionAuthenticationType `json:"type"`
+	ChallengeID string                    `json:"challengeId"`
+	Payer       string                    `json:"payer"`
+	Signature   string                    `json:"signature"`
+}
+
+// UnmarshalJSON requires every field and the proof type.
+func (a *SessionAuthentication) UnmarshalJSON(data []byte) error {
+	var w struct {
+		Type        *string `json:"type"`
+		ChallengeID *string `json:"challengeId"`
+		Payer       *string `json:"payer"`
+		Signature   *string `json:"signature"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return fmt.Errorf("invalid session authentication: %w", err)
+	}
+	if w.Type == nil || SessionAuthenticationType(*w.Type) != SessionAuthenticationProof {
+		return fmt.Errorf("invalid session authentication: type must be %q", SessionAuthenticationProof)
+	}
+	if w.ChallengeID == nil || w.Payer == nil || w.Signature == nil {
+		return fmt.Errorf("invalid session authentication: missing field challengeId, payer or signature")
+	}
+	*a = SessionAuthentication{
+		Type:        SessionAuthenticationProof,
+		ChallengeID: *w.ChallengeID,
+		Payer:       *w.Payer,
+		Signature:   *w.Signature,
+	}
+	return nil
+}
+
+// MessageBytes returns the RFC 8785 (JCS) message the payer signs.
+func (a SessionAuthentication) MessageBytes(channelID string) ([]byte, error) {
+	return wire.CanonicalJSON(map[string]string{
+		"channelId":          channelID,
+		"domain":             SessionAuthenticationDomain,
+		"payer":              a.Payer,
+		"sessionChallengeId": a.ChallengeID,
+	})
+}
+
+// Verify reports whether the proof is the payer's signature for channelID.
+func (a SessionAuthentication) Verify(channelID string) bool {
+	payer, err := solana.PublicKeyFromBase58(a.Payer)
+	if err != nil {
+		return false
+	}
+	signature, err := solana.SignatureFromBase58(a.Signature)
+	if err != nil {
+		return false
+	}
+	message, err := a.MessageBytes(channelID)
+	if err != nil {
+		return false
+	}
+	return ed25519.Verify(ed25519.PublicKey(payer[:]), message, signature[:])
+}
+
+// MessageSigner signs raw messages with a Solana key.
+type MessageSigner interface {
+	PublicKey() solana.PublicKey
+	Sign(payload []byte) (solana.Signature, error)
+}
+
+// SignSessionAuthentication creates a reusable proof for challengeID and
+// channelID with signer.
+func SignSessionAuthentication(challengeID, channelID string, signer MessageSigner) (SessionAuthentication, error) {
+	authentication := SessionAuthentication{
+		Type:        SessionAuthenticationProof,
+		ChallengeID: challengeID,
+		Payer:       signer.PublicKey().String(),
+	}
+	message, err := authentication.MessageBytes(channelID)
+	if err != nil {
+		return SessionAuthentication{}, err
+	}
+	signature, err := signer.Sign(message)
+	if err != nil {
+		return SessionAuthentication{}, fmt.Errorf("sign session authentication: %w", err)
+	}
+	authentication.Signature = signature.String()
+	return authentication, nil
+}
+
+// ── Idle timeouts ──
+
+// ValidateIdleTimeoutOptions validates a non-empty, strictly increasing offer.
+func ValidateIdleTimeoutOptions(options []uint32) error {
+	if len(options) == 0 {
+		return fmt.Errorf("idleTimeoutOptionsSeconds must not be empty")
+	}
+	var previous uint32
+	for _, value := range options {
+		if value == 0 || value > MaxIdleTimeoutSeconds {
+			return fmt.Errorf("idle timeout must be between 1 and %d", MaxIdleTimeoutSeconds)
+		}
+		if value <= previous {
+			return fmt.Errorf("idleTimeoutOptionsSeconds must be strictly increasing")
+		}
+		previous = value
+	}
+	return nil
+}
+
+// ResolveIdleTimeoutSeconds resolves the effective timeout and rejects a
+// selection the server did not offer.
+func ResolveIdleTimeoutSeconds(defaultSeconds uint32, options []uint32, selected *uint32) (uint32, error) {
+	if defaultSeconds == 0 || defaultSeconds > MaxIdleTimeoutSeconds {
+		return 0, fmt.Errorf("default idle timeout must be between 1 and %d", MaxIdleTimeoutSeconds)
+	}
+	if options != nil {
+		if err := ValidateIdleTimeoutOptions(options); err != nil {
+			return 0, err
+		}
+	}
+	if selected != nil {
+		if options == nil {
+			return 0, fmt.Errorf("idleTimeoutSeconds is not allowed when no options were advertised")
+		}
+		for _, value := range options {
+			if value == *selected {
+				return value, nil
+			}
+		}
+		return 0, fmt.Errorf("idleTimeoutSeconds was not one of the advertised options")
+	}
+	if options == nil {
+		return defaultSeconds, nil
+	}
+	for _, value := range options {
+		if value == defaultSeconds {
+			return defaultSeconds, nil
+		}
+	}
+	return options[0], nil
+}
+
+// ── Request ──
+
+// SessionSplit is a payment split committed at channel open.
+type SessionSplit struct {
+	Recipient string `json:"recipient"`
+	ShareBps  uint16 `json:"shareBps"`
+}
+
+// UnmarshalJSON requires both fields.
+func (s *SessionSplit) UnmarshalJSON(data []byte) error {
+	var w struct {
+		Recipient *string `json:"recipient"`
+		ShareBps  *uint16 `json:"shareBps"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return fmt.Errorf("invalid distribution split: %w", err)
+	}
+	if w.Recipient == nil || w.ShareBps == nil {
+		return fmt.Errorf("invalid distribution split: missing field recipient or shareBps")
+	}
+	*s = SessionSplit{Recipient: *w.Recipient, ShareBps: *w.ShareBps}
+	return nil
+}
+
+// SessionMethodDetails is the Solana-specific policy nested under
+// methodDetails.
+type SessionMethodDetails struct {
+	Network        string `json:"network"`
+	ChannelProgram string `json:"channelProgram"`
+	// ChannelVersion selects the payment-channel ABI: absent is V1, 2 is the
+	// hooked V2 profile.
+	ChannelVersion *uint8 `json:"channelVersion,omitempty"`
+	// ChannelHooks is the V2 hook policy; only valid with ChannelVersion 2.
+	ChannelHooks *paymentchannels.ChannelHooks `json:"channelHooks,omitempty"`
+	ChannelID    *string                       `json:"channelId,omitempty"`
+	// RecentBlockhash is the blockhash the client MUST use for the open
+	// transaction; RecentSlot is the RPC context slot of the same response
+	// (the client's default openSlot). Required for a new channel, absent
+	// when resuming.
+	RecentBlockhash *string     `json:"recentBlockhash,omitempty"`
+	RecentSlot      *DecimalU64 `json:"recentSlot,omitempty"`
+	Decimals        *uint8      `json:"decimals,omitempty"`
+	TokenProgram    *string     `json:"tokenProgram,omitempty"`
+	FeePayer        *bool       `json:"feePayer,omitempty"`
+	FeePayerKey     *string     `json:"feePayerKey,omitempty"`
+	// TransactionVersions lists the message versions the server accepts for
+	// client-submitted open and topUp transactions. Absent means [0]; an
+	// explicit list, even empty, is kept.
+	TransactionVersions       *[]paycore.TxVersion  `json:"transactionVersions,omitempty"`
+	VoucherSigner             *SessionVoucherSigner `json:"voucherSigner,omitempty"`
+	Operator                  *string               `json:"operator,omitempty"`
+	MinVoucherDelta           *string               `json:"minVoucherDelta,omitempty"`
+	TTLSeconds                *uint32               `json:"ttlSeconds,omitempty"`
+	IdleTimeoutOptionsSeconds []uint32              `json:"idleTimeoutOptionsSeconds,omitempty"`
+	IdleTimeoutSeconds        *uint32               `json:"idleTimeoutSeconds,omitempty"`
+	GracePeriodSeconds        *uint32               `json:"gracePeriodSeconds,omitempty"`
+	DistributionSplits        []SessionSplit        `json:"distributionSplits,omitempty"`
+}
+
+// UnmarshalJSON requires network and channelProgram and validates the offered
+// idle timeouts and the V2 channel fields.
+func (d *SessionMethodDetails) UnmarshalJSON(data []byte) error {
+	type plain SessionMethodDetails
+	var w struct {
+		plain
+		Network        *string         `json:"network"`
+		ChannelProgram *string         `json:"channelProgram"`
+		ChannelVersion json.RawMessage `json:"channelVersion"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return fmt.Errorf("invalid methodDetails: %w", err)
+	}
+	out := SessionMethodDetails(w.plain)
+	var err error
+	if out.Network, err = requireString(w.Network, "methodDetails.network"); err != nil {
+		return err
+	}
+	if out.ChannelProgram, err = requireString(w.ChannelProgram, "methodDetails.channelProgram"); err != nil {
+		return err
+	}
+	if out.ChannelVersion, err = decodeChannelVersion(w.ChannelVersion); err != nil {
+		return err
+	}
+	if out.IdleTimeoutOptionsSeconds != nil {
+		if err := ValidateIdleTimeoutOptions(out.IdleTimeoutOptionsSeconds); err != nil {
+			return fmt.Errorf("invalid methodDetails: %w", err)
+		}
+	}
+	*d = out
+	return nil
+}
+
+// decodeChannelVersion accepts an absent/null value or a JSON integer.
+func decodeChannelVersion(raw json.RawMessage) (*uint8, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] < '0' || trimmed[0] > '9' {
+		return nil, fmt.Errorf("invalid methodDetails: channelVersion must be a JSON integer")
+	}
+	var version uint8
+	if err := json.Unmarshal(trimmed, &version); err != nil {
+		return nil, fmt.Errorf("invalid methodDetails: channelVersion must be a JSON integer: %w", err)
+	}
+	return &version, nil
+}
+
+// SessionRequest is the session intent request embedded in a 402 challenge.
+type SessionRequest struct {
+	Amount           string               `json:"amount"`
+	Currency         string               `json:"currency"`
+	Recipient        string               `json:"recipient"`
+	Description      *string              `json:"description,omitempty"`
+	ExternalID       *string              `json:"externalId,omitempty"`
+	MinimumDeposit   *string              `json:"minimumDeposit,omitempty"`
+	SuggestedDeposit *string              `json:"suggestedDeposit,omitempty"`
+	UnitType         *string              `json:"unitType,omitempty"`
+	MethodDetails    SessionMethodDetails `json:"methodDetails"`
+}
+
+// UnmarshalJSON requires amount, currency, recipient and methodDetails.
+func (r *SessionRequest) UnmarshalJSON(data []byte) error {
+	var w struct {
+		Amount           *string               `json:"amount"`
+		Currency         *string               `json:"currency"`
+		Recipient        *string               `json:"recipient"`
+		Description      *string               `json:"description"`
+		ExternalID       *string               `json:"externalId"`
+		MinimumDeposit   *string               `json:"minimumDeposit"`
+		SuggestedDeposit *string               `json:"suggestedDeposit"`
+		UnitType         *string               `json:"unitType"`
+		MethodDetails    *SessionMethodDetails `json:"methodDetails"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return fmt.Errorf("invalid session request: %w", err)
+	}
+	out := SessionRequest{
+		Description:      w.Description,
+		ExternalID:       w.ExternalID,
+		MinimumDeposit:   w.MinimumDeposit,
+		SuggestedDeposit: w.SuggestedDeposit,
+		UnitType:         w.UnitType,
+	}
+	var err error
+	if out.Amount, err = requireString(w.Amount, "amount"); err != nil {
+		return err
+	}
+	if out.Currency, err = requireString(w.Currency, "currency"); err != nil {
+		return err
+	}
+	if out.Recipient, err = requireString(w.Recipient, "recipient"); err != nil {
+		return err
+	}
+	if w.MethodDetails == nil {
+		return fmt.Errorf("missing field methodDetails")
+	}
+	out.MethodDetails = *w.MethodDetails
+	*r = out
+	return nil
 }
 
 // ── Client actions ──
 
-// sessionActionTag is the discriminator used by SessionAction's tagged-union
-// serialization. The wire values are camelCase; note "topUp", not "topup".
+// sessionActionTag is the discriminator of SessionAction. The wire values are
+// camelCase; note "topUp", not "topup".
 type sessionActionTag string
 
 const (
 	sessionActionOpen    sessionActionTag = "open"
 	sessionActionVoucher sessionActionTag = "voucher"
-	sessionActionCommit  sessionActionTag = "commit"
+	sessionActionUse     sessionActionTag = "use"
 	sessionActionTopUp   sessionActionTag = "topUp"
 	sessionActionClose   sessionActionTag = "close"
 )
 
-// SessionAction is the action submitted by the client in an Authorization
-// header.
-//
-// Serialized as a tagged object with
-// "action": "open" | "voucher" | "commit" | "topUp" | "close",
-// with the payload fields flattened alongside the discriminator. Exactly one of
-// the payload pointers is non-nil for a valid action.
+// SessionAction is the action a client submits in an Authorization header:
+// a tagged object with "action": "open" | "voucher" | "use" | "topUp" |
+// "close" and the payload fields flattened alongside. Exactly one payload
+// pointer is non-nil for a valid action.
 type SessionAction struct {
-	// Open a new channel/delegation and start the session.
-	Open *OpenPayload
-
-	// Voucher submits a signed voucher authorizing payment for an API call.
+	Open    *OpenPayload
 	Voucher *VoucherPayload
-
-	// Commit a metered delivery by attaching a signed voucher.
-	Commit *CommitPayload
-
-	// TopUp an existing channel's deposit.
-	TopUp *TopUpPayload
-
-	// Close requests cooperative close of the channel.
-	Close *ClosePayload
+	Use     *UsePayload
+	TopUp   *TopUpPayload
+	Close   *ClosePayload
 }
 
 // NewOpenAction wraps an OpenPayload as a SessionAction.
-func NewOpenAction(payload OpenPayload) SessionAction {
-	return SessionAction{Open: &payload}
-}
+func NewOpenAction(payload OpenPayload) SessionAction { return SessionAction{Open: &payload} }
 
 // NewVoucherAction wraps a VoucherPayload as a SessionAction.
 func NewVoucherAction(payload VoucherPayload) SessionAction {
 	return SessionAction{Voucher: &payload}
 }
 
-// NewCommitAction wraps a CommitPayload as a SessionAction.
-func NewCommitAction(payload CommitPayload) SessionAction {
-	return SessionAction{Commit: &payload}
-}
+// NewUseAction wraps a UsePayload as a SessionAction.
+func NewUseAction(payload UsePayload) SessionAction { return SessionAction{Use: &payload} }
 
 // NewTopUpAction wraps a TopUpPayload as a SessionAction.
-func NewTopUpAction(payload TopUpPayload) SessionAction {
-	return SessionAction{TopUp: &payload}
-}
+func NewTopUpAction(payload TopUpPayload) SessionAction { return SessionAction{TopUp: &payload} }
 
 // NewCloseAction wraps a ClosePayload as a SessionAction.
-func NewCloseAction(payload ClosePayload) SessionAction {
-	return SessionAction{Close: &payload}
-}
+func NewCloseAction(payload ClosePayload) SessionAction { return SessionAction{Close: &payload} }
 
-// MarshalJSON flattens the active payload alongside an "action" discriminator.
-func (a SessionAction) MarshalJSON() ([]byte, error) {
+// variant returns the single active tag and payload.
+func (a SessionAction) variant() (sessionActionTag, any, error) {
 	var tag sessionActionTag
 	var payload any
 	count := 0
 	if a.Open != nil {
-		tag, payload = sessionActionOpen, a.Open
-		count++
+		tag, payload, count = sessionActionOpen, a.Open, count+1
 	}
 	if a.Voucher != nil {
-		tag, payload = sessionActionVoucher, a.Voucher
-		count++
+		tag, payload, count = sessionActionVoucher, a.Voucher, count+1
 	}
-	if a.Commit != nil {
-		tag, payload = sessionActionCommit, a.Commit
-		count++
+	if a.Use != nil {
+		tag, payload, count = sessionActionUse, a.Use, count+1
 	}
 	if a.TopUp != nil {
-		tag, payload = sessionActionTopUp, a.TopUp
-		count++
+		tag, payload, count = sessionActionTopUp, a.TopUp, count+1
 	}
 	if a.Close != nil {
-		tag, payload = sessionActionClose, a.Close
-		count++
+		tag, payload, count = sessionActionClose, a.Close, count+1
 	}
-	if count == 0 {
-		return nil, fmt.Errorf("session action: no variant set")
+	switch count {
+	case 0:
+		return "", nil, fmt.Errorf("session action: no variant set")
+	case 1:
+		return tag, payload, nil
+	default:
+		return "", nil, fmt.Errorf("session action: multiple variants set")
 	}
-	if count > 1 {
-		return nil, fmt.Errorf("session action: multiple variants set")
-	}
+}
 
+// MarshalJSON flattens the active payload alongside an "action" discriminator.
+func (a SessionAction) MarshalJSON() ([]byte, error) {
+	tag, payload, err := a.variant()
+	if err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal session action payload: %w", err)
@@ -288,431 +554,290 @@ func (a SessionAction) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("marshal session action tag: %w", err)
 	}
 	fields["action"] = tagRaw
-	out, err := json.Marshal(fields)
-	if err != nil {
-		return nil, fmt.Errorf("marshal session action: %w", err)
-	}
-	return out, nil
+	return json.Marshal(fields)
 }
 
-// UnmarshalJSON reads the "action" discriminator and decodes the flattened
-// payload into the matching variant.
+// UnmarshalJSON reads the "action" discriminator and decodes the remaining
+// fields into the matching payload.
 func (a *SessionAction) UnmarshalJSON(data []byte) error {
-	var probe struct {
-		Action sessionActionTag `json:"action"`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return fmt.Errorf("invalid payload: session action must be a JSON object: %w", err)
 	}
-	if err := json.Unmarshal(data, &probe); err != nil {
-		return fmt.Errorf("read session action tag: %w", err)
+	rawTag, ok := fields["action"]
+	if !ok {
+		return fmt.Errorf("invalid payload: session action: missing action discriminator")
 	}
-
+	var tag sessionActionTag
+	if err := json.Unmarshal(rawTag, &tag); err != nil {
+		return fmt.Errorf("invalid payload: session action tag: %w", err)
+	}
+	delete(fields, "action")
+	rest, err := json.Marshal(fields)
+	if err != nil {
+		return fmt.Errorf("invalid payload: session action: %w", err)
+	}
 	*a = SessionAction{}
-	switch probe.Action {
+	switch tag {
 	case sessionActionOpen:
-		var p OpenPayload
-		if err := json.Unmarshal(data, &p); err != nil {
-			return fmt.Errorf("decode open action: %w", err)
-		}
-		a.Open = &p
+		a.Open = &OpenPayload{}
+		err = json.Unmarshal(rest, a.Open)
 	case sessionActionVoucher:
-		var p VoucherPayload
-		if err := json.Unmarshal(data, &p); err != nil {
-			return fmt.Errorf("decode voucher action: %w", err)
-		}
-		a.Voucher = &p
-	case sessionActionCommit:
-		var p CommitPayload
-		if err := json.Unmarshal(data, &p); err != nil {
-			return fmt.Errorf("decode commit action: %w", err)
-		}
-		a.Commit = &p
+		a.Voucher = &VoucherPayload{}
+		err = json.Unmarshal(rest, a.Voucher)
+	case sessionActionUse:
+		a.Use = &UsePayload{}
+		err = json.Unmarshal(rest, a.Use)
 	case sessionActionTopUp:
-		var p TopUpPayload
-		if err := json.Unmarshal(data, &p); err != nil {
-			return fmt.Errorf("decode topUp action: %w", err)
-		}
-		a.TopUp = &p
+		a.TopUp = &TopUpPayload{}
+		err = json.Unmarshal(rest, a.TopUp)
 	case sessionActionClose:
-		var p ClosePayload
-		if err := json.Unmarshal(data, &p); err != nil {
-			return fmt.Errorf("decode close action: %w", err)
-		}
-		a.Close = &p
+		a.Close = &ClosePayload{}
+		err = json.Unmarshal(rest, a.Close)
 	case "":
-		return fmt.Errorf("session action: missing action discriminator")
+		return fmt.Errorf("invalid payload: session action: missing action discriminator")
 	default:
-		return fmt.Errorf("session action: unknown action %q", probe.Action)
+		return fmt.Errorf("invalid payload: session action: unknown action %q", tag)
+	}
+	if err != nil {
+		*a = SessionAction{}
+		return fmt.Errorf("invalid payload: %s action: %w", tag, err)
 	}
 	return nil
 }
 
-// OpenPayload is the payload for the open action.
+// OpenPayload is the exact payment-channel open credential payload.
 //
-// Use OpenPayloadPush, OpenPayloadPaymentChannel, or OpenPayloadPull to
-// construct. Inspect Mode to distinguish variants on the server.
-//
-// Salt and RecentSlot marshal as decimal strings (authorization headers are JSON
-// canonicalized, and arbitrary uint64 values are not safe JSON numbers) and
-// decode from either a string or a JSON number.
+// Every field the open instruction commits to is echoed so the server can
+// rebuild and compare the instruction. The payload refuses unknown fields: a
+// bump, an initial voucher or a superseded draft's recentSlot echo fails to
+// decode.
 type OpenPayload struct {
-	// Mode is the session mode discriminant. Required (no default).
-	Mode SessionMode `json:"mode"`
-
-	// ── Push mode ──
-
-	// ChannelID is the payment-channel address (base58). Required for push
-	// mode.
-	ChannelID *string `json:"channelId,omitempty"`
-
-	// Deposit locked on-chain (base units). Required for push mode.
-	Deposit *string `json:"deposit,omitempty"`
-
-	// Payer is the client wallet that funds the payment channel.
-	Payer *string `json:"payer,omitempty"`
-
-	// Payee is the primary channel payee.
-	Payee *string `json:"payee,omitempty"`
-
-	// Mint is the SPL mint locked in the channel.
-	Mint *string `json:"mint,omitempty"`
-
-	// Salt used in the channel PDA seeds. Serialized as a decimal string.
-	Salt *uint64 `json:"-"`
-
-	// GracePeriod used by the on-chain close path.
-	GracePeriod *uint32 `json:"gracePeriod,omitempty"`
-
-	// RecentSlot is the challenge slot echoed by the client; the channel
-	// open_slot (a PDA seed the server needs to re-derive the address).
-	// Serialized as a decimal string.
-	RecentSlot *uint64 `json:"-"`
-
-	// Transaction is the signed payment-channel open transaction (base64),
-	// when the client wants the server/operator to broadcast it.
-	Transaction *string `json:"transaction,omitempty"`
-
-	// ── Pull mode ──
-
-	// TokenAccount is the SPL token account being delegated (base58). Required
-	// for pull mode.
-	TokenAccount *string `json:"tokenAccount,omitempty"`
-
-	// ApprovedAmount is the amount approved for operator delegation (base
-	// units). Required for pull mode.
-	ApprovedAmount *string `json:"approvedAmount,omitempty"`
-
-	// Owner is the client wallet pubkey (base58). Required for pull mode.
-	Owner *string `json:"owner,omitempty"`
-
-	// ── Shared ──
-
-	// AuthorizedSigner is the public key authorized to sign vouchers for this
-	// session (base58). Usually an ephemeral key generated by the client.
-	AuthorizedSigner string `json:"authorizedSigner"`
-
-	// Signature is the transaction signature (base58) proving the on-chain
-	// action.
-	Signature string `json:"signature"`
+	ChannelID           string                 `json:"channelId"`
+	Payer               string                 `json:"payer"`
+	Payee               string                 `json:"payee"`
+	Mint                string                 `json:"mint"`
+	AuthorizedSigner    string                 `json:"authorizedSigner"`
+	Salt                DecimalU64             `json:"salt"`
+	DepositAmount       string                 `json:"depositAmount"`
+	GracePeriodSeconds  uint32                 `json:"gracePeriodSeconds"`
+	IdleTimeoutSeconds  *uint32                `json:"idleTimeoutSeconds,omitempty"`
+	OpenSlot            DecimalU64             `json:"openSlot"`
+	DistributionSplits  []SessionSplit         `json:"distributionSplits,omitempty"`
+	AuthorizationPolicy json.RawMessage        `json:"authorizationPolicy,omitempty"`
+	Authentication      *SessionAuthentication `json:"authentication,omitempty"`
+	Transaction         string                 `json:"transaction"`
+	Capabilities        json.RawMessage        `json:"capabilities,omitempty"`
 }
 
-// openPayloadJSON is the wire shape of OpenPayload with salt typed as
-// json.RawMessage so it can be encoded as a string and decoded from
-// string-or-number.
-type openPayloadJSON struct {
-	Mode             SessionMode     `json:"mode"`                     // funding mode discriminant ("push" or "pull")
-	ChannelID        *string         `json:"channelId,omitempty"`      // payment-channel address (base58); push mode
-	Deposit          *string         `json:"deposit,omitempty"`        // on-chain escrow deposit (base units); push mode
-	Payer            *string         `json:"payer,omitempty"`          // funding client wallet (base58)
-	Payee            *string         `json:"payee,omitempty"`          // primary channel payee (base58)
-	Mint             *string         `json:"mint,omitempty"`           // SPL mint locked in the channel (base58)
-	Salt             json.RawMessage `json:"salt,omitempty"`           // PDA-seed salt; encoded as decimal string, decoded string-or-number
-	GracePeriod      *uint32         `json:"gracePeriod,omitempty"`    // on-chain close grace period
-	RecentSlot       json.RawMessage `json:"recentSlot,omitempty"`     // challenge slot echo (the channel open_slot); encoded as decimal string, decoded string-or-number
-	Transaction      *string         `json:"transaction,omitempty"`    // signed channel-open tx (base64) for server broadcast
-	TokenAccount     *string         `json:"tokenAccount,omitempty"`   // delegated SPL token account (base58); pull mode
-	ApprovedAmount   *string         `json:"approvedAmount,omitempty"` // operator delegation cap (base units); pull mode
-	Owner            *string         `json:"owner,omitempty"`          // client wallet pubkey (base58); pull mode
-	AuthorizedSigner string          `json:"authorizedSigner"`         // voucher-signing session pubkey (base58)
-	Signature        string          `json:"signature"`                // on-chain proof tx signature (base58)
-}
-
-// MarshalJSON serializes Salt and RecentSlot as decimal strings.
-func (p OpenPayload) MarshalJSON() ([]byte, error) {
-	wire := openPayloadJSON{
-		Mode:             p.Mode,
-		ChannelID:        p.ChannelID,
-		Deposit:          p.Deposit,
-		Payer:            p.Payer,
-		Payee:            p.Payee,
-		Mint:             p.Mint,
-		GracePeriod:      p.GracePeriod,
-		Transaction:      p.Transaction,
-		TokenAccount:     p.TokenAccount,
-		ApprovedAmount:   p.ApprovedAmount,
-		Owner:            p.Owner,
-		AuthorizedSigner: p.AuthorizedSigner,
-		Signature:        p.Signature,
-	}
-	if p.Salt != nil {
-		raw, err := json.Marshal(strconv.FormatUint(*p.Salt, 10))
-		if err != nil {
-			return nil, fmt.Errorf("marshal salt: %w", err)
-		}
-		wire.Salt = raw
-	}
-	if p.RecentSlot != nil {
-		raw, err := json.Marshal(strconv.FormatUint(*p.RecentSlot, 10))
-		if err != nil {
-			return nil, fmt.Errorf("marshal recentSlot: %w", err)
-		}
-		wire.RecentSlot = raw
-	}
-	out, err := json.Marshal(wire)
-	if err != nil {
-		return nil, fmt.Errorf("marshal open payload: %w", err)
-	}
-	return out, nil
-}
-
-// UnmarshalJSON decodes Salt and RecentSlot from either a decimal string or a
-// JSON number.
+// UnmarshalJSON decodes strictly: unknown fields are refused and every
+// required field must be present.
 func (p *OpenPayload) UnmarshalJSON(data []byte) error {
-	var wire openPayloadJSON
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return fmt.Errorf("decode open payload: %w", err)
+	var w struct {
+		ChannelID           *string                `json:"channelId"`
+		Payer               *string                `json:"payer"`
+		Payee               *string                `json:"payee"`
+		Mint                *string                `json:"mint"`
+		AuthorizedSigner    *string                `json:"authorizedSigner"`
+		Salt                *DecimalU64            `json:"salt"`
+		DepositAmount       *string                `json:"depositAmount"`
+		GracePeriodSeconds  *uint32                `json:"gracePeriodSeconds"`
+		IdleTimeoutSeconds  *uint32                `json:"idleTimeoutSeconds"`
+		OpenSlot            *DecimalU64            `json:"openSlot"`
+		DistributionSplits  []SessionSplit         `json:"distributionSplits"`
+		AuthorizationPolicy json.RawMessage        `json:"authorizationPolicy"`
+		Authentication      *SessionAuthentication `json:"authentication"`
+		Transaction         *string                `json:"transaction"`
+		Capabilities        json.RawMessage        `json:"capabilities"`
 	}
-	*p = OpenPayload{
-		Mode:             wire.Mode,
-		ChannelID:        wire.ChannelID,
-		Deposit:          wire.Deposit,
-		Payer:            wire.Payer,
-		Payee:            wire.Payee,
-		Mint:             wire.Mint,
-		GracePeriod:      wire.GracePeriod,
-		Transaction:      wire.Transaction,
-		TokenAccount:     wire.TokenAccount,
-		ApprovedAmount:   wire.ApprovedAmount,
-		Owner:            wire.Owner,
-		AuthorizedSigner: wire.AuthorizedSigner,
-		Signature:        wire.Signature,
+	if err := decodeJSON(data, &w, true); err != nil {
+		return fmt.Errorf("invalid open payload: %w", err)
 	}
-	if p.Mode == "" {
-		return fmt.Errorf("open payload: missing mode")
+	if w.Salt == nil || w.OpenSlot == nil || w.GracePeriodSeconds == nil {
+		return fmt.Errorf("invalid open payload: missing field salt, openSlot or gracePeriodSeconds")
 	}
-	salt, err := parseOptionalU64(wire.Salt, "salt")
-	if err != nil {
-		return err
+	out := OpenPayload{
+		Salt:                *w.Salt,
+		GracePeriodSeconds:  *w.GracePeriodSeconds,
+		IdleTimeoutSeconds:  w.IdleTimeoutSeconds,
+		OpenSlot:            *w.OpenSlot,
+		DistributionSplits:  w.DistributionSplits,
+		AuthorizationPolicy: nullAsAbsent(w.AuthorizationPolicy),
+		Authentication:      w.Authentication,
+		Capabilities:        nullAsAbsent(w.Capabilities),
 	}
-	p.Salt = salt
-	recentSlot, err := parseOptionalU64(wire.RecentSlot, "recentSlot")
-	if err != nil {
-		return err
+	required := []struct {
+		value *string
+		dst   *string
+		name  string
+	}{
+		{w.ChannelID, &out.ChannelID, "channelId"},
+		{w.Payer, &out.Payer, "payer"},
+		{w.Payee, &out.Payee, "payee"},
+		{w.Mint, &out.Mint, "mint"},
+		{w.AuthorizedSigner, &out.AuthorizedSigner, "authorizedSigner"},
+		{w.DepositAmount, &out.DepositAmount, "depositAmount"},
+		{w.Transaction, &out.Transaction, "transaction"},
 	}
-	p.RecentSlot = recentSlot
+	for _, field := range required {
+		value, err := requireString(field.value, field.name)
+		if err != nil {
+			return fmt.Errorf("invalid open payload: %w", err)
+		}
+		*field.dst = value
+	}
+	*p = out
 	return nil
 }
 
-// parseOptionalU64 parses a u64 wire value (salt, recentSlot) that may be
-// absent, null, a decimal string, or an unsigned 64-bit JSON number.
-func parseOptionalU64(raw json.RawMessage, field string) (*uint64, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
+// nullAsAbsent maps a JSON null to an absent raw value.
+func nullAsAbsent(raw json.RawMessage) json.RawMessage {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil
 	}
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", field, err)
-	}
-	switch v := value.(type) {
-	case string:
-		parsed, err := strconv.ParseUint(v, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("%s must be a decimal string: %w", field, err)
-		}
-		return &parsed, nil
-	case float64:
-		// Standard json decoding yields float64 for numbers. Recover the
-		// integer value from the raw bytes to avoid precision loss on large
-		// u64 values.
-		parsed, err := strconv.ParseUint(string(raw), 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("%s must be an unsigned 64-bit integer: %w", field, err)
-		}
-		return &parsed, nil
-	default:
-		return nil, fmt.Errorf("%s must be a decimal string or unsigned 64-bit integer", field)
-	}
+	return raw
 }
 
-// OpenPayloadPush constructs a push payment-channel open payload.
-func OpenPayloadPush(channelID, deposit, authorizedSigner, signature string) OpenPayload {
-	return OpenPayload{
-		Mode:             SessionModePush,
-		ChannelID:        &channelID,
-		Deposit:          &deposit,
-		AuthorizedSigner: authorizedSigner,
-		Signature:        signature,
-	}
+// SessionID returns the channel the open funds.
+func (p OpenPayload) SessionID() string { return p.ChannelID }
+
+// DepositBaseUnits parses DepositAmount as base units.
+func (p OpenPayload) DepositBaseUnits() (uint64, error) {
+	return parseDecimalU64(p.DepositAmount, "deposit amount")
 }
 
-// OpenPayloadPaymentChannel constructs a payment-channel push open payload.
-func OpenPayloadPaymentChannel(
-	channelID, deposit, payer, payee, mint string,
-	salt uint64,
-	gracePeriod uint32,
-	recentSlot uint64,
-	authorizedSigner, signature string,
-) OpenPayload {
-	return OpenPayloadPaymentChannelWithMode(
-		SessionModePush,
-		channelID, deposit, payer, payee, mint,
-		salt, gracePeriod, recentSlot, authorizedSigner, signature,
-	)
-}
-
-// OpenPayloadPaymentChannelWithMode constructs a payment-channel open payload
-// with an explicit submission mode.
-func OpenPayloadPaymentChannelWithMode(
-	mode SessionMode,
-	channelID, deposit, payer, payee, mint string,
-	salt uint64,
-	gracePeriod uint32,
-	recentSlot uint64,
-	authorizedSigner, signature string,
-) OpenPayload {
-	return OpenPayload{
-		Mode:             mode,
-		ChannelID:        &channelID,
-		Deposit:          &deposit,
-		Payer:            &payer,
-		Payee:            &payee,
-		Mint:             &mint,
-		Salt:             &salt,
-		GracePeriod:      &gracePeriod,
-		RecentSlot:       &recentSlot,
-		AuthorizedSigner: authorizedSigner,
-		Signature:        signature,
-	}
-}
-
-// OpenPayloadPull constructs a pull (SPL delegation) open payload.
-func OpenPayloadPull(tokenAccount, approvedAmount, owner, authorizedSigner, signature string) OpenPayload {
-	return OpenPayload{
-		Mode:             SessionModePull,
-		TokenAccount:     &tokenAccount,
-		ApprovedAmount:   &approvedAmount,
-		Owner:            &owner,
-		AuthorizedSigner: authorizedSigner,
-		Signature:        signature,
-	}
-}
-
-// WithTransaction attaches a signed open transaction for operator/server
-// broadcast.
-func (p OpenPayload) WithTransaction(txBase64 string) OpenPayload {
-	p.Transaction = &txBase64
-	return p
-}
-
-// SessionID returns the session identifier used as the store key.
-//
-//   - Payment channel: ChannelID
-//   - Operated-voucher pull: TokenAccount
-func (p OpenPayload) SessionID() (string, error) {
-	if p.ChannelID != nil {
-		return *p.ChannelID, nil
-	}
-	switch p.Mode {
-	case SessionModePush:
-		return "", fmt.Errorf("push open missing channelId")
-	case SessionModePull:
-		if p.TokenAccount != nil {
-			return *p.TokenAccount, nil
-		}
-		return "", fmt.Errorf("pull open missing channelId or tokenAccount")
-	default:
-		return "", fmt.Errorf("open payload: unknown mode %q", p.Mode)
-	}
-}
-
-// DepositAmount returns the deposit / approved amount for this open (base
-// units).
-func (p OpenPayload) DepositAmount() (uint64, error) {
-	var raw string
-	switch {
-	case p.Deposit != nil:
-		raw = *p.Deposit
-	case p.Mode == SessionModePush:
-		return 0, fmt.Errorf("push open missing deposit")
-	case p.Mode == SessionModePull:
-		if p.ApprovedAmount == nil {
-			return 0, fmt.Errorf("pull open missing deposit or approvedAmount")
-		}
-		raw = *p.ApprovedAmount
-	default:
-		return 0, fmt.Errorf("open payload: unknown mode %q", p.Mode)
-	}
-	value, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid deposit amount: %s", raw)
-	}
-	return value, nil
-}
-
-// VoucherPayload is the payload for the voucher action (per-request
-// micropayment).
+// VoucherPayload is the payload of the voucher action. ChannelID is the
+// routing key; a server MUST reject the action when it differs from the
+// signed voucher's channelId.
 type VoucherPayload struct {
-	// Voucher is the signed voucher authorizing cumulative spend.
-	Voucher SignedVoucher `json:"voucher"`
+	ChannelID string        `json:"channelId"`
+	Voucher   SignedVoucher `json:"voucher"`
 }
+
+// UnmarshalJSON requires both fields.
+func (p *VoucherPayload) UnmarshalJSON(data []byte) error {
+	var w struct {
+		ChannelID *string        `json:"channelId"`
+		Voucher   *SignedVoucher `json:"voucher"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return err
+	}
+	if w.ChannelID == nil || w.Voucher == nil {
+		return fmt.Errorf("missing field channelId or voucher")
+	}
+	*p = VoucherPayload{ChannelID: *w.ChannelID, Voucher: *w.Voucher}
+	return nil
+}
+
+// UsePayload is a billable request against an operator-signed channel.
+type UsePayload struct {
+	ChannelID      string                `json:"channelId"`
+	Authentication SessionAuthentication `json:"authentication"`
+}
+
+// UnmarshalJSON requires both fields.
+func (p *UsePayload) UnmarshalJSON(data []byte) error {
+	var w struct {
+		ChannelID      *string                `json:"channelId"`
+		Authentication *SessionAuthentication `json:"authentication"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return err
+	}
+	if w.ChannelID == nil || w.Authentication == nil {
+		return fmt.Errorf("missing field channelId or authentication")
+	}
+	*p = UsePayload{ChannelID: *w.ChannelID, Authentication: *w.Authentication}
+	return nil
+}
+
+// TopUpPayload adds AdditionalAmount to an open channel's deposit; the
+// server verifies, co-signs if sponsoring, and broadcasts Transaction.
+type TopUpPayload struct {
+	ChannelID        string `json:"channelId"`
+	AdditionalAmount string `json:"additionalAmount"`
+	Transaction      string `json:"transaction"`
+}
+
+// UnmarshalJSON requires every field.
+func (p *TopUpPayload) UnmarshalJSON(data []byte) error {
+	var w struct {
+		ChannelID        *string `json:"channelId"`
+		AdditionalAmount *string `json:"additionalAmount"`
+		Transaction      *string `json:"transaction"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return err
+	}
+	if w.ChannelID == nil || w.AdditionalAmount == nil || w.Transaction == nil {
+		return fmt.Errorf("missing field channelId, additionalAmount or transaction")
+	}
+	*p = TopUpPayload{ChannelID: *w.ChannelID, AdditionalAmount: *w.AdditionalAmount, Transaction: *w.Transaction}
+	return nil
+}
+
+// ClosePayload requests cooperative close. A client-signed channel carries
+// the final voucher; an operator-signed channel carries the payer proof.
+type ClosePayload struct {
+	ChannelID      string                 `json:"channelId"`
+	Authentication *SessionAuthentication `json:"authentication,omitempty"`
+	Voucher        *SignedVoucher         `json:"voucher,omitempty"`
+}
+
+// UnmarshalJSON requires channelId.
+func (p *ClosePayload) UnmarshalJSON(data []byte) error {
+	var w struct {
+		ChannelID      *string                `json:"channelId"`
+		Authentication *SessionAuthentication `json:"authentication"`
+		Voucher        *SignedVoucher         `json:"voucher"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return err
+	}
+	if w.ChannelID == nil {
+		return fmt.Errorf("missing field channelId")
+	}
+	*p = ClosePayload{ChannelID: *w.ChannelID, Authentication: w.Authentication, Voucher: w.Voucher}
+	return nil
+}
+
+// ── Metering ──
 
 // MeteringDirective is the server-issued metering directive attached to a
-// delivered message/response.
+// delivered message or response.
 //
-// Clients treat this like an offset in a message log: once the message has been
-// processed successfully, ack/commit signs a voucher for Amount and sends a
-// CommitPayload back to the server.
+// Clients treat this like an offset in a message log: once the message has
+// been processed successfully, ack/commit signs a voucher for Amount and sends
+// a CommitPayload back to the server.
 type MeteringDirective struct {
 	// DeliveryID is the server-generated idempotency key for this delivery.
 	DeliveryID string `json:"deliveryId"`
-
 	// SessionID is the channel/session ID this delivery belongs to.
 	SessionID string `json:"sessionId"`
-
 	// Amount owed for this delivery in base units.
 	Amount string `json:"amount"`
-
-	// Currency/asset identifier (e.g., "USDC", mint address).
+	// Currency/asset identifier.
 	Currency string `json:"currency"`
-
 	// Sequence is the monotonic per-session delivery sequence.
 	Sequence uint64 `json:"sequence"`
-
-	// ExpiresAt is the Unix timestamp after which this directive should not be
-	// committed.
+	// ExpiresAt is the Unix timestamp after which this directive should not
+	// be committed.
 	ExpiresAt int64 `json:"expiresAt"`
-
 	// CommitURL is an optional commit endpoint hint for HTTP transports.
 	CommitURL *string `json:"commitUrl,omitempty"`
-
-	// Proof is optional server proof or opaque metadata for transport
-	// integrations.
+	// Proof is optional server proof or opaque transport metadata.
 	Proof *string `json:"proof,omitempty"`
 }
 
 // AmountBaseUnits parses Amount as base units.
 func (d MeteringDirective) AmountBaseUnits() (uint64, error) {
-	value, err := strconv.ParseUint(d.Amount, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid metering amount: %s", d.Amount)
-	}
-	return value, nil
+	return parseDecimalU64(d.Amount, "metering amount")
 }
 
 // Settle returns the directive to commit once the stream reports its final
-// usage.
-//
-// The usage must name this delivery and stay within the reserved amount; the
-// result is what a client signs a voucher for, so an endpoint can never raise
-// the charge past the reservation by reporting more usage.
+// usage. The usage must name this delivery and stay within the reserved
+// amount, so an endpoint can never raise the charge past the reservation.
 func (d MeteringDirective) Settle(usage MeteringUsage) (MeteringDirective, error) {
 	if usage.DeliveryID != d.DeliveryID {
 		return MeteringDirective{}, fmt.Errorf(
@@ -735,181 +860,151 @@ func (d MeteringDirective) Settle(usage MeteringUsage) (MeteringDirective, error
 	return settled, nil
 }
 
-// MeteringUsage is the final usage reported by a streaming response.
-//
-// The amount MUST be less than or equal to the amount reserved by the original
-// MeteringDirective.
+// MeteringUsage is the final usage reported by a streaming response; Amount
+// MUST NOT exceed the amount the original directive reserved.
 type MeteringUsage struct {
-	// DeliveryID is the delivery id from the original MeteringDirective.
 	DeliveryID string `json:"deliveryId"`
-
-	// Amount is the final amount owed for this stream in base units.
-	Amount string `json:"amount"`
+	Amount     string `json:"amount"`
 }
 
 // AmountBaseUnits parses Amount as base units.
 func (u MeteringUsage) AmountBaseUnits() (uint64, error) {
-	value, err := strconv.ParseUint(u.Amount, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid metering usage amount: %s", u.Amount)
-	}
-	return value, nil
+	return parseDecimalU64(u.Amount, "metering usage amount")
 }
 
-// MeteredEnvelope is a payload paired with the metering directive required to
+// MeteredEnvelope pairs a payload with the directive required to
 // acknowledge it.
 type MeteredEnvelope[T any] struct {
-	// Payload is the delivered application message being charged for.
-	Payload T `json:"payload"`
-
-	// Metering is the server-issued directive the client commits (by
-	// signing a voucher covering Metering.Amount) after processing Payload.
+	Payload  T                 `json:"payload"`
 	Metering MeteringDirective `json:"metering"`
 }
 
-// CommitPayload is the payload for the commit action.
+// CommitPayload acknowledges a delivery with the voucher that pays for it.
 type CommitPayload struct {
-	// DeliveryID from the original MeteringDirective.
-	DeliveryID string `json:"deliveryId"`
-
-	// Voucher is the signed voucher authorizing the delivery amount.
-	Voucher SignedVoucher `json:"voucher"`
+	DeliveryID string        `json:"deliveryId"`
+	Voucher    SignedVoucher `json:"voucher"`
 }
 
 // CommitReceipt is the result returned after a delivery commit is accepted.
 type CommitReceipt struct {
-	// DeliveryID from the original MeteringDirective.
-	DeliveryID string `json:"deliveryId"`
-
-	// SessionID is the channel/session ID.
-	SessionID string `json:"sessionId"`
-
-	// Amount committed for this delivery in base units.
-	Amount string `json:"amount"`
-
-	// Cumulative is the new settled cumulative watermark in base units.
-	Cumulative string `json:"cumulative"`
-
-	// Status is the commit receipt status.
-	Status CommitStatus `json:"status"`
-}
-
-// TopUpPayload is the payload for the topUp action.
-type TopUpPayload struct {
-	// ChannelID is the on-chain channel address (base58).
-	ChannelID string `json:"channelId"`
-
-	// NewDeposit is the new total deposit amount after the top-up (base
-	// units).
-	NewDeposit string `json:"newDeposit"`
-
-	// Signature is the top-up transaction signature (base58).
-	Signature string `json:"signature"`
-}
-
-// ClosePayload is the payload for the close action.
-type ClosePayload struct {
-	// ChannelID is the on-chain channel address (base58).
-	ChannelID string `json:"channelId"`
-
-	// Voucher is the final signed voucher for any remaining balance owed.
-	Voucher *SignedVoucher `json:"voucher,omitempty"`
+	DeliveryID string       `json:"deliveryId"`
+	SessionID  string       `json:"sessionId"`
+	Amount     string       `json:"amount"`
+	Cumulative string       `json:"cumulative"`
+	Status     CommitStatus `json:"status"`
 }
 
 // ── Vouchers ──
 
-// SignedVoucher is a signed voucher authorizing cumulative payment up to its
-// cumulative amount.
+// VoucherSignatureType is the voucher signature algorithm; the session
+// contract permits Ed25519 only.
+type VoucherSignatureType string
+
+// VoucherSignatureEd25519 is the only accepted signature type.
+const VoucherSignatureEd25519 VoucherSignatureType = "ed25519"
+
+// SignedVoucher authorizes cumulative payment up to Data.CumulativeAmount.
 //
 // Vouchers are cumulative: the server always uses the latest valid voucher it
-// has received. The client MUST increment the cumulative amount with each
-// request.
+// has received. The voucher content travels as "voucher" (mpp-specs e702dd8).
 type SignedVoucher struct {
-	// Data is the voucher content.
-	Data VoucherData `json:"data"`
-
-	// Signature is the Ed25519 signature over the payment-channel Borsh
-	// voucher bytes (base58).
-	Signature string `json:"signature"`
+	Data          VoucherData          `json:"voucher"`
+	Signer        string               `json:"signer"`
+	Signature     string               `json:"signature"`
+	SignatureType VoucherSignatureType `json:"signatureType"`
 }
 
-// VoucherData is the canonical content of a voucher, signed by the client's
-// session key.
-//
-// Serialized as the on-chain VoucherArgs layout before signing:
-// channelId || cumulativeAmount(LE u64) || expiresAt(LE i64).
-type VoucherData struct {
-	// ChannelID is the channel/session ID this voucher is bound to (base58).
-	//
-	// For push sessions: the payment-channel address.
-	// For pull sessions: the SPL token account address.
-	ChannelID string `json:"channelId"`
-
-	// Cumulative is the cumulative amount authorized (base units,
-	// monotonically increasing). The wire field is "cumulativeAmount" with a
-	// "cumulative" decode alias.
-	Cumulative string `json:"cumulativeAmount"`
-
-	// ExpiresAt is the Unix timestamp at which this voucher expires.
-	ExpiresAt int64 `json:"expiresAt"`
-
-	// Nonce is an optional client-side request counter. It is not included in
-	// the on-chain voucher bytes.
-	Nonce *uint64 `json:"nonce,omitempty"`
-}
-
-// voucherDataJSON is the wire shape of VoucherData with the "cumulative" decode
-// alias handled explicitly.
-type voucherDataJSON struct {
-	ChannelID        string  `json:"channelId"`                  // channel/session ID the voucher is bound to (base58)
-	CumulativeAmount *string `json:"cumulativeAmount,omitempty"` // canonical cumulative total authorized (base units)
-	CumulativeAlias  *string `json:"cumulative,omitempty"`       // decode-only alias accepted for cumulativeAmount
-	ExpiresAt        int64   `json:"expiresAt"`                  // voucher expiry, Unix epoch seconds
-	Nonce            *uint64 `json:"nonce,omitempty"`            // optional client request counter; not signed on-chain
-}
-
-// UnmarshalJSON decodes VoucherData, accepting "cumulative" as an alias for
-// "cumulativeAmount".
-func (v *VoucherData) UnmarshalJSON(data []byte) error {
-	var wire voucherDataJSON
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return fmt.Errorf("decode voucher data: %w", err)
+// UnmarshalJSON requires every field and the Ed25519 signature type.
+func (v *SignedVoucher) UnmarshalJSON(data []byte) error {
+	var w struct {
+		Voucher       *VoucherData `json:"voucher"`
+		Signer        *string      `json:"signer"`
+		Signature     *string      `json:"signature"`
+		SignatureType *string      `json:"signatureType"`
 	}
-	*v = VoucherData{
-		ChannelID: wire.ChannelID,
-		ExpiresAt: wire.ExpiresAt,
-		Nonce:     wire.Nonce,
+	if err := decodeJSON(data, &w, false); err != nil {
+		return fmt.Errorf("invalid signed voucher: %w", err)
 	}
-	switch {
-	case wire.CumulativeAmount != nil:
-		v.Cumulative = *wire.CumulativeAmount
-	case wire.CumulativeAlias != nil:
-		v.Cumulative = *wire.CumulativeAlias
-	default:
-		// The cumulative amount is required on the wire, so a voucher without
-		// "cumulativeAmount"/"cumulative" is malformed; reject it here rather
-		// than leave Cumulative empty and fail with a cryptic parse error later
-		// when the voucher is signed or recorded.
-		return fmt.Errorf("voucher data missing cumulativeAmount")
+	if w.Voucher == nil || w.Signer == nil || w.Signature == nil {
+		return fmt.Errorf("invalid signed voucher: missing field voucher, signer or signature")
 	}
+	if w.SignatureType == nil || VoucherSignatureType(*w.SignatureType) != VoucherSignatureEd25519 {
+		return fmt.Errorf("invalid signed voucher: signatureType must be %q", VoucherSignatureEd25519)
+	}
+	*v = SignedVoucher{Data: *w.Voucher, Signer: *w.Signer, Signature: *w.Signature, SignatureType: VoucherSignatureEd25519}
 	return nil
 }
 
-// MessageBytes serializes the voucher to the payment-channels VoucherArgs bytes
-// signed by Ed25519: magic [0x56, 0x01] (2) || channelId(32) ||
-// cumulativeAmount(LE u64) || expiresAt(LE i64), for a total of exactly 50
-// bytes. The magic prefix lives in the signed bytes only; the voucher wire
-// JSON is unchanged.
+// VoucherData is the canonical content of a voucher, signed by the voucher
+// signer as the on-chain VoucherArgs layout.
+type VoucherData struct {
+	ChannelID        string `json:"channelId"`
+	CumulativeAmount string `json:"cumulativeAmount"`
+	// ExpiresAt is the Unix expiry; absent (nil) is never-expires and is
+	// signed as 0.
+	ExpiresAt *int64 `json:"expiresAt,omitempty"`
+}
+
+// UnmarshalJSON requires channelId and a string cumulativeAmount.
+func (v *VoucherData) UnmarshalJSON(data []byte) error {
+	var w struct {
+		ChannelID        *string `json:"channelId"`
+		CumulativeAmount *string `json:"cumulativeAmount"`
+		ExpiresAt        *int64  `json:"expiresAt"`
+	}
+	if err := decodeJSON(data, &w, false); err != nil {
+		return fmt.Errorf("invalid voucher data: %w", err)
+	}
+	if w.ChannelID == nil || w.CumulativeAmount == nil {
+		return fmt.Errorf("invalid voucher data: missing field channelId or cumulativeAmount")
+	}
+	*v = VoucherData{ChannelID: *w.ChannelID, CumulativeAmount: *w.CumulativeAmount, ExpiresAt: w.ExpiresAt}
+	return nil
+}
+
+// ExpiresAtOrZero returns the signed expiry: 0 when absent.
+func (v VoucherData) ExpiresAtOrZero() int64 {
+	if v.ExpiresAt == nil {
+		return 0
+	}
+	return *v.ExpiresAt
+}
+
+// CumulativeBaseUnits parses CumulativeAmount as base units.
+func (v VoucherData) CumulativeBaseUnits() (uint64, error) {
+	return parseDecimalU64(v.CumulativeAmount, "voucher cumulative")
+}
+
+// MessageBytes serializes the voucher to the 50-byte payment-channels
+// VoucherArgs bytes signed by Ed25519: magic [0x56, 0x01] || channelId(32) ||
+// cumulativeAmount (LE u64) || expiresAt (LE i64). An omitted expiresAt is
+// signed as 0, exactly as the wire would encode it.
 func (v VoucherData) MessageBytes() ([]byte, error) {
 	channelID, err := solana.PublicKeyFromBase58(v.ChannelID)
 	if err != nil {
 		return nil, fmt.Errorf("invalid channelId %q: %w", v.ChannelID, err)
 	}
-	cumulative, err := strconv.ParseUint(v.Cumulative, 10, 64)
+	cumulative, err := v.CumulativeBaseUnits()
 	if err != nil {
-		return nil, fmt.Errorf("invalid voucher cumulative")
+		return nil, err
 	}
-	// Delegate to the canonical packer so the 50-byte layout has a single
-	// source of truth.
-	return paymentchannels.VoucherMessageBytes(channelID, cumulative, v.ExpiresAt)
+	return paymentchannels.VoucherMessageBytes(channelID, cumulative, v.ExpiresAtOrZero())
+}
+
+// SignVoucher signs data with signer and returns the wire voucher.
+func SignVoucher(data VoucherData, signer MessageSigner) (SignedVoucher, error) {
+	message, err := data.MessageBytes()
+	if err != nil {
+		return SignedVoucher{}, err
+	}
+	signature, err := signer.Sign(message)
+	if err != nil {
+		return SignedVoucher{}, fmt.Errorf("sign voucher: %w", err)
+	}
+	return SignedVoucher{
+		Data:          data,
+		Signer:        signer.PublicKey().String(),
+		Signature:     signature.String(),
+		SignatureType: VoucherSignatureEd25519,
+	}, nil
 }

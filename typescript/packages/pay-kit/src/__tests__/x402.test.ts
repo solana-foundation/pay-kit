@@ -74,7 +74,11 @@ vi.mock('@x402/svm/upto/facilitator', async importOriginal => {
         UptoSvmScheme: class extends actual.UptoSvmScheme {
             constructor(...args: ConstructorParameters<typeof actual.UptoSvmScheme>) {
                 uptoCtorCalls.push(args);
-                super(...args);
+                // Every signature the facilitator awaits is confirmed: the
+                // pending-deposit tests model an open that landed after a
+                // confirmation timeout.
+                const [signer, ...rest] = args;
+                super({ ...signer, confirmTransaction: async () => undefined } as typeof signer, ...rest);
             }
             settle(...args: Parameters<InstanceType<typeof actual.UptoSvmScheme>['settle']>) {
                 uptoSettleCalls.push(args);
@@ -86,15 +90,18 @@ vi.mock('@x402/svm/upto/facilitator', async importOriginal => {
 
 import {
     address,
+    appendTransactionMessageInstruction,
     compileTransaction,
     createTransactionMessage,
     getBase64EncodedWireTransaction,
+    getU64Encoder,
     pipe,
     setTransactionMessageFeePayer,
     setTransactionMessageLifetimeUsingBlockhash,
     type Blockhash,
     type TransactionVersion,
 } from '@solana/kit';
+import { PAYMENT_CHANNELS_PROGRAM_ID } from '@solana/mpp/server';
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from '@x402/core/http';
 
 import { createX402ExactAdapter } from '../adapters/x402.js';
@@ -642,6 +649,88 @@ describe('x402 upto engine', () => {
             await expect(upto.verifyOpen(request, usd('1.00'))).rejects.toThrow(/unsupported_payload_type/);
         },
     );
+
+    /** A wire transaction whose one payment-channels `open` deposits `deposit` base units. */
+    function openWireTransaction(deposit: bigint): string {
+        // payment-channels `open` data: u8 discriminator, then OpenArgs
+        // (u64 salt, u64 deposit, ...). Only the deposit prefix matters here.
+        const data = new Uint8Array([1, ...getU64Encoder().encode(7n), ...getU64Encoder().encode(deposit)]);
+        const message = pipe(
+            createTransactionMessage({ version: 0 }),
+            m => setTransactionMessageFeePayer(address('11111111111111111111111111111111'), m),
+            m =>
+                setTransactionMessageLifetimeUsingBlockhash(
+                    {
+                        blockhash: 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N' as Blockhash,
+                        lastValidBlockHeight: 1n,
+                    },
+                    m,
+                ),
+            m => appendTransactionMessageInstruction({ data, programAddress: PAYMENT_CHANNELS_PROGRAM_ID }, m),
+        );
+        return getBase64EncodedWireTransaction(compileTransaction(message));
+    }
+
+    /**
+     * A credential replaying `openTransaction` with JSON amounts that claim
+     * `claimed` base units, against an engine whose pending-settlement store
+     * holds a broadcast-but-unconfirmed deposit for every open.
+     */
+    async function pendingOpenReplay(openTransaction: string, claimed: string) {
+        const pendingSignature = '5'.repeat(88);
+        const config = await configure({
+            mpp: { challengeBindingSecret: 'x402-test-secret' },
+            network: 'solana_localnet',
+            x402: {
+                pendingSettlementStore: {
+                    delete: async () => undefined,
+                    get: async (key: string) => (key.startsWith('upto:deposit:') ? pendingSignature : undefined),
+                    set: async () => undefined,
+                },
+            },
+        });
+        const upto = new X402Upto(config);
+        const [accepted] = await upto.accepts(usd('1.00'));
+        const header = encodePaymentSignatureHeader({
+            accepted,
+            payload: {
+                authorizedSigner: config.operator.signer.pubkey,
+                channelId: '11111111111111111111111111111111',
+                deposit: claimed,
+                expiresAt: 4_000_000_000,
+                from: '11111111111111111111111111111111',
+                maxAmount: claimed,
+                nonce: '7',
+                openSlot: '314',
+                openTransaction,
+                validAfter: 0,
+            },
+            x402Version: 2,
+        } as never);
+        return { request: new Request('http://localhost/u', { headers: { 'x-payment': header } }), upto };
+    }
+
+    // A deposit that broadcast but did not confirm leaves a pending entry the
+    // facilitator reconciles before validating anything else. Its key binds
+    // the open's bytes, but payload.deposit/maxAmount and the route ceiling
+    // sit outside them: the same 0.01 open replayed against a 1.00 route must
+    // not be credited a 1.00 ceiling.
+    it('refuses a pending open whose signed deposit is below the route ceiling', async () => {
+        uptoSettleCalls.length = 0;
+        const { request, upto } = await pendingOpenReplay(openWireTransaction(10_000n), '1000000');
+        await expect(upto.verifyOpen(request, usd('1.00'))).rejects.toMatchObject({
+            code: 'invalid_upto_svm_payload_deposit_not_ceiling',
+        });
+        expect(uptoSettleCalls).toHaveLength(0);
+    });
+
+    it('reconciles a pending open whose signed deposit is the route ceiling', async () => {
+        const { request, upto } = await pendingOpenReplay(openWireTransaction(1_000_000n), '1000000');
+        uptoSettleCalls.length = 0;
+        const verified = await upto.verifyOpen(request, usd('1.00'));
+        expect(verified.maxBaseUnits).toBe(1_000_000n);
+        expect(uptoSettleCalls).toHaveLength(1);
+    });
 
     it('rejects a payload without a u64 openSlot before any broadcast', async () => {
         const { request, upto } = await verifyOpenRequestFor('not-a-slot');

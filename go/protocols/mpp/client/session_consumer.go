@@ -80,7 +80,7 @@ func (c *SessionConsumer) CommitDirective(ctx context.Context, directive intents
 	// regressing); record the voucher on a fresh committed receipt.
 	switch receipt.Status {
 	case intents.CommitStatusReplayed:
-		settled, perr := parseCumulative(receipt.Cumulative)
+		settled, perr := intents.ParseBaseUnits(receipt.Cumulative, "replayed receipt cumulative")
 		if perr != nil {
 			return intents.CommitReceipt{}, fmt.Errorf("invalid replayed receipt cumulative: %w", perr)
 		}
@@ -89,7 +89,7 @@ func (c *SessionConsumer) CommitDirective(ctx context.Context, directive intents
 		// session is single-threaded), so a server reporting a higher cumulative
 		// cannot push the watermark past what the client actually signed —
 		// otherwise the next voucher would over-authorize up to the deposit.
-		prepared, perr := parseCumulative(voucher.Data.Cumulative)
+		prepared, perr := voucher.Data.CumulativeBaseUnits()
 		if perr != nil {
 			return intents.CommitReceipt{}, fmt.Errorf("invalid prepared voucher cumulative: %w", perr)
 		}

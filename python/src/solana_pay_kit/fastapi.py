@@ -226,13 +226,25 @@ def RequireSession(  # noqa: N802 - factory reads as a dependency constructor
     headers to be merged onto the response (the same settlement-header echo path
     :func:`RequirePayment` uses) and returns the receipt headers dict, so a
     handler can ``Depends`` on it to attach them to a ``StreamingResponse``.
+
+    A replayed request (a ``use`` under an ``Idempotency-Key`` already
+    charged, a landed ``topUp`` or an ``open`` submitted again) was already
+    served, so the handler does not run: the dependency raises
+    ``HTTPException`` with status 200, the receipt header and the receipt
+    (draft-solana-session-00 §Concurrency and Idempotency). :func:`install`
+    renders it with the receipt as the body; bare FastAPI wraps it in
+    ``{"detail": ...}``.
     """
     from solana_pay_kit.protocols.mpp.core.headers import AUTHORIZATION_HEADER
 
     async def dependency(request: Request) -> dict[str, str]:
         auth = request.headers.get(AUTHORIZATION_HEADER)
-        result = await session.handle(auth, challenge_options)
-        if not result.ok:
+        result = await session.handle(
+            auth,
+            challenge_options,
+            idempotency_key=request.headers.get("Idempotency-Key", ""),
+        )
+        if not result.ok or result.replayed:
             raise HTTPException(result.status, detail=result.body, headers=result.headers)
         setattr(request.state, _SETTLEMENT_STATE_ATTR, dict(result.headers))
         return result.headers

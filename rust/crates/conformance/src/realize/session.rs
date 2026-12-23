@@ -787,6 +787,8 @@ pub struct OpenBuild {
     pub budget: Option<(u32, u64)>,
     /// Sign the bearer proof (operator mode) for this challenge id.
     pub proof_for: Option<&'static str>,
+    /// The key that funds the deposit and signs as the channel payer.
+    pub payer_seed: [u8; 32],
 }
 
 impl Default for OpenBuild {
@@ -799,6 +801,7 @@ impl Default for OpenBuild {
             idle_timeout_seconds: None,
             budget: Some((200_000, 1)),
             proof_for: None,
+            payer_seed: keys::CLIENT_SEED,
         }
     }
 }
@@ -823,11 +826,11 @@ pub async fn build_open(server: &Server, build: &OpenBuild) -> Result<Value, Str
 }
 
 async fn open_for_request(request: &SessionRequest, build: &OpenBuild) -> Result<Value, String> {
-    let payer = MemorySigner::from_bytes(&keys::keypair_bytes(keys::CLIENT_SEED))
+    let payer = MemorySigner::from_bytes(&keys::keypair_bytes(build.payer_seed))
         .map_err(|e| e.to_string())?;
     let voucher_seed = match build.authorized {
         Authorized::SessionKey => SESSION_SIGNER_SEED,
-        Authorized::Payer => keys::CLIENT_SEED,
+        Authorized::Payer => build.payer_seed,
     };
     let session =
         MemorySigner::from_bytes(&keys::keypair_bytes(voucher_seed)).map_err(|e| e.to_string())?;
@@ -868,7 +871,7 @@ async fn open_for_request(request: &SessionRequest, build: &OpenBuild) -> Result
                 .ok_or("operator challenge without operator")?;
             let open = derive_payment_channel_open(DerivePaymentChannelOpenParams {
                 request,
-                payer: client(),
+                payer: key(build.payer_seed),
                 authorized_signer: Pubkey::from_str(operator_key).map_err(|e| e.to_string())?,
                 authorization: &authorization,
                 options: open_options.clone(),
@@ -878,7 +881,7 @@ async fn open_for_request(request: &SessionRequest, build: &OpenBuild) -> Result
                 SessionAuthentication::sign(
                     challenge_id,
                     &open.channel_id.to_string(),
-                    &keys::signing_key(keys::CLIENT_SEED),
+                    &keys::signing_key(build.payer_seed),
                 )
                 .map_err(|e| e.to_string())?,
             )
@@ -1506,6 +1509,8 @@ pub fn code_for(message: &str) -> Option<RejectCode> {
         || has("only valid for operator-signed")
     {
         AuthenticationInvalid
+    } else if has("payer must differ from the sponsored fee payer") {
+        FeePayerNotAuthority
     } else if has("fee payer does not match") || has("fee payer must be") {
         FeePayerMismatch
     } else if has("does not match the derived channel pda")

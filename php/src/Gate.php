@@ -77,9 +77,8 @@ final readonly class Gate
                 . '(stock x402 facilitators settle to a single address)',
             );
         }
-        // If no explicit accept, the resolver strips X402 silently when
-        // fees are present. Mirror that here by leaving $accept null;
-        // Adapter.detect() honors the fee-presence check.
+        // With an inherited accept, $accept stays null and accepts() drops
+        // X402 for a fee-bearing gate, so the config list is still honoured.
 
         $this->fees   = $fees;
         $this->accept = $accept;
@@ -125,6 +124,15 @@ final readonly class Gate
     public function hasFees(): bool
     {
         return count($this->fees) > 0;
+    }
+
+    /** Whether this gate admits `$p`; a null `accept` defers to `$config` when given. */
+    public function accepts(Protocol $p, ?Config $config = null): bool
+    {
+        if ($p === Protocol::X402 && $this->hasFees()) {
+            return false;
+        }
+        return in_array($p, $this->accept ?? $config?->accept ?? Protocol::cases(), true);
     }
 
     private static function buildFee(int|string $recipient, Price $price, string $kind, Price $amount): Fee

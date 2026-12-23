@@ -163,7 +163,11 @@ export function assertX402AcceptedMatchesRoute(accepted: unknown, requirements: 
  *
  * @throws {InvalidProofError} when the transaction cannot be decoded or references the fee payer.
  */
-export function assertX402FeePayerIsolated(transaction: unknown, feePayer: string): void {
+export function assertX402FeePayerIsolated(
+    transaction: unknown,
+    feePayer: string,
+    requirements?: X402ExactRouteRequirements,
+): void {
     let staticAccounts: readonly string[];
     let instructions: readonly ReferencedAccounts[];
     try {
@@ -179,6 +183,9 @@ export function assertX402FeePayerIsolated(transaction: unknown, feePayer: strin
     const feePayerIndex = staticAccounts.indexOf(feePayer);
     if (feePayerIndex === -1) return;
     for (const [position, instruction] of instructions.entries()) {
+        // The facilitator checks ATA derivation, the sponsor's rent policy and
+        // duplicate creations after this route-bound exception (§5.4).
+        if (requirements && isMarkedAtaCreation(instruction, staticAccounts, feePayer, requirements)) continue;
         if (instruction.program === feePayerIndex || instruction.accounts.includes(feePayerIndex)) {
             throw new InvalidProofError(
                 X402_FEE_PAYER_IN_INSTRUCTION_ACCOUNTS,
@@ -191,7 +198,38 @@ export function assertX402FeePayerIsolated(transaction: unknown, feePayer: strin
 /** The account indices one compiled instruction references. */
 interface ReferencedAccounts {
     readonly accounts: readonly number[];
+    readonly data: ArrayLike<number>;
     readonly program: number;
+}
+
+function isMarkedAtaCreation(
+    instruction: ReferencedAccounts,
+    keys: readonly string[],
+    payer: string,
+    requirements: X402ExactRouteRequirements,
+): boolean {
+    if (keys[instruction.program] !== 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL') return false;
+    if (instruction.data.length !== 1 || instruction.data[0] !== 1 || instruction.accounts.length !== 6) return false;
+    const accounts = instruction.accounts.map(index => keys[index]);
+    if (
+        accounts[0] !== payer ||
+        accounts[3] !== requirements.asset ||
+        accounts[4] !== '11111111111111111111111111111111'
+    )
+        return false;
+    if (
+        accounts[5] !== 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA' &&
+        accounts[5] !== 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'
+    )
+        return false;
+    const splits = requirements.extra?.splits;
+    if (splits !== undefined && (!Array.isArray(splits) || splits.length > 8)) return false;
+    const markedPrimary = requirements.extra?.ataCreationRequired === true && accounts[2] === requirements.payTo;
+    const markedSplit =
+        Array.isArray(splits) &&
+        splits.some(split => isRecord(split) && split.ataCreationRequired === true && split.payTo === accounts[2]);
+    if (!markedPrimary && !markedSplit) return false;
+    return instruction.accounts.every((index, position) => keys[index] !== payer || position === 0 || position === 2);
 }
 
 /** Per-instruction account indices of a legacy, v0 or v1 compiled message. */
@@ -199,11 +237,13 @@ function referencedAccounts(message: CompiledTransactionMessage): ReferencedAcco
     if (message.version === 1) {
         return message.instructionHeaders.map((header, index) => ({
             accounts: message.instructionPayloads[index]?.instructionAccountIndices ?? [],
+            data: message.instructionPayloads[index]?.instructionData ?? new Uint8Array(),
             program: header.programAccountIndex,
         }));
     }
     return message.instructions.map(instruction => ({
         accounts: instruction.accountIndices ?? [],
+        data: instruction.data ?? new Uint8Array(),
         program: instruction.programAddressIndex,
     }));
 }
@@ -250,7 +290,7 @@ export function verifyX402ExactCredential(
     const feePayer = requirements.extra?.feePayer;
     if (typeof feePayer !== 'string') return;
     const transaction = isRecord(credential.payload) ? credential.payload.transaction : undefined;
-    assertX402FeePayerIsolated(transaction, feePayer);
+    assertX402FeePayerIsolated(transaction, feePayer, requirements);
 }
 
 /**
@@ -285,6 +325,6 @@ export function bindX402ExactCredential(
     assertX402V1EnvelopeMatchesRoute(credential, requirements);
     const payload = isRecord(credential.payload) ? credential.payload : {};
     const feePayer = requirements.extra?.feePayer;
-    if (typeof feePayer === 'string') assertX402FeePayerIsolated(payload.transaction, feePayer);
+    if (typeof feePayer === 'string') assertX402FeePayerIsolated(payload.transaction, feePayer, requirements);
     return { accepted: { ...requirements }, payload, x402Version: 2 };
 }

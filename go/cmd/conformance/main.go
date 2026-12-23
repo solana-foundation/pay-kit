@@ -21,7 +21,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -38,11 +37,12 @@ import (
 
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
-	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/client"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/server"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/wire"
+	x402 "github.com/solana-foundation/pay-kit/go/protocols/x402"
 )
 
 const (
@@ -73,6 +73,26 @@ type Vector struct {
 	// Expect is the expected-outcome JSON asserted by the harness driver;
 	// it is opaque to this runner and passed through unread.
 	Expect json.RawMessage `json:"expect"`
+	// RawInput is the input object as received, for intents whose inputs
+	// are read by their own runner (x402-batch-settlement, x402-upto).
+	RawInput json.RawMessage `json:"-"`
+}
+
+// decodeVector decodes one vector, keeping its raw input alongside the
+// typed one.
+func decodeVector(data []byte) (Vector, error) {
+	var vector Vector
+	if err := json.Unmarshal(data, &vector); err != nil {
+		return vector, err
+	}
+	var raw struct {
+		Input json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return vector, err
+	}
+	vector.RawInput = raw.Input
+	return vector, nil
 }
 
 // SessionVoucherVerify is one voucher checked against a fresh channel whose
@@ -115,17 +135,36 @@ type VectorInput struct {
 	// preimage in canonical-bytes mode; nil otherwise.
 	VoucherPreimage *VoucherPreimage `json:"voucherPreimage"`
 	// SessionAuthenticationMessage and SessionWire drive the session wire
-	// vectors (production authentication-message bytes and wire-shape
-	// round-trips). The Go session layer has not migrated to the final wire
-	// contract yet, so these are declared only to be skipped explicitly
-	// (unsupported-mode) instead of failing on empty exactBytes. Tracked
-	// follow-up: implement once go/protocols/mpp/intents/session.go is on
-	// the final shapes.
+	// vectors: the production authentication-message bytes and the wire
+	// shape round-trips (session.go).
 	SessionAuthenticationMessage json.RawMessage `json:"sessionAuthenticationMessage"`
 	// SessionVoucherVerify drives the production voucher verifier against a
 	// fresh channel at a pinned clock (verify-transaction, session intent).
 	SessionVoucherVerify *SessionVoucherVerify `json:"sessionVoucherVerify"`
 	SessionWire          json.RawMessage       `json:"sessionWire"`
+	// ChargeWire is a charge request round-tripped through the SDK's
+	// request and methodDetails types in canonical-bytes mode.
+	ChargeWire *WireValue `json:"chargeWire"`
+	// X402Wire is one x402 accepts[] entry round-tripped through the SDK's
+	// offer type in canonical-bytes mode.
+	X402Wire *WireValue `json:"x402Wire"`
+	// SignerMaxTransactionVersion is the highest message version the
+	// signer can sign, handed to the builders unchanged; absent means the
+	// SDK default (every version it builds).
+	SignerMaxTransactionVersion *paycore.TxVersion `json:"signerMaxTransactionVersion"`
+	// SessionServerVerify drives the session server over stored channel
+	// state; SessionOpenVerify the open transaction checks alone;
+	// SessionOpenBuild the client's open builder (session_server.go,
+	// session_build.go).
+	SessionServerVerify json.RawMessage `json:"sessionServerVerify"`
+	SessionOpenVerify   json.RawMessage `json:"sessionOpenVerify"`
+	SessionOpenBuild    json.RawMessage `json:"sessionOpenBuild"`
+	// SessionServerFeePayerSecretKey and SessionServerOperatorSecretKey are
+	// the server's fee payer and operator keys (64-byte secret keys);
+	// SessionSignerSecretKey is the client's voucher signer key.
+	SessionServerFeePayerSecretKey []byte `json:"sessionServerFeePayerSecretKey"`
+	SessionServerOperatorSecretKey []byte `json:"sessionServerOperatorSecretKey"`
+	SessionSignerSecretKey         []byte `json:"sessionSignerSecretKey"`
 
 	// x402-exact inputs.
 	X402Offer json.RawMessage `json:"x402Offer"`
@@ -168,6 +207,20 @@ type VectorInput struct {
 	// X402ServerRequiresPaymentIdentifier makes verify reject envelopes
 	// whose echoed extensions carry no valid payment-identifier id.
 	X402ServerRequiresPaymentIdentifier bool `json:"x402ServerRequiresPaymentIdentifier"`
+	// X402ServerTransactionVersions are the sponsor's accepted message
+	// versions (route configuration); nil is absent.
+	X402ServerTransactionVersions *[]paycore.TxVersion `json:"x402ServerTransactionVersions"`
+	// X402ServerSplits and X402ServerAtaCreationRequired are the route's
+	// extra.splits and extra.ataCreationRequired, passed through raw.
+	X402ServerSplits              json.RawMessage `json:"x402ServerSplits"`
+	X402ServerAtaCreationRequired json.RawMessage `json:"x402ServerAtaCreationRequired"`
+	// X402ServerMaxSplits and X402ServerAtaCreationSponsored are the
+	// sponsor's split commitments (absent: none).
+	X402ServerMaxSplits            uint8 `json:"x402ServerMaxSplits"`
+	X402ServerAtaCreationSponsored bool  `json:"x402ServerAtaCreationSponsored"`
+
+	// subscription inputs (subscription.go).
+	subscriptionInput
 }
 
 // buildKnobs are the vector-only build options carried next to the charge
@@ -176,6 +229,11 @@ type VectorInput struct {
 type buildKnobs struct {
 	ComputeUnitLimit *uint32 `json:"computeUnitLimit"`
 	ComputeUnitPrice *string `json:"computeUnitPrice"`
+}
+
+// WireValue wraps the raw JSON value a wire round-trip vector carries.
+type WireValue struct {
+	Value json.RawMessage `json:"value"`
 }
 
 // EncodeBase64URL holds the raw bytes (hex or UTF-8) to base64url-encode.
@@ -318,6 +376,13 @@ type RunnerResult struct {
 	// X402PaymentHeader is the built base64 payment header on an accepted
 	// x402 build, judged the same way.
 	X402PaymentHeader string `json:"x402PaymentHeader,omitempty"`
+	// SessionVoucher is the persisted operator voucher of an accepted
+	// session use (session_server.go).
+	SessionVoucher *SessionVoucherResult `json:"sessionVoucher,omitempty"`
+	// SessionCredential is the built session open action as JSON text on an
+	// accepted session client build; pkc checks it against the Rust kit's
+	// session server and its own build.
+	SessionCredential string `json:"sessionCredential,omitempty"`
 }
 
 // rejectPattern pairs a compiled regex with the normalized RejectCode it
@@ -341,7 +406,7 @@ var rejectPatterns = []rejectPattern{
 	{regexp.MustCompile(`(?i)fee payer (token account )?cannot fund`), "fee-payer-is-funds-source"},
 	{regexp.MustCompile(`(?i)primary amount is zero after splits|split amounts exceed`), "splits-exceed-amount"},
 	{regexp.MustCompile(`(?i)splits exceed maximum`), "too-many-splits"},
-	{regexp.MustCompile(`(?i)ata creation owner is not authorized|unsupported compute budget|unexpected_signer|x402: unexpected instruction`), "unexpected-instruction"},
+	{regexp.MustCompile(`(?i)ata creation owner is not authorized|unsupported compute budget|unexpected_signer|x402: unexpected instruction|must not contain computebudget instructions`), "unexpected-instruction"},
 	{regexp.MustCompile(`(?i)atacreationrequired requires|unsupported challenge network|invalid amount|requires feepayerkey|invalid payment requirement: missing`), "invalid-challenge"},
 	{regexp.MustCompile(`(?i)ata creation|ata payer|transaction fee payer (must be|mismatch)|memo cannot exceed|is not a computebudget|exactly one memo`), "invalid-payload"},
 	{regexp.MustCompile(`(?i)compute unit price .* exceeds (maximum|cap)`), "compute-price-over-cap"},
@@ -430,7 +495,7 @@ func main() {
 
 // claimedIntents are the intents this runner implements; pkc checks them against
 // harness/expectations/go.toml.
-var claimedIntents = []string{"charge", "x402-exact", "session"}
+var claimedIntents = []string{"charge", "x402-exact", "session", "subscription", batchIntent, "x402-upto"}
 
 // serve speaks testee ABI v2 (harness/README.md): newline JSON
 // {id, op, input} in, {id, ok, result | error} out, one long-lived process.
@@ -462,8 +527,8 @@ func serve(in io.Reader, out io.Writer) error {
 				"abi": 2, "language": "go", "intents": claimedIntents, "honoursClock": true,
 			}}
 		case "build", "verify", "canonical-bytes":
-			var vector Vector
-			if err := json.Unmarshal(request.Input, &vector); err != nil {
+			vector, err := decodeVector(request.Input)
+			if err != nil {
 				response = map[string]any{"id": request.ID, "ok": false, "error": "bad-request", "detail": err.Error()}
 				break
 			}
@@ -487,8 +552,8 @@ func run() error {
 	if trimmed == "" {
 		return fmt.Errorf("go conformance runner received empty stdin")
 	}
-	var vector Vector
-	if err := json.Unmarshal([]byte(trimmed), &vector); err != nil {
+	vector, err := decodeVector([]byte(trimmed))
+	if err != nil {
 		return err
 	}
 
@@ -502,35 +567,23 @@ func run() error {
 }
 
 func runVector(vector Vector) RunnerResult {
+	if vector.Intent == batchIntent {
+		return runBatch(vector.ID, vector.Mode, vector.RawInput)
+	}
 	if vector.Intent == "x402-exact" {
 		return runX402(vector)
 	}
-	if vector.Intent == "session" && vector.Mode == "verify-transaction" {
-		if vector.Input.SessionVoucherVerify == nil {
-			return RunnerResult{ID: vector.ID, Outcome: "unsupported-mode", Error: "unsupported-mode: session verify input"}
-		}
-		result, err := runSessionVoucherVerify(vector)
-		if err != nil {
-			return rejected(vector.ID, err)
-		}
-		return result
+	if vector.Intent == "subscription" {
+		return runSubscription(vector)
 	}
-	if vector.Intent == "session" && vector.Mode == "build-transaction" {
-		return RunnerResult{ID: vector.ID, Outcome: "unsupported-mode", Error: "unsupported-mode: no session client open builder path (input.sessionOpenBuild)"}
+	if vector.Intent == "x402-upto" {
+		return runX402Upto(vector)
+	}
+	if result, ok := runSession(vector); ok {
+		return result
 	}
 	switch vector.Mode {
 	case "canonical-bytes":
-		if vector.Input.SessionAuthenticationMessage != nil || vector.Input.SessionWire != nil {
-			// The Go session wire types have not migrated to the final
-			// contract, so a round-trip through them would assert the
-			// superseded draft. Skip loudly instead of failing on empty
-			// exactBytes.
-			return RunnerResult{
-				ID:      vector.ID,
-				Outcome: "unsupported-mode",
-				Error:   "unsupported-mode: Go session wire types are on the superseded draft, not mpp-specs e702dd8: intents.OpenPayload carries recentSlot instead of openSlot and SignedVoucher nests the voucher under data instead of voucher (go/protocols/mpp/intents/session.go)",
-			}
-		}
 		eb, err := runCanonicalBytes(vector)
 		if err != nil {
 			return rejected(vector.ID, err)
@@ -568,50 +621,6 @@ func runVector(vector Vector) RunnerResult {
 	}
 }
 
-// runSessionVoucherVerify signs one voucher with the vector key and drives
-// the production verifier against a fresh channel at the pinned clock.
-func runSessionVoucherVerify(vector Vector) (RunnerResult, error) {
-	in := vector.Input.SessionVoucherVerify
-	if len(vector.Input.SignerSecretKey) != ed25519.PrivateKeySize {
-		return RunnerResult{}, fmt.Errorf("signerSecretKey must be %d bytes", ed25519.PrivateKeySize)
-	}
-	key := ed25519.PrivateKey(vector.Input.SignerSecretKey)
-	signer := solana.PublicKeyFromBytes(key.Public().(ed25519.PublicKey)).String()
-	deposit, err := strconv.ParseUint(in.Deposit, 10, 64)
-	if err != nil {
-		return RunnerResult{}, fmt.Errorf("invalid deposit: %w", err)
-	}
-	data := intents.VoucherData{ChannelID: in.ChannelID, Cumulative: in.CumulativeAmount, ExpiresAt: in.ExpiresAt}
-	message, err := data.MessageBytes()
-	if err != nil {
-		return RunnerResult{}, err
-	}
-	signed := intents.SignedVoucher{Data: data, Signature: solana.SignatureFromBytes(ed25519.Sign(key, message)).String()}
-	now := in.NowSeconds
-	result := server.VerifyVoucherForChannel(server.VerifyVoucherArgs{
-		State:                   server.ChannelState{ChannelID: in.ChannelID, AuthorizedSigner: signer, Deposit: deposit},
-		Signed:                  signed,
-		Deposit:                 deposit,
-		SettlementWindowSeconds: in.SettlementWindowSeconds,
-		NowSeconds:              &now,
-	})
-	switch result.Status {
-	case server.VoucherVerifyAccepted:
-		return RunnerResult{ID: vector.ID, Outcome: "accept"}, nil
-	case server.VoucherVerifyRejected:
-		out := RunnerResult{ID: vector.ID, Outcome: "reject", Error: fmt.Sprintf("%s: %s", result.Reason, result.Detail)}
-		switch result.Reason {
-		case server.VoucherRejectExpired:
-			out.RejectCode = "voucher-expired"
-		case server.VoucherRejectExpiryTooSoon:
-			out.RejectCode = "voucher-expires-before-settlement"
-		}
-		return out, nil
-	default:
-		return RunnerResult{ID: vector.ID, Outcome: "reject", Error: "unexpected replay"}, nil
-	}
-}
-
 func rejected(id string, err error) RunnerResult {
 	msg := err.Error()
 	return RunnerResult{ID: id, Outcome: "reject", Error: msg, RejectCode: rejectCodeOf(err)}
@@ -621,11 +630,67 @@ func rejected(id string, err error) RunnerResult {
 // client refuses is paycore code "invalid-challenge"), then falls back to
 // the message classifier.
 func rejectCodeOf(err error) string {
+	var verifyErr *x402.VerifyError
+	if errors.As(err, &verifyErr) {
+		if code := classifyX402Reason(verifyErr.Code); code != "" {
+			return code
+		}
+	}
 	var sdkErr *paycore.Error
-	if errors.As(err, &sdkErr) && sdkErr.Code == "invalid-challenge" {
-		return "invalid-challenge"
+	if errors.As(err, &sdkErr) {
+		switch sdkErr.Code {
+		case "invalid-challenge":
+			return "invalid-challenge"
+		case paycore.ErrCodeUnsupportedTxVersion:
+			return "unsupported-version"
+		}
 	}
 	return classifyReject(err.Error())
+}
+
+// x402ReasonCodes maps the x402 exact verifier's canonical reasons
+// (scheme_exact_svm.md) onto the shared RejectCode vocabulary, in the order
+// rust/crates/conformance/src/classify.rs applies them: every reason
+// contains "payload", so the specific ones must win over invalid-payload.
+var x402ReasonCodes = []struct {
+	fragment string
+	code     string
+}{
+	{"invalid_exact_svm_splits_invalid", "invalid-challenge"},
+	{"split_remainder_not_positive", "splits-exceed-amount"},
+	{"split_count_exceeded", "too-many-splits"},
+	{"split_leg_unmatched", "no-matching-transfer"},
+	{"split_unexpected_transfer", "unexpected-instruction"},
+	{"split_ata_creation_not_authorized", "unexpected-instruction"},
+	{"split_authority_mismatch", "mixed-funding-authority"},
+	{"unsupported_transaction_version", "unsupported-version"},
+	{"compute_price_instruction_too_high", "compute-price-over-cap"},
+	{"compute_limit_instruction_too_high", "compute-limit-over-cap"},
+	{"unexpected_signer", "unexpected-instruction"},
+	{"fee_payer_transferring_funds", "fee-payer-not-authority"},
+	{"fee_payer_included_in_instruction_accounts", "fee-payer-not-authority"},
+	{"_amount_mismatch", "amount-mismatch"},
+	{"_decimals_mismatch", "decimals-mismatch"},
+	{"_recipient_mismatch", "no-matching-transfer"},
+	{"_mint_mismatch", "no-matching-transfer"},
+	{"no_transfer_instruction", "no-matching-transfer"},
+	{"multiple_matching_transfers", "unexpected-instruction"},
+	{"invalid_lighthouse_instruction", "unexpected-instruction"},
+	{"instructions_length", "unexpected-instruction"},
+	{"_unknown_", "unexpected-instruction"},
+	{"invalid_exact_svm_payload", "invalid-payload"},
+}
+
+// classifyX402Reason maps a canonical x402 reason; "" for the envelope
+// reasons (version_mismatch, charge_request_mismatch, ...) whose message
+// the generic classifier reads.
+func classifyX402Reason(reason string) string {
+	for _, entry := range x402ReasonCodes {
+		if strings.Contains(reason, entry.fragment) {
+			return entry.code
+		}
+	}
+	return ""
 }
 
 // sdkRPC returns the SDK RPC client for the driver's fixture JSON-RPC.
@@ -685,7 +750,7 @@ func buildTransaction(vector Vector) (string, error) {
 		return "", err
 	}
 
-	options := client.BuildOptions{ExternalID: request.ExternalID}
+	options := client.BuildOptions{ExternalID: request.ExternalID, MaxTransactionVersion: in.SignerMaxTransactionVersion}
 	if knobs.ComputeUnitLimit != nil {
 		options.ComputeUnitLimit = *knobs.ComputeUnitLimit
 	}
@@ -730,6 +795,29 @@ func verifyTransaction(vector Vector, transactionBase64 string) error {
 func runCanonicalBytes(vector Vector) (*ExactBytes, error) {
 	eb := &ExactBytes{}
 	in := vector.Input
+	if in.ChargeWire != nil {
+		// The charge request through the SDK's own types (ChargeRequest,
+		// then its methodDetails as paycore.MethodDetails), re-encoded.
+		request, details, err := decodeRequest(in.ChargeWire.Value)
+		if err != nil {
+			return nil, err
+		}
+		if request.MethodDetails != nil {
+			request.MethodDetails = details
+		}
+		if err := canonicalInto(eb, request); err != nil {
+			return nil, err
+		}
+	}
+	if in.X402Wire != nil {
+		offer, err := x402OfferRoundTrip(in.X402Wire.Value)
+		if err != nil {
+			return nil, err
+		}
+		if err := canonicalInto(eb, offer); err != nil {
+			return nil, err
+		}
+	}
 	if len(in.Value) > 0 {
 		decoder := json.NewDecoder(strings.NewReader(string(in.Value)))
 		decoder.UseNumber()
@@ -800,16 +888,32 @@ func runCanonicalBytes(vector Vector) (*ExactBytes, error) {
 	return eb, nil
 }
 
+// canonicalInto writes the canonical JSON of value and its base64url.
+func canonicalInto(eb *ExactBytes, value any) error {
+	canonical, err := wire.NewBase64URLJSONValue(value)
+	if err != nil {
+		return err
+	}
+	decoded, err := wire.Base64URLDecode(canonical.Raw())
+	if err != nil {
+		return err
+	}
+	eb.CanonicalJSON = string(decoded)
+	eb.Base64URL = canonical.Raw()
+	return nil
+}
+
 // shapeFromTransaction decodes a base64 wire transaction into the semantic
 // shape the conformance driver asserts against: fee payer is account[0], SPL
 // transfers come from transferChecked (discriminator 12), SOL transfers from
 // the System Program transfer (discriminator 2), memos from the Memo Program,
 // and compute caps from the ComputeBudget program.
 func shapeFromTransaction(transactionBase64 string) (*TransactionShape, error) {
-	tx, err := solanatx.DecodeTransactionBase64(transactionBase64)
+	decoded, err := txv1.DecodeBase64(transactionBase64)
 	if err != nil {
 		return nil, err
 	}
+	tx := decoded.SolanaView()
 	keys := tx.Message.AccountKeys
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("transaction has no account keys")
@@ -820,6 +924,10 @@ func shapeFromTransaction(transactionBase64 string) (*TransactionShape, error) {
 		ForbiddenPrograms: []string{},
 		Transfers:         []Transfer{},
 		Memo:              []string{},
+	}
+	// Version 1 carries its compute budget in the message header.
+	if limit := decoded.Message.Config.ComputeUnitLimit; limit != nil {
+		shape.MaxComputeUnitLimit = limit
 	}
 
 	for _, ix := range tx.Message.Instructions {

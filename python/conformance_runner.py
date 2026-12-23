@@ -36,6 +36,7 @@ from solders.keypair import Keypair
 
 import conformance_batch
 import conformance_subscription
+from solana_pay_kit._paycore.channel_hooks import ChannelHooks
 from solana_pay_kit._paycore.errors import InvalidChallengeError
 from solana_pay_kit._paycore.rpc import SolanaRpc
 from solana_pay_kit._paycore.solana import (
@@ -522,7 +523,7 @@ def _x402_route_offer(inp: dict[str, Any]) -> X402AcceptsEntry:
     fee_payer = inp.get("x402ServerFeePayer")
     if not fee_payer:
         raise ValueError("x402 verify vector is missing input.x402ServerFeePayer")
-    extra: dict[str, Any] = {"feePayer": fee_payer}
+    extra: dict[str, Any] = {"feePayer": fee_payer, **inp.get("x402ServerExtra", {})}
     # The route's extra.memo, which the verifier must enforce (§3.1).
     if inp.get("x402ServerMemo"):
         extra["memo"] = inp["x402ServerMemo"]
@@ -530,6 +531,12 @@ def _x402_route_offer(inp: dict[str, Any]) -> X402AcceptsEntry:
     # offer (§1.5); absent accepts version 0 only.
     if inp.get("x402ServerTransactionVersions") is not None:
         extra["transactionVersions"] = inp["x402ServerTransactionVersions"]
+    if "x402ServerTokenProgram" in inp:
+        extra["tokenProgram"] = inp["x402ServerTokenProgram"]
+    if "x402ServerSplits" in inp:
+        extra["splits"] = inp["x402ServerSplits"]
+    if "x402ServerAtaCreationRequired" in inp:
+        extra["ataCreationRequired"] = inp["x402ServerAtaCreationRequired"]
     return {
         "scheme": EXACT_SCHEME,
         "network": _caip2_for_selection(inp["x402ServerNetwork"]),
@@ -563,6 +570,8 @@ async def _x402_verify(vector: dict[str, Any]) -> dict[str, Any]:
         offer,
         fee_payer,
         require_payment_identifier=bool(inp.get("x402ServerRequiresPaymentIdentifier")),
+        max_splits=inp.get("x402ServerMaxSplits", 0),
+        ata_creation_sponsored=inp.get("x402ServerAtaCreationSponsored", False),
     )
     return _decode_envelope_shape(header)
 
@@ -679,6 +688,14 @@ def _session_server(
         optional["idle_timeout_seconds"] = _u64(server["idleTimeoutSeconds"], "idleTimeoutSeconds")
     if server.get("voucherSigner") is not None:
         optional["voucher_signer"] = server["voucherSigner"]
+    # V2 (hooked) channels: the program, ABI version and hook policy are
+    # explicit configuration, the hooks parsed by the SDK's own wire type.
+    if server.get("channelProgram") is not None:
+        optional["channel_program"] = server["channelProgram"]
+    if server.get("channelVersion") is not None:
+        optional["channel_version"] = server["channelVersion"]
+    if server.get("channelHooks") is not None:
+        optional["channel_hooks"] = ChannelHooks.from_dict(server["channelHooks"])
     config = SessionConfig(
         operator=server["operator"],
         recipient=server["recipient"],
@@ -894,6 +911,7 @@ _SESSION_REJECT_PATTERNS: list[tuple[str, str]] = [
         r"authentication|does not authenticate|only valid for (an )?operator-signed|only valid for a client-signed",
         "authentication-invalid",
     ),
+    (r"payer must differ from the sponsored fee payer", "fee-payer-not-authority"),
     (r"fee payer does not match|fee payer must be", "fee-payer-mismatch"),
     (
         r"does not match (the )?derived channel pda|action channelid .*does not match|"
@@ -1042,6 +1060,12 @@ _VERSION_PATTERN = (
 )
 
 _REJECT_PATTERNS: list[tuple[str, str]] = [
+    (r"invalid_exact_svm_splits_invalid", "invalid-challenge"),
+    (r"split_remainder_not_positive", "splits-exceed-amount"),
+    (r"split_count_exceeded", "too-many-splits"),
+    (r"split_leg_unmatched", "no-matching-transfer"),
+    (r"split_unexpected_transfer|split_ata_creation_not_authorized", "unexpected-instruction"),
+    (r"split_authority_mismatch", "mixed-funding-authority"),
     (_VERSION_PATTERN, "unsupported-version"),
     (r"signature slots do not match|invalid client transaction signature", "invalid-payload"),
     (r"^(?!.*invalid_exact_svm).*must not contain computebudget instructions", "unexpected-instruction"),
@@ -1082,7 +1106,10 @@ _REJECT_PATTERNS: list[tuple[str, str]] = [
         r"fee_payer_transferring_funds|fee_payer_(in|included_in)_instruction_accounts",
         "fee-payer-not-authority",
     ),
-    (r"unknown_(fourth|fifth|sixth|seventh|optional)_instruction|instructions_length", "unexpected-instruction"),
+    (
+        r"unknown_(fourth|fifth|sixth|seventh|optional)_instruction|instructions_length|invalid_lighthouse_instruction",
+        "unexpected-instruction",
+    ),
     (r"no_transfer_instruction|recipient_mismatch|mint_mismatch", "no-matching-transfer"),
     (r"_amount_mismatch", "amount-mismatch"),
     (r"no memo instruction found|memo_mismatch|memo_count", "invalid-payload"),
@@ -1118,6 +1145,8 @@ def _classify_reject(exc: Exception) -> str | None:
         return "unsupported-version"
     # A client refusing a challenge that violates the method spec (decimals
     # missing for a mint, a token program that cannot be read from the mint).
+    if "split_remainder_not_positive" in str(exc):
+        return "splits-exceed-amount"
     if isinstance(exc, InvalidChallengeError):
         return "invalid-challenge"
     message = str(exc)

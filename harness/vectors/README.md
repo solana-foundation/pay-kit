@@ -188,6 +188,19 @@ charge request's `methodDetails.recentBlockhash`.
 | `charge-verify-mutations.json` | verify: wrong amount / recipient / mint, duplicate split legs and memos (SOL and SPL) |
 | `session-*.json` | voucher preimage, session wire round trips, voucher expiry |
 | `x402-build.json`, `x402-v1-build.json`, `x402-extensions.json` | x402 client envelopes, v1 and v2, extension echo |
+| `x402-splits.json` | exact split builds and verifies: canonical amounts, recipient binding, labels, sponsored ATA creation and version size limits |
 | `x402-verify.json`, `x402-v1-verify.json` | x402 server verify, versions and networks |
 | `x402-verify-mutations.json` | x402 verify: zero / two transfers, underpayment, overpayment, fee payer isolation, memo, cross-route `accepted` lies |
 | `mpp-protocol/`, `mpp-protocol-flows/` | vendored mpp-tools vectors (external owner, not filled) |
+
+
+### Exact split route inputs
+
+Split vectors are filled from `cases/x402_splits.rs`. Verify cases build and
+sign a real payment through `Input::X402Split`, then apply the registry's
+mutation. The driver supplies the route's `x402ServerSplits`,
+`x402ServerAtaCreationRequired` and original `x402ServerExtra` unchanged.
+The sponsor's own `x402ServerMaxSplits` and
+`x402ServerAtaCreationSponsored` remain separate from the credential.
+Build cases provide those commitments as `x402SponsorCapabilities` so the
+judge verifies the result against the selected sponsor's actual policy.

@@ -97,6 +97,8 @@ class X402Config(pydantic.BaseModel):
 
     model_config = pydantic.ConfigDict(frozen=True, arbitrary_types_allowed=True, extra="forbid")
 
+    max_splits: int = pydantic.Field(default=0, ge=0, le=8, strict=True)
+    ata_creation_sponsored: bool = pydantic.Field(default=False, strict=True)
     facilitator_url: str | None = None
     scheme: Literal["exact"] = "exact"
     signer: TransactionSigner | None = None

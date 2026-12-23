@@ -11,7 +11,10 @@
 //
 // See harness/vectors/README.md for authoring guidance.
 
-export type VectorMode = "build-transaction" | "verify-transaction" | "canonical-bytes";
+export type VectorMode =
+  | "build-transaction"
+  | "verify-transaction"
+  | "canonical-bytes";
 
 export type VectorOutcome = "accept" | "reject";
 
@@ -481,6 +484,7 @@ export type VectorInput = {
   x402ServerReceiverAuthorizer?: string;
   x402ServerReceiverAuthorizerSecretKey?: number[];
   x402ServerTokenProgram?: string;
+  x402ServerExtra?: Record<string, unknown>;
   x402ServerWithdrawDelay?: number;
   x402ServerMaxTimeoutSeconds?: number;
   // verify: the facilitator's maxChannelLifetimeSecs.
@@ -491,8 +495,14 @@ export type VectorInput = {
   x402ServerRoute?: string;
   // canonical-bytes: the 50-byte voucher message, the distribution hash and
   // the channel PDA (32 bytes each), as exactBytes.bytes.
-  x402UptoVoucher?: { channelId: string; cumulativeAmount: string; expiresAt?: number };
-  x402UptoDistribution?: { recipients: Array<{ recipient: string; bps: number }> };
+  x402UptoVoucher?: {
+    channelId: string;
+    cumulativeAmount: string;
+    expiresAt?: number;
+  };
+  x402UptoDistribution?: {
+    recipients: Array<{ recipient: string; bps: number }>;
+  };
   x402UptoChannelPda?: {
     payer: string;
     payee: string;
@@ -526,7 +536,10 @@ export type VectorInput = {
   subscriptionInstruction?: Record<string, unknown>;
   // canonical-bytes: a request ("request") or credential payload
   // ("activation", "access") through the SDK's wire types, re-encoded as JCS.
-  subscriptionWire?: { shape: "request" | "activation" | "access"; value: unknown };
+  subscriptionWire?: {
+    shape: "request" | "activation" | "access";
+    value: unknown;
+  };
   // build-transaction: the challenge the client signs an activation for
   // (request decoded); chain state (Plan, SubscriptionAuthority) comes from
   // rpcFixtures.accounts.
@@ -564,7 +577,10 @@ export type VectorInput = {
   // nowSeconds against the route.
   subscriptionActive?: { subscriber: string; amount: string };
   // verify-transaction: a bearer proof against a delegation address.
-  subscriptionProof?: { authentication: unknown; subscriptionDelegation: string };
+  subscriptionProof?: {
+    authentication: unknown;
+    subscriptionDelegation: string;
+  };
   // ── transaction versions (SIMD-0385; charge, session, x402-exact) ───
   // build-transaction: the highest Solana message version the client's
   // signer can sign (0 or 1; a hardware wallet may sign version 0 only).
@@ -585,6 +601,20 @@ export type VectorInput = {
   // `accepted` echoes them. A testee whose SDK cannot configure the set
   // reports unsupported-mode for a value it cannot express.
   x402ServerTransactionVersions?: Array<0 | 1>;
+  x402ServerSplits?: Array<{
+    payTo: string;
+    amount: string;
+    memo?: string;
+    ataCreationRequired?: boolean;
+  }>;
+  x402ServerAtaCreationRequired?: boolean;
+  x402ServerMaxSplits?: number;
+
+  x402ServerAtaCreationSponsored?: boolean;
+  x402SponsorCapabilities?: {
+    maxSplits?: number;
+    ataCreationSponsored?: boolean;
+  };
   // canonical-bytes (charge): an MPP charge request round-trip. The runner
   // DECODES `value` with the production SDK charge-request type (incl.
   // typed methodDetails), RE-ENCODES it, JCS-canonicalizes the result and
@@ -724,7 +754,14 @@ export type ConformanceVector = {
   spec: VectorSpecRef;
   // Requirement ids from harness/requirements/{mpp,x402}.toml.
   requirements?: string[];
-  bugType?: "replay" | "auth-bypass" | "settlement" | "wire" | "defaults" | "malleability" | "precedence";
+  bugType?:
+    | "replay"
+    | "auth-bypass"
+    | "settlement"
+    | "wire"
+    | "defaults"
+    | "malleability"
+    | "precedence";
   tier?: "offline" | "interop" | "onchain";
   role?: "client" | "server" | "both";
   // generated: expected value computed by the Rust kit. authored: taken
@@ -736,7 +773,14 @@ export type ConformanceVector = {
 
 // The fields a runner receives on stdin: the vector ABI without the
 // traceability metadata, so runners keep working unchanged.
-export const RUNNER_VECTOR_KEYS = ["id", "intent", "mode", "description", "input", "expect"] as const;
+export const RUNNER_VECTOR_KEYS = [
+  "id",
+  "intent",
+  "mode",
+  "description",
+  "input",
+  "expect",
+] as const;
 
 // `RunnerOutcome` (declared near the top of this file) is the per-runner
 // outcome including the `unsupported-mode` skip signal.
