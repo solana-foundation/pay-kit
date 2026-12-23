@@ -292,9 +292,8 @@ func (s *Session) Challenge(ctx context.Context, options SessionChallengeOptions
 		core.NewIntentName("session"), requestValue, expires, "", options.Description, nil), nil
 }
 
-// SessionVerification is a verified credential's receipt and whether its
-// request applied the action or replayed one already applied. A replayed
-// request MUST NOT be served again: answer it with the receipt alone.
+// SessionVerification pairs the receipt with the outcome that determines
+// whether the host may serve the resource.
 type SessionVerification struct {
 	Receipt core.Receipt
 	Outcome SessionOutcome
@@ -358,8 +357,7 @@ func applied(reference string) appliedAction {
 	return appliedAction{reference: reference, outcome: SessionOutcomeApplied}
 }
 
-// dispatch runs one session action and returns the receipt reference and
-// whether this request applied it or replayed an earlier one.
+// dispatch runs one session action and returns its receipt reference and outcome.
 func (s *Session) dispatch(ctx context.Context, challenge core.PaymentChallenge, request intents.SessionRequest,
 	action intents.SessionAction, price uint64, idempotencyKey string) (appliedAction, error) {
 	switch {
@@ -410,7 +408,7 @@ func (s *Session) dispatch(ctx context.Context, challenge core.PaymentChallenge,
 		if err != nil {
 			return appliedAction{}, err
 		}
-		return applied(reference), nil
+		return appliedAction{reference: reference, outcome: SessionOutcomeClose}, nil
 	default:
 		return appliedAction{}, fmt.Errorf("unknown session action")
 	}

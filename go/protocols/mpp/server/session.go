@@ -357,18 +357,19 @@ func (s *SessionServer) methodDetails(blockhash string, slot uint64) (intents.Se
 	return details, nil
 }
 
-// SessionOutcome says whether a verified action changed channel state now
-// or had already been applied by an earlier identical request. A replayed
-// request must not be served again (draft-solana-session-00 §Concurrency
-// and Idempotency).
+// SessionOutcome tells the host whether to serve the resource or return
+// the receipt alone. Only SessionOutcomeApplied authorizes service.
 type SessionOutcome uint8
 
 const (
-	// SessionOutcomeApplied: this request applied the action.
+	// SessionOutcomeApplied: the action paid for this request.
 	SessionOutcomeApplied SessionOutcome = iota + 1
 	// SessionOutcomeReplayed: an earlier identical request applied it; this
 	// one changed nothing and is answered with the receipt alone.
 	SessionOutcomeReplayed
+	// SessionOutcomeClose: the server accepted a close, including a
+	// retry while settlement is pending.
+	SessionOutcomeClose
 )
 
 // SessionAcceptance is the channel state after an open or top-up and

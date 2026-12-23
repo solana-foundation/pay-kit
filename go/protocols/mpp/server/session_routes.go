@@ -140,11 +140,8 @@ func (s *Session) Routes() SessionRoutes {
 	}
 }
 
-// serveVerifiedSession exposes the receipt and serves the request, unless
-// it replays one already applied: draft-solana-session-00 §Concurrency and
-// Idempotency says a replay "MAY return the cached receipt and MUST NOT
-// change channel state or deliver additional service", so a replay gets
-// the receipt alone and the handler does not run.
+// A close can advance settlement without buying another request.
+// Like a replay, it gets only the receipt.
 func serveVerifiedSession(w http.ResponseWriter, r *http.Request, next http.Handler, verified SessionVerification) {
 	receiptHeader, err := core.FormatReceipt(verified.Receipt)
 	if err != nil {
@@ -157,7 +154,7 @@ func serveVerifiedSession(w http.ResponseWriter, r *http.Request, next http.Hand
 	case SessionOutcomeApplied:
 		ctx := context.WithValue(r.Context(), receiptContextKey, verified.Receipt)
 		next.ServeHTTP(w, r.WithContext(ctx))
-	case SessionOutcomeReplayed:
+	case SessionOutcomeReplayed, SessionOutcomeClose:
 		writeSessionRouteJSON(w, http.StatusOK, verified.Receipt)
 	default:
 		panic(fmt.Sprintf("session outcome %d is not a known outcome", verified.Outcome))
@@ -185,9 +182,9 @@ type SessionChallengeFunc func(r *http.Request) (SessionChallengeOptions, error)
 // SessionMiddleware wraps an http.Handler to enforce MPP session payments.
 //
 // Requests without a valid credential receive a 402 with a session challenge
-// in WWW-Authenticate. Requests with a valid credential have the action
-// applied (open / voucher / commit / topUp / close), the receipt exposed in
-// Payment-Receipt and the request context, and are passed through. The
+// in WWW-Authenticate. Successful requests receive a Payment-Receipt header.
+// Closes and replays return the receipt as JSON. Other accepted actions
+// pass the receipt to the handler in the request context. The
 // challenge (and its recentBlockhash prefetch) is only built when a 402 is
 // actually issued, so the verify path never fetches a blockhash.
 func SessionMiddleware(s *Session, challengeFn SessionChallengeFunc) func(http.Handler) http.Handler {

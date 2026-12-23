@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -127,15 +128,16 @@ func (g *sessionGate) serve(t *testing.T, challenge core.PaymentChallenge, actio
 	return recorder
 }
 
-// requireReceiptOnly checks a replay was answered with its receipt and
-// without the paid resource.
+// requireReceiptOnly checks that the response body matches the receipt header.
 func requireReceiptOnly(t *testing.T, name string, recorder *httptest.ResponseRecorder) {
 	t.Helper()
-	if recorder.Code != http.StatusOK || recorder.Header().Get(core.PaymentReceiptHeader) == "" {
-		t.Fatalf("%s: status %d, receipt %q", name, recorder.Code, recorder.Header().Get(core.PaymentReceiptHeader))
+	receipt, err := core.ParseReceipt(recorder.Header().Get(core.PaymentReceiptHeader))
+	if recorder.Code != http.StatusOK || err != nil {
+		t.Fatalf("%s: status %d, receipt error %v", name, recorder.Code, err)
 	}
-	if recorder.Body.String() == "paid resource" {
-		t.Fatalf("%s: a replay delivered the paid resource", name)
+	var body core.Receipt
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil || body != receipt {
+		t.Fatalf("%s: expected receipt %+v, got %s", name, receipt, recorder.Body)
 	}
 }
 
@@ -192,5 +194,48 @@ func TestSessionMiddlewareAnswersAReplayedOpenWithTheReceiptAlone(t *testing.T) 
 	requireReceiptOnly(t, "replayed open", gate.serve(t, opened.challenge, opened.action, ""))
 	if gate.served != 1 {
 		t.Fatalf("a replayed open was served: %d", gate.served)
+	}
+}
+
+func TestSessionMiddlewareAnswersCloseWithTheReceiptAlone(t *testing.T) {
+	opened := newPendingOpen(t)
+	session := newTestSession(t, func(o *SessionOptions) {
+		o.Network, o.RPC = "devnet", opened.fake
+	})
+	gate := newSessionGate(session, nil)
+	if response := gate.serve(t, opened.challenge, opened.action, ""); response.Code != http.StatusOK || gate.served != 1 {
+		t.Fatalf("open: status %d, served %d", response.Code, gate.served)
+	}
+	invalid := intents.NewCloseAction(intents.ClosePayload{ChannelID: opened.channelID})
+	if response := gate.serve(t, opened.challenge, invalid, ""); response.Code != http.StatusPaymentRequired {
+		t.Fatalf("close without a voucher: status %d", response.Code)
+	}
+	closeAction, err := opened.client.CloseAction(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireReceiptOnly(t, "close", gate.serve(t, opened.challenge, closeAction, ""))
+	requireReceiptOnly(t, "retried close", gate.serve(t, opened.challenge, closeAction, ""))
+	state := storedChannel(t, session, opened.channelID)
+	if gate.served != 1 || state.CloseRequestedAt == nil || state.Cumulative != 100 {
+		t.Fatalf("expected only the open to serve and the final voucher to be recorded: served %d, state %+v", gate.served, state)
+	}
+}
+
+func TestSessionMiddlewareSettlesCloseWithoutServing(t *testing.T) {
+	opened := newOpenedSession(t)
+	gate := newSessionGate(opened.session, nil)
+	closeAction, err := opened.client.CloseAction(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireReceiptOnly(t, "close", gate.serve(t, opened.challenge, closeAction, ""))
+	state := storedChannel(t, opened.session, opened.channelID)
+	if !state.Sealed || state.SettledSignature == nil {
+		t.Fatal("close did not settle the channel")
+	}
+	retry := gate.serve(t, opened.challenge, closeAction, "")
+	if retry.Code != http.StatusPaymentRequired || gate.served != 0 {
+		t.Fatalf("sealed close retry: status %d, served %d", retry.Code, gate.served)
 	}
 }
