@@ -13,7 +13,7 @@ pub const MAX_ENCODED_CHARS: u64 = 88
 priv const ALPHABET: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 /// Input that is not base58, or is longer than the bounds above allow.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Base58Error {
     TooLong { len: u64 }
     InvalidCharacter { at: u64 }

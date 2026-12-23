@@ -145,7 +145,7 @@ pub fn Error.http_status(error: Error) -> u16 {
 pub fn Error.message(error: Error) -> str {
     match error {
         .Refused { reason, detail } => if detail.is_empty() { reason.code() } else { "${reason.code()}: $detail" },
-        .InvalidTransactionPayload { error } => "Invalid transaction payload: ${error.detail}",
+        .InvalidTransactionPayload { error: cause } => "Invalid transaction payload: ${cause.detail}",
         .InvalidPaymentRequired { detail } => "Invalid 402 response: $detail",
         .UnsupportedX402Version { version } => "Invalid 402 response: Unsupported x402 version: $version",
         .InvalidPayloadType { detail } => "Invalid payload type: $detail",
@@ -161,10 +161,10 @@ pub fn Error.message(error: Error) -> str {
         .InvalidChallenge { detail } => "invalid challenge: $detail",
         .InvalidField { field, text } => "Invalid $field: $text",
         .UnsupportedVersion { detail } => "unsupported_transaction_version: $detail",
-        .BuildFailed { error } => error.detail.clone(),
+        .BuildFailed { error: cause } => cause.detail.clone(),
         .MemoTooLong { bytes } => "extra.memo exceeds maximum $MAX_MEMO_BYTES bytes (got $bytes)",
-        .Rpc { error } => "RPC error: ${std.text.show(error)}",
-        .Sign { error } => "signing failed: ${std.text.show(error)}",
+        .Rpc { error: cause } => "RPC error: ${std.text.show(cause)}",
+        .Sign { error: cause } => "signing failed: ${std.text.show(cause)}",
         .Config { detail } => detail.clone(),
         .SignatureConsumed => "Transaction signature already consumed",
         .SettlementPending { detail } => "Settlement pending: $detail",

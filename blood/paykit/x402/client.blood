@@ -277,9 +277,10 @@ pub fn select_offer(headers: Vec<(str, str)>, body: Option<str>, selection: Chal
     if selection.currencies is .Some(wanted) {
         for currency in wanted {
             for offer in on_network {
-                let offered = resolve_stablecoin_mint(offer.currency, offer.cluster) ?? offer.currency.clone()
-                let accepted = resolve_stablecoin_mint(currency, offer.cluster) ?? currency.clone()
-                if offered == accepted { return .Some(offer.clone()) }
+                // Symbols and mints are interchangeable; native SOL matches only by name.
+                let offered = resolve_stablecoin_mint(offer.currency, offer.cluster)
+                let accepted = resolve_stablecoin_mint(currency, offer.cluster)
+                if offered == accepted && (offered.is_some() || offer.currency == currency) { return .Some(offer.clone()) }
             }
         }
         return .None

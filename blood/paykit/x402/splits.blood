@@ -130,7 +130,7 @@ pub fn verify_split_layout(message: paykit.solana.Message, instructions: Vec<pay
     for index in 0..legs.len() {
         let .Some(ix) = instructions.get_view(offset) else { fail Error.refused(.SplitLegUnmatched) }
         let transfer_authority = verify_leg(message, ix, r, managed, legs[index], index == 0)?
-        if authority is .Some(previous) && previous != transfer_authority { fail Error.refused(.SplitAuthorityMismatch) }
+        if authority.is_some() && authority != .Some(transfer_authority) { fail Error.refused(.SplitAuthorityMismatch) }
         authority = .Some(transfer_authority)
         offset += 1
     }

@@ -36,8 +36,8 @@ priv fn tx_code(error: paykit.solana.TxError) -> str {
 pub fn reject_code(error: paykit.x402.Error) -> str {
     match error {
         .Refused { reason, .. } => reason_code(reason),
-        .InvalidTransactionPayload { error } => tx_code(error),
-        .BuildFailed { error } => tx_code(error),
+        .InvalidTransactionPayload { error: cause } => tx_code(cause),
+        .BuildFailed { error: cause } => tx_code(cause),
         .InvalidPaymentRequired { .. } | .InvalidPayloadType { .. } | .InvalidField { .. } | .MemoTooLong { .. } => "invalid-payload",
         .UnsupportedX402Version { .. } | .UnsupportedVersion { .. } => "unsupported-version",
         .WrongNetwork { .. } => "wrong-network",
