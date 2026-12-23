@@ -1,0 +1,85 @@
+/// Solana's fixed-size values: account keys, blockhashes and signatures, and the programs this
+/// SDK names.
+namespace paykit.solana
+
+/// A 32-byte account address.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Pubkey {
+    pub bytes: [u8; 32]
+}
+
+/// A 32-byte recent blockhash (a transaction's lifetime).
+@derive(Copy, Eq, Show)
+pub struct Blockhash {
+    pub bytes: [u8; 32]
+}
+
+/// A 64-byte Ed25519 signature. All zeros is an empty slot a co-signer still has to fill.
+@derive(Copy, Eq, Show)
+pub struct Signature {
+    pub bytes: [u8; 64]
+}
+
+pub const SYSTEM_PROGRAM: str = "11111111111111111111111111111111"
+pub const TOKEN_PROGRAM: str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+pub const TOKEN_2022_PROGRAM: str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+pub const ASSOCIATED_TOKEN_PROGRAM: str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+pub const COMPUTE_BUDGET_PROGRAM: str = "ComputeBudget111111111111111111111111111111"
+pub const MEMO_PROGRAM: str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+pub const LIGHTHOUSE_PROGRAM: str = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95"
+
+/// Text that is not a 32-byte base58 key.
+@derive(Eq, Show)
+pub struct InvalidPubkey {
+    pub text: str
+}
+
+/// The all-zero key: the System Program.
+pub fn Pubkey.zero() -> Pubkey { Pubkey { bytes: [0; 32] } }
+
+/// Parses a base58 address. Only exactly 32 decoded bytes are a key.
+pub fn Pubkey.parse(text: str) -> Pubkey fails { InvalidPubkey } {
+    let bytes = paykit.base58.decode_32(text) catch {
+        _ => fail InvalidPubkey { text: text.clone() },
+    }
+    Pubkey { bytes }
+}
+
+/// A key the SDK spells as a constant. The constants above are valid, so this cannot fail on them;
+/// a typo in a new constant traps in the first test that reaches it.
+pub fn Pubkey.of(text: str) -> Pubkey {
+    let parsed = try Pubkey.parse(text)
+    let .Ok(key) = parsed else {
+        assert false
+        return Pubkey.zero()
+    }
+    key
+}
+
+pub fn Pubkey.from_slice(bytes: [u8]) -> Pubkey requires bytes.len() == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    Pubkey { bytes: out }
+}
+
+pub fn Pubkey.to_base58(key: Pubkey) -> str { paykit.base58.encode(key.bytes) }
+
+pub fn Pubkey.is(key: Pubkey, text: str) -> bool { key == Pubkey.of(text) }
+
+pub fn Blockhash.parse(text: str) -> Blockhash fails { InvalidPubkey } {
+    Blockhash { bytes: Pubkey.parse(text)?.bytes }
+}
+
+pub fn Blockhash.to_base58(hash: Blockhash) -> str { paykit.base58.encode(hash.bytes) }
+
+pub fn Signature.empty() -> Signature { Signature { bytes: [0; 64] } }
+
+pub fn Signature.is_empty(signature: Signature) -> bool { signature == Signature.empty() }
+
+pub fn Signature.from_slice(bytes: [u8]) -> Signature requires bytes.len() == 64 {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 { out[i] = bytes[i] }
+    Signature { bytes: out }
+}
+
+pub fn Signature.to_base58(signature: Signature) -> str { paykit.base58.encode(signature.bytes) }

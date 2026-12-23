@@ -1,0 +1,153 @@
+/// Transactions: instructions, their compiled form, and legacy, version-0 and version-1 messages
+/// (SIMD-0385). Mirrors `rust/crates/kit/src/core/tx`.
+namespace paykit.solana
+
+/// The largest transaction of any version (version 1); larger input is refused before decoding.
+pub const MAX_WIRE_BYTES: u64 = 4096
+/// The legacy / version-0 packet limit (1280 - 40 - 8).
+pub const PACKET_DATA_BYTES: u64 = 1232
+/// The legacy / version-0 account lock limit.
+pub const MAX_TX_ACCOUNT_LOCKS: u64 = 64
+pub const V1_MAX_ADDRESSES: u64 = 64
+pub const V1_MAX_INSTRUCTIONS: u64 = 64
+pub const V1_MAX_SIGNATURES: u64 = 12
+
+pub const SIGNATURE_BYTES: u64 = 64
+pub const KEY_BYTES: u64 = 32
+
+/// The highest bit of the first message byte marks a versioned message.
+pub const VERSION_PREFIX_BIT: u8 = 0x80
+pub const V0_PREFIX: u8 = 0x80
+pub const V1_PREFIX: u8 = 0x81
+
+/// The version-1 `TransactionConfigMask` bits.
+pub const MASK_PRIORITY_FEE: u32 = 0b11
+pub const MASK_COMPUTE_UNIT_LIMIT: u32 = 0b100
+pub const MASK_LOADED_ACCOUNTS: u32 = 0b1000
+pub const MASK_HEAP_SIZE: u32 = 0b10000
+
+@derive(Copy, Eq)
+pub struct AccountMeta {
+    pub key: Pubkey
+    pub is_signer: bool
+    pub is_writable: bool
+}
+
+pub fn AccountMeta.writable(key: Pubkey, is_signer: bool) -> AccountMeta {
+    AccountMeta { key, is_signer, is_writable: true }
+}
+
+pub fn AccountMeta.readonly(key: Pubkey, is_signer: bool) -> AccountMeta {
+    AccountMeta { key, is_signer, is_writable: false }
+}
+
+/// An instruction before compilation: program, account metas and data.
+@derive(Eq)
+pub struct Instruction {
+    pub program: Pubkey
+    pub accounts: Vec<AccountMeta>
+    pub data: Vec<u8>
+}
+
+/// An instruction inside a message: indexes into the message's static keys.
+@derive(Eq)
+pub struct CompiledInstruction {
+    pub program_index: u8
+    pub accounts: Vec<u8>
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct MessageHeader {
+    pub required_signatures: u8
+    pub readonly_signed: u8
+    pub readonly_unsigned: u8
+}
+
+/// The wire format a message was decoded from or is built in.
+@derive(Copy, Eq, Show)
+pub enum MessageFormat { Legacy, V0, V1 }
+
+/// A message version as policy sees it: legacy is policed as version 0.
+@derive(Copy, Eq, Ord, Show)
+pub enum TxVersion { V0, V1 }
+
+pub fn TxVersion.number(version: TxVersion) -> u8 {
+    match version {
+        .V0 => 0,
+        .V1 => 1,
+    }
+}
+
+/// The version-1 header compute budget. `.None` is a bit absent from the mask.
+@derive(Copy, Eq, Show)
+pub struct TxConfig {
+    pub priority_fee_lamports: Option<u64> = .None
+    pub compute_unit_limit: Option<u32> = .None
+    pub loaded_accounts_data_size_limit: Option<u32> = .None
+    pub heap_size: Option<u32> = .None
+}
+
+pub fn TxConfig.mask(config: TxConfig) -> u32 {
+    let mask: u32 = 0
+    if config.priority_fee_lamports.is_some() { mask = mask | MASK_PRIORITY_FEE }
+    if config.compute_unit_limit.is_some() { mask = mask | MASK_COMPUTE_UNIT_LIMIT }
+    if config.loaded_accounts_data_size_limit.is_some() { mask = mask | MASK_LOADED_ACCOUNTS }
+    if config.heap_size.is_some() { mask = mask | MASK_HEAP_SIZE }
+    mask
+}
+
+/// A version-0 address lookup table reference, kept only so a decoded message re-encodes
+/// byte for byte; verifiers refuse any.
+@derive(Eq)
+pub struct LookupTable {
+    pub key: Pubkey
+    pub writable: Vec<u8>
+    pub readonly: Vec<u8>
+}
+
+@derive(Eq)
+pub struct Message {
+    pub format: MessageFormat
+    pub header: MessageHeader
+    pub keys: Vec<Pubkey>
+    pub recent_blockhash: Blockhash
+    pub instructions: Vec<CompiledInstruction>
+    /// Version 1 only.
+    pub config: TxConfig = TxConfig {}
+    /// Version 0 only.
+    pub lookup_tables: Vec<LookupTable> = []
+}
+
+@derive(Eq)
+pub struct Transaction {
+    pub signatures: Vec<Signature>
+    pub message: Message
+}
+
+pub fn Message.version(message: Message) -> TxVersion {
+    match message.format {
+        .V1 => .V1,
+        _ => .V0,
+    }
+}
+
+/// The program an instruction invokes, or `.None` when its index is outside the keys.
+pub fn Message.program_of(message: Message, ix: CompiledInstruction) -> Option<Pubkey> {
+    message.keys.get_cloned(ix.program_index.to_u64())
+}
+
+/// The key at a compiled account index, or `.None` when it is outside the keys.
+pub fn Message.key_at(message: Message, index: u8) -> Option<Pubkey> {
+    message.keys.get_cloned(index.to_u64())
+}
+
+pub fn Message.is_signer(message: Message, index: u64) -> bool {
+    index < message.header.required_signatures.to_u64()
+}
+
+pub fn Message.is_writable(message: Message, index: u64) -> bool {
+    let signers = message.header.required_signatures.to_u64()
+    if index < signers { return index < signers - message.header.readonly_signed.to_u64() }
+    index < message.keys.len() - message.header.readonly_unsigned.to_u64()
+}

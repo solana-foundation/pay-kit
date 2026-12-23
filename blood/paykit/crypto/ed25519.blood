@@ -1,0 +1,47 @@
+/// Ed25519 behind two services, so the backend can be swapped without touching protocol code:
+/// `Signer` holds one key and signs with it, `Verifier` checks signatures.
+///
+/// The default backend is libsodium (`Signer.Sodium`, `Verifier.Sodium`). Blood's own
+/// `std.crypto` Ed25519 is unaudited and only cross-checks it in tests.
+namespace paykit.crypto
+
+/// A signing backend refused or could not sign.
+@derive(Copy, Eq, Show)
+pub struct SignError {
+    pub status: SodiumStatus
+}
+
+/// One Ed25519 key that signs: a local seed, a KMS or a wallet. The only extension point a
+/// wallet needs.
+pub service Signer {
+    fn public_key() -> paykit.solana.Pubkey fails { SignError };
+    fn sign(message: [u8]) -> paykit.solana.Signature fails { SignError };
+}
+
+/// Checks Ed25519 signatures over Solana messages.
+pub service Verifier {
+    fn verify(key: paykit.solana.Pubkey, message: [u8], signature: paykit.solana.Signature) -> bool;
+}
+
+/// Signs with a 32-byte seed through libsodium.
+pub layer Signer.Sodium(move seed: [u8; 32]): Signer needs { Sodium } {
+    fn public_key() -> paykit.solana.Pubkey fails { SignError } { sodium_public_key(seed)? }
+    fn sign(message: [u8]) -> paykit.solana.Signature fails { SignError } { sodium_sign(seed, message)? }
+}
+
+pub layer Verifier.Sodium: Verifier needs { Sodium } {
+    fn verify(key: paykit.solana.Pubkey, message: [u8], signature: paykit.solana.Signature) -> bool {
+        sodium_verify(key, message, signature)
+    }
+}
+
+/// What every program that signs or verifies provides: `provide { paykit.crypto.Ed25519, ... }`.
+pub bundle Ed25519 = { Sodium, Verifier.Sodium }
+
+/// A Solana keypair file's 64 bytes are the seed followed by the public key; the seed is the key.
+pub fn seed_of_keypair(keypair: [u8]) -> Option<[u8; 32]> {
+    if keypair.len() != 64 { return .None }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = keypair[i] }
+    .Some(seed)
+}

@@ -1,0 +1,14 @@
+/// pay-kit for Blood: x402 `exact` on Solana. `native/` is the only part that talks to C
+/// (libsodium, for Ed25519).
+Package {
+    name: "paykit"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["paykit_sodium_*"]
+        common: Link { c_sources: ["native/sodium_shim.c"], libs: ["sodium"] }
+        // Homebrew keeps libsodium outside the default search path; Linux distributions do not.
+        macos: Link { ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"] }
+    }
+}

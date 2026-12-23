@@ -1,0 +1,95 @@
+/// Bitcoin-alphabet base58, the text form of Solana keys, hashes and signatures.
+///
+/// Both directions are quadratic in the input, so both refuse inputs past a fixed bound: a
+/// signature (64 bytes, at most 88 characters) is the largest value Solana writes this way.
+namespace paykit.base58
+
+/// The largest byte string encoded here: an Ed25519 signature.
+pub const MAX_DECODED_BYTES: u64 = 64
+
+/// The longest text decoded here: 64 bytes need at most 88 characters.
+pub const MAX_ENCODED_CHARS: u64 = 88
+
+priv const ALPHABET: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/// Input that is not base58, or is longer than the bounds above allow.
+@derive(Eq, Show)
+pub enum Base58Error {
+    TooLong { len: u64 }
+    InvalidCharacter { at: u64 }
+    WrongLength { want: u64, got: u64 }
+}
+
+/// The digit value of one character, or 255 for a character outside the alphabet.
+priv fn digit_of(c: u8) -> u8 {
+    for i in 0..ALPHABET.len() {
+        if ALPHABET[i] == c { return i.to_u8() }
+    }
+    255
+}
+
+/// Encodes `bytes` (at most `MAX_DECODED_BYTES`) as base58 text.
+pub fn encode(bytes: [u8]) -> str requires bytes.len() <= MAX_DECODED_BYTES {
+    let zeros: u64 = 0
+    while zeros < bytes.len() && bytes[zeros] == 0 { zeros += 1 }
+    // Base-58 digits, least significant first. 138/100 > log(256)/log(58) bounds their count.
+    let digits: Vec<u8> = []
+    for i in zeros..bytes.len() {
+        let carry: u64 = bytes[i].to_u64()
+        for j in 0..digits.len() {
+            carry += digits[j].to_u64() * 256
+            digits.items.set(j, (carry % 58).to_u8())
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(zeros + digits.len())
+    for _ in 0..zeros { out.push_byte('1') }
+    let n = digits.len()
+    for k in 0..n { out.push_byte(ALPHABET[digits[n - 1 - k].to_u64()]) }
+    out.to_str() ?? ""
+}
+
+/// Decodes base58 `text` into bytes. Fails on a character outside the alphabet or on text longer
+/// than `MAX_ENCODED_CHARS`.
+pub fn decode(text: str) -> Vec<u8> fails { Base58Error } {
+    let n = text.len()
+    if n > MAX_ENCODED_CHARS { fail .TooLong { len: n } }
+    let zeros: u64 = 0
+    while zeros < n && text.byte(zeros) == '1' { zeros += 1 }
+    // Base-256 digits, least significant first.
+    let bytes: Vec<u8> = []
+    for i in zeros..n {
+        let value = digit_of(text.byte(i))
+        if value == 255 { fail .InvalidCharacter { at: i } }
+        let carry: u64 = value.to_u64()
+        for j in 0..bytes.len() {
+            carry += bytes[j].to_u64() * 58
+            bytes.items.set(j, (carry % 256).to_u8())
+            carry = carry / 256
+        }
+        while carry > 0 {
+            bytes.push((carry % 256).to_u8())
+            carry = carry / 256
+        }
+    }
+    let total = zeros + bytes.len()
+    if total > MAX_DECODED_BYTES { fail .TooLong { len: n } }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..zeros { out.push(0) }
+    let m = bytes.len()
+    for k in 0..m { out.push(bytes[m - 1 - k]) }
+    out
+}
+
+/// Decodes base58 text that must hold exactly 32 bytes (a key or a hash).
+pub fn decode_32(text: str) -> [u8; 32] fails { Base58Error } {
+    let bytes = decode(text)?
+    if bytes.len() != 32 { fail .WrongLength { want: 32, got: bytes.len() } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}

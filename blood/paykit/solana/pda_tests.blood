@@ -1,0 +1,34 @@
+namespace paykit.solana
+
+test "wallet keys are on the curve, derived addresses are not" {
+    // The public key of seed [7; 32], a wallet.
+    assert is_on_curve(std.crypto.ed25519_public([7; 32]))
+    assert is_on_curve(Pubkey.of("CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY").bytes)
+    // An associated token account (from the shared conformance fixtures).
+    assert !is_on_curve(Pubkey.of("PjeTAeWHZHjrBForCEJvMVmRJpW5dngPaRzCp8w1MM4").bytes)
+}
+
+test "the associated token account matches the Rust kit's" {
+    let owner = Pubkey.of("CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY")
+    let mint = Pubkey.of("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU")
+    let ata = associated_token_address(owner, mint, Pubkey.of(TOKEN_PROGRAM))
+    assert ata.to_base58() == "PjeTAeWHZHjrBForCEJvMVmRJpW5dngPaRzCp8w1MM4"
+}
+
+/// Addresses from @solana/addresses `getProgramDerivedAddress`. Bumps 253 and 251 mean the
+/// derivation first rejected on-curve candidates, so the curve test is exercised both ways.
+test "associated token accounts for Token and Token-2022, with their bumps" {
+    let cases: Vec<(str, str, str, str, u8)> = [
+        ("7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", TOKEN_PROGRAM, "ECGH8sEveKyzjhtjVSMs2Yr3GCaYx5DXWDMaJAY1Sso6", 253),
+        ("CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY", "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", TOKEN_2022_PROGRAM, "6jt9dT4wbaCFuTRKoGFLKfjMPfwsLWpjWBazkzfJVtwf", 251),
+        ("Stake11111111111111111111111111111111111111", "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", TOKEN_2022_PROGRAM, "8JAcKBhWHCYkh2VEu12w5Zi4TwSz5JQxM7uAN9VUWLD8", 255),
+    ]
+    for case in cases {
+        let owner = Pubkey.of(case.0)
+        let mint = Pubkey.of(case.1)
+        let program = Pubkey.of(case.2)
+        assert associated_token_address(owner, mint, program).to_base58() == case.3
+        let seeds: Vec<Vec<u8>> = [owner.bytes.to_vec(), program.bytes.to_vec(), mint.bytes.to_vec()]
+        assert find_program_address(seeds, Pubkey.of(ASSOCIATED_TOKEN_PROGRAM)) is .Some((_, bump)) && bump == case.4
+    }
+}

@@ -1,0 +1,142 @@
+/// Whether 32 bytes name a point on the Ed25519 curve, the test that separates a program-derived
+/// address (off the curve, so no private key exists) from a wallet key.
+///
+/// This must agree bit for bit with curve25519-dalek's `CompressedEdwardsY::decompress`, which the
+/// Solana runtime uses: the sign bit is ignored, a y coordinate at or above p is reduced rather
+/// than refused, and the point is on the curve exactly when (y^2 - 1) / (d y^2 + 1) is a square.
+/// The field arithmetic is TweetNaCl's: sixteen 16-bit limbs in i64, where no product or sum can
+/// overflow. The inputs are public addresses, so nothing here needs to run in constant time.
+namespace paykit.solana
+
+priv const LIMBS: u64 = 16
+
+/// d = -121665/121666 mod p.
+priv const CURVE_D: [i64; 16] = [
+    0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+    0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+]
+
+/// sqrt(-1) mod p.
+priv const SQRT_MINUS_ONE: [i64; 16] = [
+    0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+    0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+]
+
+priv fn fe_one() -> [i64; 16] {
+    let one: [i64; 16] = [0; 16]
+    one[0] = 1
+    one
+}
+
+priv fn fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let out: [i64; 16] = [0; 16]
+    for i in 0..LIMBS { out[i] = a[i] + b[i] }
+    out
+}
+
+priv fn fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let out: [i64; 16] = [0; 16]
+    for i in 0..LIMBS { out[i] = a[i] - b[i] }
+    out
+}
+
+/// Carries every limb into 16 bits; the overflow of the top limb wraps around times 38
+/// (2^256 = 38 mod p).
+priv fn fe_carry(mut o: [i64; 16]) {
+    for i in 0..LIMBS {
+        o[i] += 65536
+        let c = o[i] >> 16
+        if i < 15 {
+            o[i + 1] += c - 1
+        } else {
+            o[0] += 38 * (c - 1)
+        }
+        o[i] -= c * 65536
+    }
+}
+
+priv fn fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let t: [i64; 31] = [0; 31]
+    for i in 0..LIMBS {
+        for j in 0..LIMBS { t[i + j] += a[i] * b[j] }
+    }
+    for i in 0..15u64 { t[i] += 38 * t[i + 16] }
+    let out: [i64; 16] = [0; 16]
+    for i in 0..LIMBS { out[i] = t[i] }
+    fe_carry(mut out)
+    fe_carry(mut out)
+    out
+}
+
+priv fn fe_square(a: [i64; 16]) -> [i64; 16] { fe_mul(a, a) }
+
+/// a^((p - 5) / 8) = a^(2^252 - 3).
+priv fn fe_pow2523(a: [i64; 16]) -> [i64; 16] {
+    let c = a
+    loop (bit: i64 = 250) {
+        if bit < 0 { break }
+        c = fe_square(c)
+        if bit != 1 { c = fe_mul(c, a) }
+        continue(bit - 1)
+    }
+    c
+}
+
+/// The canonical (fully reduced) little-endian encoding.
+priv fn fe_pack(n: [i64; 16]) -> [u8; 32] {
+    let t = n
+    fe_carry(mut t)
+    fe_carry(mut t)
+    fe_carry(mut t)
+    for _ in 0..2u64 {
+        let m: [i64; 16] = [0; 16]
+        m[0] = t[0] - 0xffed
+        for i in 1..15u64 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let borrow = (m[15] >> 16) & 1
+        m[14] = m[14] & 0xffff
+        // No borrow means t >= p, so t - p is the reduced value.
+        if borrow == 0 { t = m }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..LIMBS {
+        out[2 * i] = (t[i] & 0xff).to_u8()
+        out[2 * i + 1] = ((t[i] >> 8) & 0xff).to_u8()
+    }
+    out
+}
+
+priv fn fe_equal(a: [i64; 16], b: [i64; 16]) -> bool { fe_pack(a) == fe_pack(b) }
+
+/// Loads y with the sign bit cleared and no reduction, as dalek's `FieldElement::from_bytes`.
+priv fn fe_unpack(bytes: [u8; 32]) -> [i64; 16] {
+    let out: [i64; 16] = [0; 16]
+    for i in 0..LIMBS {
+        out[i] = bytes[2 * i].to_i64() + bytes[2 * i + 1].to_i64() * 256
+    }
+    out[15] = out[15] & 0x7fff
+    out
+}
+
+/// True when `bytes` decompress to a curve point (ref10 `ge_frombytes`, the same test as dalek).
+pub fn is_on_curve(bytes: [u8; 32]) -> bool {
+    let y = fe_unpack(bytes)
+    let y2 = fe_square(y)
+    let num = fe_sub(y2, fe_one())
+    let den = fe_add(fe_mul(y2, CURVE_D), fe_one())
+    // x = num * den^3 * (num * den^7)^((p - 5) / 8)
+    let den2 = fe_square(den)
+    let den4 = fe_square(den2)
+    let den6 = fe_mul(den4, den2)
+    let t = fe_mul(fe_mul(den6, num), den)
+    t = fe_pow2523(t)
+    t = fe_mul(fe_mul(fe_mul(t, num), den), den)
+    let x = fe_mul(t, den)
+    if fe_equal(fe_mul(fe_square(x), den), num) { return true }
+    // The other square root, x * sqrt(-1), covers num/den = -x^2.
+    let x2 = fe_mul(x, SQRT_MINUS_ONE)
+    fe_equal(fe_mul(fe_square(x2), den), num)
+}

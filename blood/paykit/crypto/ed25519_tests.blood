@@ -1,0 +1,44 @@
+namespace paykit.crypto
+
+/// The same signer through Blood's std.crypto, only to cross-check libsodium.
+priv layer StdSigner(move seed: [u8; 32]): Signer {
+    fn public_key() -> paykit.solana.Pubkey fails { SignError } { paykit.solana.Pubkey { bytes: std.crypto.ed25519_public(seed) } }
+    fn sign(message: [u8]) -> paykit.solana.Signature fails { SignError } {
+        paykit.solana.Signature { bytes: std.crypto.ed25519_sign_bytes(seed, message) }
+    }
+}
+
+priv fn signed_by_current(message: [u8]) -> (paykit.solana.Pubkey, paykit.solana.Signature) needs { Signer } fails { SignError } {
+    (Signer.public_key()?, Signer.sign(message)?)
+}
+
+test "libsodium and std.crypto agree on keys and signatures" {
+    let seed: [u8; 32] = [7; 32]
+    let message: Vec<u8> = std.bytes.of_str("pay-kit")
+    let sodium = provide { Ed25519, Signer.Sodium(seed) } { signed_by_current(message)? }
+    let reference = provide { StdSigner(seed) } { signed_by_current(message)? }
+    assert sodium.0 == reference.0
+    assert sodium.1 == reference.1
+    assert sodium.0.to_base58() == "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB"
+}
+
+test "the verifier accepts a good signature and refuses a changed one" {
+    let seed: [u8; 32] = [9; 32]
+    let message: Vec<u8> = std.bytes.of_str("transaction")
+    provide { Ed25519, Signer.Sodium(seed) } {
+        let key = Signer.public_key()?
+        let signature = Signer.sign(message)?
+        assert Verifier.verify(key, message, signature)
+        let forged = signature
+        forged.bytes[0] = forged.bytes[0] ^ 1
+        assert !Verifier.verify(key, message, forged)
+        assert std.crypto.ed25519_verify_bytes(key.bytes, message, signature.bytes) is .Valid
+    }
+}
+
+test "a keypair file's first half is its seed" {
+    let keypair: Vec<u8> = []
+    for i in 0..64u64 { keypair.push(i.to_u8()) }
+    assert seed_of_keypair(keypair) is .Some(seed) && seed[31] == 31
+    assert seed_of_keypair([1, 2]) is .None
+}

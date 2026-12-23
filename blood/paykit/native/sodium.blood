@@ -1,0 +1,44 @@
+/// libsodium's Ed25519, through the length-checked shim in `sodium_shim.c`. Private to this
+/// package: callers use `Signer.Sodium` and `Verifier.Sodium` in `crypto/ed25519.blood`.
+namespace paykit.crypto
+
+priv extern service Sodium {
+    fn sign(mut signature: [u8], message: [u8], seed: [u8]) -> i32 = "paykit_sodium_sign";
+    fn public_key(mut public_key: [u8], seed: [u8]) -> i32 = "paykit_sodium_public_key";
+    fn verify(signature: [u8], message: [u8], public_key: [u8]) -> i32 = "paykit_sodium_verify";
+}
+
+/// The shim's status codes.
+@derive(Copy, Eq, Show)
+pub enum SodiumStatus { Ok, InitFailed, BadLength, Refused, Unknown }
+
+priv fn status_of(code: i32) -> SodiumStatus {
+    match code {
+        0 => .Ok,
+        1 => .InitFailed,
+        2 => .BadLength,
+        3 => .Refused,
+        _ => .Unknown,
+    }
+}
+
+/// The largest message the shim signs or verifies: a version-1 transaction.
+pub const MAX_SIGNED_MESSAGE_BYTES: u64 = 4096
+
+priv fn sodium_public_key(seed: [u8; 32]) -> paykit.solana.Pubkey needs { Sodium } fails { SignError } {
+    let key: [u8; 32] = [0; 32]
+    let status = status_of(Sodium.public_key(mut key, seed))
+    if status != .Ok { fail SignError { status } }
+    paykit.solana.Pubkey { bytes: key }
+}
+
+priv fn sodium_sign(seed: [u8; 32], message: [u8]) -> paykit.solana.Signature needs { Sodium } fails { SignError } {
+    let signature: [u8; 64] = [0; 64]
+    let status = status_of(Sodium.sign(mut signature, message, seed))
+    if status != .Ok { fail SignError { status } }
+    paykit.solana.Signature { bytes: signature }
+}
+
+priv fn sodium_verify(key: paykit.solana.Pubkey, message: [u8], signature: paykit.solana.Signature) -> bool needs { Sodium } {
+    status_of(Sodium.verify(signature.bytes, message, key.bytes)) == .Ok
+}
