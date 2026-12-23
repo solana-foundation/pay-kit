@@ -530,6 +530,43 @@ async def test_process_top_up_refuses_a_closing_channel_before_broadcast() -> No
     assert calls == []
 
 
+async def test_process_top_up_credits_every_distinct_sponsored_top_up() -> None:
+    """A sponsored top-up leaves the sponsor's slot 0 empty, so its
+    transaction id exists only once the server co-signs it. Keyed on the
+    client's empty slot, every later sponsored top-up replayed the first one
+    and returned success without verification or credit."""
+    state = _channel(rent_payer=SPONSOR)
+    verified: list[TopUpPayload] = []
+
+    async def verify(payload: TopUpPayload) -> None:
+        verified.append(payload)
+
+    server = await _seeded(replace(_sponsored(), verify_top_up_tx=verify), state)
+    first = await _top_up(state, 250, fee_payer=SPONSOR.pubkey())
+    second = await _top_up(state, 300, fee_payer=SPONSOR.pubkey())
+    steps = [(first, 1_250, 1), (first, 1_250, 1), (second, 1_550, 2), (second, 1_550, 2)]
+    for payload, deposit, calls in steps:
+        credited = await server.process_top_up(payload)
+        assert (credited.deposit, len(verified)) == (deposit, calls)
+    stored = await server.store().get_channel(state.channel_id)
+    assert stored is not None and len(stored.processed_topup_signatures) == 2
+    assert str(Signature.default()) not in stored.processed_topup_signatures
+
+
+async def test_process_top_up_refuses_an_invalid_sponsored_top_up_before_crediting() -> None:
+    state = _channel(rent_payer=SPONSOR)
+
+    async def verify(_: TopUpPayload) -> None:
+        return None
+
+    server = await _seeded(replace(_sponsored(), verify_top_up_tx=verify), state)
+    mismatched = replace(await _top_up(state, 250, fee_payer=SPONSOR.pubkey()), additional_amount="300")
+    with pytest.raises(ValueError, match="does not match additionalAmount"):
+        await server.process_top_up(mismatched)
+    stored = await server.store().get_channel(state.channel_id)
+    assert stored is not None and stored.deposit == 1_000 and stored.processed_topup_signatures == []
+
+
 # ── operator-signed use ────────────────────────────────────────────────────
 
 

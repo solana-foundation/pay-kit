@@ -20,11 +20,12 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.59.1",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.1",
     "tsx": "^4.23.15",
     "typescript": "^5.7.0"
   },
   "overrides": {
-    "image-size": "2.0.3"
+    "image-size": "2.0.3",
+    "ws": "8.23.1"
   }
 }

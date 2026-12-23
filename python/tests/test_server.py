@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -37,6 +39,10 @@ from solana_pay_kit.protocols.mpp.server.charge import (
 TEST_SECRET = "test-secret-key-that-is-long-enough-for-hmac-sha256"
 TEST_RECIPIENT = "11111111111111111111111111111112"
 VALID_SIGNATURE = "1111111111111111111111111111111111111111111111111111111111111111"
+# The push-mode policy table every server SDK runs (RULINGS C7).
+PUSH_POLICIES: list[dict[str, Any]] = json.loads(
+    (Path(__file__).resolve().parents[2] / "harness" / "test" / "fixtures" / "charge-push-policy.json").read_text()
+)
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 USDC_DEVNET = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
 ATA_PROGRAM = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
@@ -3012,6 +3018,38 @@ class TestAuditPushModeOptIn:
         with pytest.raises(PaymentError, match="push mode"):
             await _verify(mpp, credential, challenge)
 
+    @pytest.mark.parametrize("policy", PUSH_POLICIES, ids=[policy["name"] for policy in PUSH_POLICIES])
+    async def test_only_explicit_opt_in_accepts_a_signature(self, policy):
+        # Shared with the TypeScript and Ruby servers (RULINGS C7).
+        rpc = CountingRPC()
+        flags = {"accept_push_mode": policy["acceptPushMode"]} if "acceptPushMode" in policy else {}
+        store = MemoryStore()
+        mpp = Mpp(
+            Config(
+                recipient=TEST_RECIPIENT,
+                currency="SOL",
+                decimals=9,
+                network="devnet",
+                secret_key=TEST_SECRET,
+                rpc=rpc,
+                store=store,
+                **flags,
+            )
+        )
+        challenge = mpp.charge("0.000001")
+        credential = PaymentCredential(
+            challenge=challenge.to_echo(),
+            payload={"type": "signature", "signature": VALID_SIGNATURE},
+        )
+
+        with pytest.raises(PaymentError) as rejected:
+            await _verify(mpp, credential, challenge)
+
+        refused_by_policy = "push mode) credentials are not accepted" in str(rejected.value)
+        assert refused_by_policy is not policy["allowed"]
+        assert (rpc.get_transaction_calls > 0) is policy["allowed"]
+        assert await store.get(consumed_signature_key(VALID_SIGNATURE)) is None
+
 
 class TestSignatureReportedVersion:
     """Push-mode parity with Rust ``core::tx::check_reported_version``: the
@@ -3183,3 +3221,16 @@ class TestAuditFeeSponsoredComputeCap:
         price = MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS_FEE_SPONSORED + 1
         data = bytes([3]) + price.to_bytes(8, "little")
         _validate_compute_budget_instruction(data, 0, fee_sponsored=False)  # general cap applies
+
+
+class CountingRPC(FakeRPC):
+    """A FakeRPC that counts transaction lookups: a refused push credential
+    must be rejected before the server asks the chain for its transaction."""
+
+    def __init__(self):
+        super().__init__(tx={"meta": {"err": None}, "version": 0, "transaction": {"message": {"instructions": []}}})
+        self.get_transaction_calls = 0
+
+    async def get_transaction(self, *args, **kwargs):
+        self.get_transaction_calls += 1
+        return await super().get_transaction(*args, **kwargs)

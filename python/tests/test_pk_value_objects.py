@@ -300,15 +300,16 @@ def test_gate_inherited_accept_with_fees_leaves_none():
     assert g.has_fees()
 
 
-def test_gate_explicit_x402_with_fees_raises():
-    with pytest.raises(ProtocolIncompatibleError, match="x402 cannot be combined with fees"):
-        Gate.build(
-            name="r",
-            amount=Price.usd("0.10"),
-            default_pay_to=PAY_TO,
-            accept=(Protocol.X402, Protocol.MPP),
-            fee_within={FEE_A: Price.usd("0.01")},
-        )
+def test_gate_explicit_x402_with_fees_preserves_route_preference():
+    gate = Gate.build(
+        name="r",
+        amount=Price.usd("0.10"),
+        default_pay_to=PAY_TO,
+        accept=(Protocol.X402, Protocol.MPP),
+        fee_within={FEE_A: Price.usd("0.01")},
+    )
+    assert gate.accept == (Protocol.X402, Protocol.MPP)
+    assert gate.has_fees()
 
 
 def test_gate_empty_accept_with_fees_raises():

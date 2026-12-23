@@ -252,12 +252,12 @@ fun buildPayment(
         ?: throw IllegalArgumentException("x402 offer has an invalid amount: $amountRaw")
 
     val extra = requirement.extra
-    // Honor the top-level managed-fee-payer offer shape (feePayer toggle +
-    // feePayerKey), not just the nested extra.feePayer alias, matching the
-    // rust spine parser. effectiveFeePayerKey returns null when no managed
-    // fee payer is requested, in which case the signer pays its own fee.
+    // scheme_exact_svm.md requires `extra.feePayer` (RULINGS S1). An offer
+    // without a sponsor names nobody to co-sign and broadcast it, so it is
+    // refused rather than signed with the client paying its own fee.
     val feePayerStr = requirement.effectiveFeePayerKey
-    val feePayerKey = if (feePayerStr != null) PublicKey.fromBase58(feePayerStr) else PublicKey(signer.publicKeyBytes)
+        ?: throw IllegalArgumentException("x402 exact offer is missing the required extra.feePayer")
+    val feePayerKey = PublicKey.fromBase58(feePayerStr)
 
     val instructions = mutableListOf<Instruction>()
     instructions.add(Instructions.setComputeUnitLimit(COMPUTE_UNIT_LIMIT))

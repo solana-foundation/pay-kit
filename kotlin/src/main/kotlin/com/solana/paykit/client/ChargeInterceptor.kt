@@ -19,7 +19,9 @@ import okhttp3.Response
  *
  * A 402 with no advertised challenge, or none targeting the Solana charge
  * scheme, throws [MppException.InvalidPaymentScheme] (the MPP charge contract:
- * a 402 here is a server protocol error, not an offer the client can decline).
+ * a 402 here is a server protocol error, not an offer the client can decline),
+ * unless [missingChallenge] is [MissingChallenge.DECLINE]: then the 402 is
+ * handed on so an x402 interceptor outside this one may answer it.
  *
  * Because this is the auto-pay path — the user's wallet signs without a human
  * reviewing the challenge — the [ChargePolicy] is enforced here (audit #10,
@@ -34,15 +36,29 @@ internal class ChargeInterceptor(
     private val computeUnitPrice: Long,
     private val mintOwnerResolver: MintOwnerResolver?,
     private val policy: ChargePolicy = ChargePolicy.NONE,
-) : PaymentInterceptor() {
+    private val missingChallenge: MissingChallenge = MissingChallenge.REJECT,
+    buildFailure: BuildFailure = BuildFailure.PROPAGATE,
+) : PaymentInterceptor(buildFailure) {
+
+    /** What a 402 without a Solana charge challenge does. */
+    enum class MissingChallenge {
+        /** Throw [MppException.InvalidPaymentScheme]: MPP is the only protocol that may answer. */
+        REJECT,
+
+        /** Return no credential, so another protocol's interceptor may answer the 402. */
+        DECLINE,
+    }
 
     override fun buildCredential(response: Response, bodyText: String): PaymentCredentialHeader? {
         val advertised = response.headers(WWW_AUTHENTICATE_HEADER)
-        if (advertised.isEmpty()) {
-            throw MppException.InvalidPaymentScheme
+        val challenge = advertised.takeIf { it.isNotEmpty() }
+            ?.let { MppHeaders.selectSolanaChargeChallenge(it) }
+        if (challenge == null) {
+            return when (missingChallenge) {
+                MissingChallenge.REJECT -> throw MppException.InvalidPaymentScheme
+                MissingChallenge.DECLINE -> null
+            }
         }
-        val challenge = MppHeaders.selectSolanaChargeChallenge(advertised)
-            ?: throw MppException.InvalidPaymentScheme
         // Reuse the BlockhashProvider as the MintOwnerResolver when it
         // implements both (JsonRpcClient does), so the common single-RPC setup
         // resolves arbitrary-mint challenges without extra wiring.

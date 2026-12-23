@@ -60,7 +60,8 @@ class X402HttpClientTest {
             "network":"${Network.SOLANA_DEVNET}",
             "asset":"SOL",
             "amount":"1000",
-            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
+            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "extra":{"feePayer":"EwWqGE4ZFKLofuestmU4LDdK7XM1N4ALgdZccwYugwGd"}
         }]}"""
         return Base64.getEncoder().encodeToString(json.toByteArray())
     }
@@ -150,7 +151,8 @@ class X402HttpClientTest {
             "network":"${Network.SOLANA_DEVNET}",
             "asset":"SOL",
             "amount":"1",
-            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
+            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "extra":{"feePayer":"EwWqGE4ZFKLofuestmU4LDdK7XM1N4ALgdZccwYugwGd"}
         }]}"""
 
         server.enqueue(
@@ -216,7 +218,8 @@ class X402HttpClientTest {
             "network":"${Network.SOLANA_MAINNET}",
             "asset":"SOL",
             "amount":"1",
-            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
+            "payTo":"CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
+            "extra":{"feePayer":"EwWqGE4ZFKLofuestmU4LDdK7XM1N4ALgdZccwYugwGd"}
         }]}"""
         server.enqueue(
             MockResponse()

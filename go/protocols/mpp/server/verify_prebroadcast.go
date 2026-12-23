@@ -4,7 +4,7 @@ import (
 	solana "github.com/gagliardetto/solana-go"
 
 	"github.com/solana-foundation/pay-kit/go/paycore"
-	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
@@ -39,11 +39,8 @@ func VerifyChargeTransactionPreBroadcast(
 	if err != nil {
 		return err
 	}
-	if len(tx.Message.AddressTableLookups) > 0 {
-		return core.NewError(core.ErrCodeInvalidPayload, "v0 transactions with address lookup tables are not supported")
-	}
 	feeSponsored := details.FeePayer != nil && *details.FeePayer
-	if err := validateComputeBudgetInstructions(tx, feeSponsored); err != nil {
+	if err := verifyChargeEnvelope(tx, request.Currency, details, feeSponsored); err != nil {
 		return err
 	}
 	if err := CheckNetworkBlockhash(network, tx.Message.RecentBlockhash.String()); err != nil {
@@ -57,7 +54,7 @@ func VerifyChargeTransactionPreBroadcast(
 	if err != nil {
 		return core.WrapError(core.ErrCodeInvalidConfig, "invalid recipient", err)
 	}
-	if err := verifyTransfersAgainstChallenge(tx, amount, request.Currency, recipient, request.ExternalID, details); err != nil {
+	if err := verifyTransfersAgainstChallenge(tx.SolanaView(), amount, request.Currency, recipient, request.ExternalID, details); err != nil {
 		return err
 	}
 	var serverFeePayer *solana.PublicKey
@@ -77,20 +74,67 @@ func VerifyChargeTransactionPreBroadcast(
 // fee-payer key when it sponsors fees: it must be account zero, whose slot
 // the server overwrites when it co-signs. Both the pre-broadcast verifier
 // and the live verifyTransaction call it.
-func verifyClientSignatures(tx *solana.Transaction, serverFeePayer *solana.PublicKey) error {
-	if err := solanatx.VerifyClientSignatures(tx, serverFeePayer); err != nil {
+func verifyClientSignatures(tx *txv1.Transaction, serverFeePayer *solana.PublicKey) error {
+	if err := tx.VerifyClientSignatures(serverFeePayer); err != nil {
 		return core.WrapError(core.ErrCodeInvalidPayload, "invalid payload: verify client signatures", err)
 	}
 	return nil
 }
 
 // decodeCredentialTransaction decodes a client-supplied credential
-// transaction through the shared version policy (legacy and v0 accepted).
+// transaction of any message version; verifyChargeEnvelope admits it.
 // Every decode failure is reported as an invalid payload.
-func decodeCredentialTransaction(transactionBase64 string) (*solana.Transaction, error) {
-	tx, err := solanatx.DecodeTransactionBase64(transactionBase64)
+func decodeCredentialTransaction(transactionBase64 string) (*txv1.Transaction, error) {
+	tx, err := txv1.DecodeBase64(transactionBase64)
 	if err != nil {
 		return nil, &core.Error{Code: core.ErrCodeInvalidPayload, Message: err.Error(), Err: err}
 	}
 	return tx, nil
+}
+
+// verifyChargeEnvelope runs the checks that precede the instruction walk
+// (Rust verify_versioned_transaction_pre_broadcast). Envelope first: a
+// message version the challenge advertises in
+// methodDetails.transactionVersions ([0] when absent; a legacy message is
+// refused outright: "servers MUST NOT advertise \"legacy\" and MUST reject
+// a legacy message"), no address lookup tables, and the version's size,
+// account, instruction and signature limits. Then the compute budget where
+// the version carries it: ComputeBudget instructions on version 0, the
+// header on version 1 held to the same caps (and with the maximum
+// loaded-account data budget the kit builds). Last, ataCreationRequired is
+// only meaningful on an SPL charge.
+func verifyChargeEnvelope(tx *txv1.Transaction, currency string, details paycore.MethodDetails, feeSponsored bool) error {
+	accepted := txv1.Accepted(details.TransactionVersions)
+	if tx.Message.Format == txv1.FormatLegacy {
+		return core.NewError(paycore.ErrCodeUnsupportedTxVersion,
+			"legacy transaction version is not accepted; servers MUST reject a legacy message")
+	}
+	if _, err := txv1.CheckEnvelope(tx, accepted); err != nil {
+		if txv1.IsKind(err, txv1.KindUnsupportedVersion) {
+			return core.WrapError(paycore.ErrCodeUnsupportedTxVersion, "unsupported transaction version", err)
+		}
+		return core.WrapError(core.ErrCodeInvalidPayload, "invalid payload", err)
+	}
+	priceCap := maxComputeUnitPriceMicroLamports
+	if feeSponsored {
+		priceCap = maxComputeUnitPriceMicroLamportsFeeSponsored
+	}
+	if tx.Message.Format == txv1.FormatV1 {
+		if err := txv1.RejectV1HeapRequest(&tx.Message); err != nil {
+			return core.WrapError(core.ErrCodeInvalidPayload, "invalid payload", err)
+		}
+		if err := txv1.CheckV1BudgetCaps(&tx.Message, maxComputeUnitLimit, priceCap, txv1.LoadedMaximum); err != nil {
+			return core.WrapError(core.ErrCodeComputeBudgetExceeded, "invalid payload", err)
+		}
+	} else if err := validateComputeBudgetInstructions(tx.SolanaView(), feeSponsored); err != nil {
+		return err
+	}
+	if isNativeSOL(currency) {
+		for _, split := range details.Splits {
+			if split.AtaCreationRequired != nil && *split.AtaCreationRequired {
+				return core.NewError(core.ErrCodeInvalidPayload, "ataCreationRequired requires an SPL token charge")
+			}
+		}
+	}
+	return nil
 }

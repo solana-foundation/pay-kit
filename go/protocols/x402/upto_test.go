@@ -40,23 +40,32 @@ func uptoRequirements() UptoRequirements {
 	}
 }
 
-func uptoPayload() UptoPayload {
-	return UptoPayload{
+func uptoPayload() ParsedUptoPayload {
+	return ParsedUptoPayload{
 		From:             "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
 		MaxAmount:        "1000000",
-		ExpiresAt:        4102444800,
+		ExpiresAt:        1200,
 		ValidAfter:       0,
-		Nonce:            "7",
+		Nonce:            7,
 		ChannelID:        "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY",
 		Deposit:          "1000000",
 		AuthorizedSigner: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
-		OpenSlot:         "55555",
+		OpenSlot:         55555,
 		OpenTransaction:  "dGVzdA==",
 	}
 }
 
+func uptoWirePayload() UptoPayload {
+	p := uptoPayload()
+	return UptoPayload{
+		From: p.From, MaxAmount: p.MaxAmount, ExpiresAt: p.ExpiresAt, ValidAfter: p.ValidAfter, Nonce: "7",
+		ChannelID: p.ChannelID, Deposit: p.Deposit, AuthorizedSigner: p.AuthorizedSigner, OpenSlot: "55555",
+		OpenTransaction: p.OpenTransaction,
+	}
+}
+
 func TestVerifyUptoPayloadAcceptsValid(t *testing.T) {
-	err := VerifyUptoPayload(uptoPayload(), uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
+	err := VerifyUptoPayload(uptoPayload(), uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
 	if err != nil {
 		t.Fatalf("expected valid payload to pass, got %v", err)
 	}
@@ -65,7 +74,7 @@ func TestVerifyUptoPayloadAcceptsValid(t *testing.T) {
 func TestVerifyUptoPayloadRejectsMaxMismatch(t *testing.T) {
 	p := uptoPayload()
 	p.MaxAmount = "999999"
-	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
+	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
 	if err == nil || !strings.Contains(err.Error(), "amount mismatch") {
 		t.Fatalf("expected amount mismatch, got %v", err)
 	}
@@ -74,8 +83,8 @@ func TestVerifyUptoPayloadRejectsMaxMismatch(t *testing.T) {
 func TestVerifyUptoPayloadRejectsDepositBelowCeiling(t *testing.T) {
 	p := uptoPayload()
 	p.Deposit = "500000"
-	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
-	if err == nil || !strings.Contains(err.Error(), "must equal the authorized maximum") {
+	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
+	if err == nil || !strings.Contains(err.Error(), "!= authorized maximum") {
 		t.Fatalf("expected deposit below ceiling, got %v", err)
 	}
 }
@@ -83,8 +92,8 @@ func TestVerifyUptoPayloadRejectsDepositBelowCeiling(t *testing.T) {
 func TestVerifyUptoPayloadRejectsDepositAboveCeiling(t *testing.T) {
 	p := uptoPayload()
 	p.Deposit = "1000001"
-	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
-	if err == nil || !strings.Contains(err.Error(), "must equal the authorized maximum") {
+	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
+	if err == nil || !strings.Contains(err.Error(), "!= authorized maximum") {
 		t.Fatalf("expected deposit above ceiling, got %v", err)
 	}
 }
@@ -92,7 +101,7 @@ func TestVerifyUptoPayloadRejectsDepositAboveCeiling(t *testing.T) {
 func TestVerifyUptoPayloadRejectsExpired(t *testing.T) {
 	p := uptoPayload()
 	p.ExpiresAt = 500
-	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
+	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
 	if err == nil || !strings.Contains(err.Error(), "authorization expired") {
 		t.Fatalf("expected expired, got %v", err)
 	}
@@ -101,12 +110,12 @@ func TestVerifyUptoPayloadRejectsExpired(t *testing.T) {
 func TestVerifyUptoPayloadRejectsZeroOrBoundaryExpiry(t *testing.T) {
 	p := uptoPayload()
 	p.ExpiresAt = 0
-	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
+	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
 	if err == nil || !strings.Contains(err.Error(), "authorization expired") {
 		t.Fatalf("expected zero expiry rejection, got %v", err)
 	}
 	p.ExpiresAt = 1000
-	err = VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
+	err = VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
 	if err == nil || !strings.Contains(err.Error(), "authorization expired") {
 		t.Fatalf("expected boundary expiry rejection, got %v", err)
 	}
@@ -115,7 +124,7 @@ func TestVerifyUptoPayloadRejectsZeroOrBoundaryExpiry(t *testing.T) {
 func TestVerifyUptoPayloadRejectsNotYetActive(t *testing.T) {
 	p := uptoPayload()
 	p.ValidAfter = 2000
-	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
+	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
 	if err == nil || !strings.Contains(err.Error(), "not yet active") {
 		t.Fatalf("expected not yet active, got %v", err)
 	}
@@ -124,7 +133,7 @@ func TestVerifyUptoPayloadRejectsNotYetActive(t *testing.T) {
 func TestVerifyUptoPayloadRejectsWrongSigner(t *testing.T) {
 	p := uptoPayload()
 	p.AuthorizedSigner = "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
-	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000)
+	err := VerifyUptoPayload(p, uptoRequirements(), "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", 1000, DefaultMaxChannelLifetimeSeconds)
 	if err == nil || !strings.Contains(err.Error(), "receiver authorizer") {
 		t.Fatalf("expected wrong signer, got %v", err)
 	}
@@ -243,7 +252,7 @@ func TestParseUptoPaymentSignatureValid(t *testing.T) {
 	envelope := UptoSignatureEnvelope{
 		X402Version: X402Version,
 		Scheme:      UptoScheme,
-		Payload:     uptoPayload(),
+		Payload:     uptoWirePayload(),
 	}
 	raw, _ := json.Marshal(envelope)
 	encoded := base64.StdEncoding.EncodeToString(raw)
@@ -267,7 +276,7 @@ func TestParseUptoPaymentSignatureAcceptsUpstreamV2Envelope(t *testing.T) {
 	envelope := UptoSignatureEnvelope{
 		X402Version: X402Version,
 		Accepted:    accepted,
-		Payload:     uptoPayload(),
+		Payload:     uptoWirePayload(),
 	}
 	raw, _ := json.Marshal(envelope)
 	encoded := base64.StdEncoding.EncodeToString(raw)
@@ -284,7 +293,7 @@ func TestParseUptoPaymentSignatureAcceptsUpstreamV2Envelope(t *testing.T) {
 }
 
 func TestParseUptoPaymentSignatureRejectsWrongScheme(t *testing.T) {
-	envelope := UptoSignatureEnvelope{X402Version: X402Version, Scheme: "exact", Payload: uptoPayload()}
+	envelope := UptoSignatureEnvelope{X402Version: X402Version, Scheme: "exact", Payload: uptoWirePayload()}
 	raw, _ := json.Marshal(envelope)
 	encoded := base64.StdEncoding.EncodeToString(raw)
 	_, err := ParseUptoPaymentSignature(encoded)
@@ -402,195 +411,6 @@ func TestGateDefaultsKindToFixed(t *testing.T) {
 	}
 }
 
-// ── Open instruction validation tests ──
-
-func TestValidateUptoOpenInstructionAcceptsWellFormed(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	payee := testutil.NewPrivateKey().PublicKey()
-	mint := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	params := paymentchannels.OpenChannelParams{
-		Payer: payer, RentPayer: operator, Payee: payee, Mint: mint, AuthorizedSigner: operator,
-		Salt: 7, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
-		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
-	}
-	channel, _, err := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_555)
-	if err != nil {
-		t.Fatalf("FindChannelPDA: %v", err)
-	}
-	ix, err := paymentchannels.BuildOpenInstruction(params)
-	if err != nil {
-		t.Fatalf("BuildOpenInstruction: %v", err)
-	}
-	tx, err := solanatx.NewV0Transaction([]solana.Instruction{ix}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(payer))
-	if err != nil {
-		t.Fatalf("NewTransaction: %v", err)
-	}
-	err = validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", uint64Ptr(55_555))
-	if err != nil {
-		t.Fatalf("expected valid open to pass, got %v", err)
-	}
-}
-
-func TestValidateUptoOpenInstructionRejectsWrongRentPayer(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	payee := testutil.NewPrivateKey().PublicKey()
-	mint := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	wrongRentPayer := testutil.NewPrivateKey().PublicKey()
-	params := paymentchannels.OpenChannelParams{
-		Payer: payer, RentPayer: wrongRentPayer, Payee: payee, Mint: mint, AuthorizedSigner: operator,
-		Salt: 7, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
-		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
-	}
-	channel, _, _ := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_555)
-	ix, err := paymentchannels.BuildOpenInstruction(params)
-	if err != nil {
-		t.Fatalf("BuildOpenInstruction: %v", err)
-	}
-	tx, err := solanatx.NewV0Transaction([]solana.Instruction{ix}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(wrongRentPayer))
-	if err != nil {
-		t.Fatalf("NewTransaction: %v", err)
-	}
-	err = validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", uint64Ptr(55_555))
-	if err == nil || !strings.Contains(err.Error(), "rent_payer mismatch") {
-		t.Fatalf("expected rent_payer mismatch, got %v", err)
-	}
-}
-
-func TestValidateUptoOpenInstructionRejectsForeignProgram(t *testing.T) {
-	operator := testutil.NewPrivateKey().PublicKey()
-	system := solana.SystemProgramID
-	evil := solana.NewInstruction(system, solana.AccountMetaSlice{}, []byte{2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
-	tx, err := solanatx.NewV0Transaction([]solana.Instruction{evil}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operator))
-	if err != nil {
-		t.Fatalf("NewTransaction: %v", err)
-	}
-	err = validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, operator, operator, operator, solana.TokenProgramID, operator, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", nil)
-	if err == nil || !strings.Contains(err.Error(), "unexpected program") {
-		t.Fatalf("expected foreign program rejection, got %v", err)
-	}
-}
-
-func TestValidateUptoOpenInstructionRejectsExtraInstructions(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	payee := testutil.NewPrivateKey().PublicKey()
-	mint := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	params := paymentchannels.OpenChannelParams{
-		Payer: payer, RentPayer: operator, Payee: payee, Mint: mint, AuthorizedSigner: operator,
-		Salt: 7, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
-		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
-	}
-	channel, _, _ := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_555)
-	ix, _ := paymentchannels.BuildOpenInstruction(params)
-	extra := solana.NewInstruction(solana.SystemProgramID, solana.AccountMetaSlice{}, nil)
-	tx, err := solanatx.NewV0Transaction([]solana.Instruction{ix, extra}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(payer))
-	if err != nil {
-		t.Fatalf("NewTransaction: %v", err)
-	}
-	err = validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", uint64Ptr(55_555))
-	if err == nil || !strings.Contains(err.Error(), "exactly one instruction") {
-		t.Fatalf("expected extra instruction rejection, got %v", err)
-	}
-}
-
-func TestValidateUptoOpenInstructionRejectsWrongPayee(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	payee := testutil.NewPrivateKey().PublicKey()
-	mint := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	params := paymentchannels.OpenChannelParams{
-		Payer: payer, RentPayer: operator, Payee: payee, Mint: mint, AuthorizedSigner: operator,
-		Salt: 7, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
-		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
-	}
-	channel, _, _ := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_555)
-	ix, _ := paymentchannels.BuildOpenInstruction(params)
-	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{ix}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(payer))
-	wrongPayee := testutil.NewPrivateKey().PublicKey()
-	err := validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, wrongPayee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", uint64Ptr(55_555))
-	if err == nil || !strings.Contains(err.Error(), "payee mismatch") {
-		t.Fatalf("expected payee mismatch, got %v", err)
-	}
-}
-
-func uint64Ptr(v uint64) *uint64 { return &v }
-
-func TestValidateUptoOpenInstructionBindsOpenArgs(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	payee := testutil.NewPrivateKey().PublicKey()
-	mint := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	params := paymentchannels.OpenChannelParams{
-		Payer: payer, RentPayer: operator, Payee: payee, Mint: mint, AuthorizedSigner: operator,
-		Salt: 7, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
-		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
-	}
-	channel, _, _ := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_555)
-	ix, _ := paymentchannels.BuildOpenInstruction(params)
-	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{ix}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(payer))
-
-	check := func(maxAmount uint64, recentSlot *uint64) error {
-		return validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, channel, maxAmount, DefaultUptoWithdrawDelaySeconds, "7", "55555", recentSlot)
-	}
-	// Payload nonce and openSlot bind to the open instruction seeds.
-	if err := validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "8", "55555", uint64Ptr(55_555)); err == nil || !strings.Contains(err.Error(), "payload nonce") {
-		t.Fatalf("expected nonce binding rejection, got %v", err)
-	}
-	if err := validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55556", uint64Ptr(55_555)); err == nil || !strings.Contains(err.Error(), "payload openSlot") {
-		t.Fatalf("expected openSlot binding rejection, got %v", err)
-	}
-	if err := validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds+1, "7", "55555", uint64Ptr(55_555)); err == nil || !strings.Contains(err.Error(), "withdraw delay") {
-		t.Fatalf("expected withdraw delay binding rejection, got %v", err)
-	}
-	// Deposit must equal the authorized maximum.
-	if err := check(1_000_001, uint64Ptr(55_555)); err == nil || !strings.Contains(err.Error(), "authorized maximum") {
-		t.Fatalf("expected deposit binding rejection, got %v", err)
-	}
-	// openSlot ahead of the challenged recentSlot rejects.
-	if err := check(1_000_000, uint64Ptr(55_554)); err == nil || !strings.Contains(err.Error(), "ahead of the challenged") {
-		t.Fatalf("expected future-slot rejection, got %v", err)
-	}
-	// openSlot outside the 1500-slot freshness window rejects.
-	if err := check(1_000_000, uint64Ptr(55_555+1501)); err == nil || !strings.Contains(err.Error(), "freshness window") {
-		t.Fatalf("expected stale-slot rejection, got %v", err)
-	}
-	// At the window edge (and with an unknown challenged slot) it verifies.
-	if err := check(1_000_000, uint64Ptr(55_555+1500)); err != nil {
-		t.Fatalf("window edge must verify: %v", err)
-	}
-	if err := check(1_000_000, nil); err != nil {
-		t.Fatalf("nil challenged slot must skip the window check: %v", err)
-	}
-	// A channel account that is not the PDA derived from the args fails the
-	// bind (the slot-5 account check fires first on the mismatch).
-	other, _, _ := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_556)
-	if err := validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.TokenProgramID, other, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", uint64Ptr(55_555)); err == nil || !strings.Contains(err.Error(), "channel") {
-		t.Fatalf("expected channel PDA binding rejection, got %v", err)
-	}
-}
-
-func TestValidateUptoOpenInstructionRejectsWrongTokenProgram(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	payee := testutil.NewPrivateKey().PublicKey()
-	mint := testutil.NewPrivateKey().PublicKey()
-	operator := testutil.NewPrivateKey().PublicKey()
-	params := paymentchannels.OpenChannelParams{
-		Payer: payer, RentPayer: operator, Payee: payee, Mint: mint, AuthorizedSigner: operator,
-		Salt: 7, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
-		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
-	}
-	channel, _, _ := paymentchannels.FindChannelPDA(payer, payee, mint, operator, 7, 55_555)
-	ix, _ := paymentchannels.BuildOpenInstruction(params)
-	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{ix}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(payer))
-
-	err := validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), operator, operator, payer, payee, mint, solana.Token2022ProgramID, channel, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", uint64Ptr(55_555))
-	if err == nil || (!strings.Contains(err.Error(), "payer_token_account mismatch") && !strings.Contains(err.Error(), "token_program mismatch")) {
-		t.Fatalf("expected token program binding rejection, got %v", err)
-	}
-}
-
 // ── Engine VerifyOpen / SettleActual with fake RPC ──
 
 // signerSigner wraps a solana.PrivateKey to satisfy paykit.Signer.
@@ -621,8 +441,11 @@ func newUptoTestRPC() *uptoTestRPC {
 	}
 }
 
+// GetAccountInfoWithOpts serves a registered channel account only once a
+// transaction was sent: the open creates it, so before broadcast the PDA is
+// empty.
 func (r *uptoTestRPC) GetAccountInfoWithOpts(_ context.Context, account solana.PublicKey, _ *rpc.GetAccountInfoOpts) (*rpc.GetAccountInfoResult, error) {
-	if data, ok := r.channels[account.String()]; ok {
+	if data, ok := r.channels[account.String()]; ok && len(r.Sent) > 0 {
 		return &rpc.GetAccountInfoResult{
 			Value: &rpc.Account{
 				Owner: paymentchannels.ProgramPubkey(),
@@ -667,6 +490,7 @@ func TestUptoVerifyOpenAndSettle(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, err := paymentchannels.BuildOpenInstruction(params)
 	if err != nil {
@@ -690,7 +514,7 @@ func TestUptoVerifyOpenAndSettle(t *testing.T) {
 
 	// Build the fake RPC with the channel account.
 	fakeRPC := newUptoTestRPC()
-	distHashArr := distributionHash(singleSplitTo(payee))
+	distHashArr := DistributionHash(singleSplitTo(payee))
 	channelAccount := &pcgen.Channel{
 		Discriminator:    uint8(pcgen.AccountDiscriminator_Channel),
 		Version:          0,
@@ -729,12 +553,11 @@ func TestUptoVerifyOpenAndSettle(t *testing.T) {
 	// Build the payment signature header.
 	envelope := UptoSignatureEnvelope{
 		X402Version: X402Version,
-		Scheme:      UptoScheme,
-		Network:     "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+		Accepted:    uptoAccepted(t, engine),
 		Payload: UptoPayload{
 			From:             payerKey.PublicKey().String(),
 			MaxAmount:        "1000000",
-			ExpiresAt:        time.Now().Add(1 * time.Hour).Unix(),
+			ExpiresAt:        time.Now().Add(time.Minute).Unix(),
 			ValidAfter:       0,
 			Nonce:            "7",
 			ChannelID:        channel.String(),
@@ -777,8 +600,10 @@ func TestUptoVerifyOpenAndSettle(t *testing.T) {
 		t.Fatalf("sent transactions = %d, want 2 (open + settlement)", len(fakeRPC.Sent))
 	}
 	settlementTx := fakeRPC.Sent[1]
-	if len(settlementTx.Message.Instructions) != 6 {
-		t.Fatalf("settlement instructions = %d, want 6", len(settlementTx.Message.Instructions))
+	// Ed25519 verify, settle_and_seal, payee and treasury ATA creates,
+	// distribute: the recipient account is never created at settlement.
+	if len(settlementTx.Message.Instructions) != 5 {
+		t.Fatalf("settlement instructions = %d, want 5", len(settlementTx.Message.Instructions))
 	}
 	if got := settlementTx.Message.Instructions[1].Data[0]; got != 4 {
 		t.Fatalf("settlement instruction discriminator = %d, want settle_and_seal(4)", got)
@@ -786,7 +611,7 @@ func TestUptoVerifyOpenAndSettle(t *testing.T) {
 	if got := settlementTx.Message.Instructions[1].Data[1]; got != 1 {
 		t.Fatalf("settle_and_seal hasVoucher = %d, want 1", got)
 	}
-	for _, idx := range []int{2, 3, 4} {
+	for _, idx := range []int{2, 3} {
 		if program := settlementTx.Message.AccountKeys[settlementTx.Message.Instructions[idx].ProgramIDIndex]; !program.Equals(solana.SPLAssociatedTokenAccountProgramID) {
 			t.Fatalf("instruction %d program = %s, want ATA program", idx, program)
 		}
@@ -794,7 +619,7 @@ func TestUptoVerifyOpenAndSettle(t *testing.T) {
 			t.Fatalf("instruction %d discriminator = %d, want create idempotent ATA(1)", idx, got)
 		}
 	}
-	if got := settlementTx.Message.Instructions[5].Data[0]; got != 7 {
+	if got := settlementTx.Message.Instructions[4].Data[0]; got != 7 {
 		t.Fatalf("distribute instruction discriminator = %d, want distribute(7)", got)
 	}
 }
@@ -810,6 +635,7 @@ func TestUptoVerifyOpenRejectsClientFeePayer(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	})
 	if err != nil {
 		t.Fatalf("BuildOpenInstruction: %v", err)
@@ -832,12 +658,11 @@ func TestUptoVerifyOpenRejectsClientFeePayer(t *testing.T) {
 	engine.SetRPCForTests(fakeRPC)
 	envelope := UptoSignatureEnvelope{
 		X402Version: X402Version,
-		Scheme:      UptoScheme,
-		Network:     "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+		Accepted:    uptoAccepted(t, engine),
 		Payload: UptoPayload{
 			From:             payerKey.PublicKey().String(),
 			MaxAmount:        "1000000",
-			ExpiresAt:        time.Now().Add(time.Hour).Unix(),
+			ExpiresAt:        time.Now().Add(time.Minute).Unix(),
 			ChannelID:        channel.String(),
 			Deposit:          "1000000",
 			Nonce:            "7",
@@ -867,6 +692,7 @@ func TestUptoVerifyOpenRejectsInFlightReplay(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
@@ -874,7 +700,7 @@ func TestUptoVerifyOpenRejectsInFlightReplay(t *testing.T) {
 	txBase64, _ := solanatx.EncodeTransactionBase64(tx)
 
 	fakeRPC := newUptoTestRPC()
-	distHashArr2 := distributionHash(singleSplitTo(payee))
+	distHashArr2 := DistributionHash(singleSplitTo(payee))
 	fakeRPC.addChannel(channel, &pcgen.Channel{
 		Discriminator: uint8(pcgen.AccountDiscriminator_Channel), Status: uint8(pcgen.ChannelStatus_Open),
 		Salt: salt, Deposit: 1_000_000, GracePeriod: 900, DistributionHash: distHashArr2,
@@ -891,10 +717,10 @@ func TestUptoVerifyOpenRejectsInFlightReplay(t *testing.T) {
 	engine.SetRPCForTests(fakeRPC)
 
 	envelope := UptoSignatureEnvelope{
-		X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+		X402Version: X402Version, Accepted: uptoAccepted(t, engine),
 		Payload: UptoPayload{
 			From:      payerKey.PublicKey().String(),
-			MaxAmount: "1000000", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+			MaxAmount: "1000000", ExpiresAt: time.Now().Add(time.Minute).Unix(),
 			ChannelID: channel.String(), Deposit: "1000000",
 			Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 		},
@@ -907,11 +733,14 @@ func TestUptoVerifyOpenRejectsInFlightReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first VerifyOpen: %v", err)
 	}
-	// In-flight: the guard hasn't been released (verified is still alive).
-	// A concurrent open for the same channel must be rejected.
+	// A replay of the same open is refused: the channel now exists on chain
+	// (Phase 3 step 4), and the in-flight guard still holds it.
 	_, err = engine.VerifyOpen(context.Background(), header, "1.00")
-	if err == nil || !strings.Contains(err.Error(), "already being processed") {
-		t.Fatalf("expected in-flight rejection, got %v", err)
+	if UptoReasonOf(err) != UptoRejectChannelAlreadyOpen {
+		t.Fatalf("expected channel-already-open rejection, got %v", err)
+	}
+	if _, err := engine.reserveChannel(channel); err == nil || !strings.Contains(err.Error(), "already being processed") {
+		t.Fatalf("expected the in-flight guard to hold the channel, got %v", err)
 	}
 	// Release the guard by settling.
 	_, _ = engine.SettleActual(context.Background(), verified, 1)
@@ -1082,10 +911,14 @@ func TestVerifyOpenRejectsInvalidJSON(t *testing.T) {
 func TestVerifyOpenRejectsWrongScheme(t *testing.T) {
 	signer := testutil.NewPrivateKey()
 	engine := newUptoEngineWithSigner(t, signer)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: "exact", Payload: uptoPayload()}
+	var accepted map[string]any
+	_ = json.Unmarshal(uptoAccepted(t, engine), &accepted)
+	accepted["scheme"] = "exact"
+	acceptedRaw, _ := json.Marshal(accepted)
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: acceptedRaw, Payload: uptoWirePayload()}
 	raw, _ := json.Marshal(env)
 	_, err := engine.VerifyOpen(context.Background(), base64.StdEncoding.EncodeToString(raw), "1.00")
-	if err == nil || !strings.Contains(err.Error(), "invalid payload type") {
+	if err == nil || UptoReasonOf(err) != UptoRejectAcceptedMismatch {
 		t.Fatalf("expected wrong scheme, got %v", err)
 	}
 }
@@ -1093,14 +926,20 @@ func TestVerifyOpenRejectsWrongScheme(t *testing.T) {
 func TestVerifyOpenRejectsMissingOpenTransaction(t *testing.T) {
 	signer := testutil.NewPrivateKey()
 	engine := newUptoEngineWithSigner(t, signer)
-	payload := uptoPayload()
+	payload := uptoWirePayload()
 	payload.OpenTransaction = ""
 	payload.AuthorizedSigner = engine.ReceiverAuthorizer()
 	payload.ChannelID = signer.PublicKey().String()
 	payload.From = signer.PublicKey().String()
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: payload}
+	payload.ExpiresAt = time.Now().Unix() + 60
+	accepted, err := engine.UptoRequirements("1.00")
+	if err != nil {
+		t.Fatalf("UptoRequirements: %v", err)
+	}
+	acceptedRaw, _ := json.Marshal(accepted)
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: acceptedRaw, Payload: payload}
 	raw, _ := json.Marshal(env)
-	_, err := engine.VerifyOpen(context.Background(), base64.StdEncoding.EncodeToString(raw), "1.00")
+	_, err = engine.VerifyOpen(context.Background(), base64.StdEncoding.EncodeToString(raw), "1.00")
 	if err == nil || !strings.Contains(err.Error(), "requires openTransaction") {
 		t.Fatalf("expected missing openTransaction, got %v", err)
 	}
@@ -1109,14 +948,20 @@ func TestVerifyOpenRejectsMissingOpenTransaction(t *testing.T) {
 func TestVerifyOpenRejectsInvalidOpenTransactionBase64(t *testing.T) {
 	signer := testutil.NewPrivateKey()
 	engine := newUptoEngineWithSigner(t, signer)
-	payload := uptoPayload()
+	payload := uptoWirePayload()
 	payload.OpenTransaction = "!!!not-base64!!!"
 	payload.ChannelID = signer.PublicKey().String()
 	payload.From = signer.PublicKey().String()
 	payload.AuthorizedSigner = engine.ReceiverAuthorizer()
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: payload}
+	payload.ExpiresAt = time.Now().Unix() + 60
+	accepted, err := engine.UptoRequirements("1.00")
+	if err != nil {
+		t.Fatalf("UptoRequirements: %v", err)
+	}
+	acceptedRaw, _ := json.Marshal(accepted)
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: acceptedRaw, Payload: payload}
 	raw, _ := json.Marshal(env)
-	_, err := engine.VerifyOpen(context.Background(), base64.StdEncoding.EncodeToString(raw), "1.00")
+	_, err = engine.VerifyOpen(context.Background(), base64.StdEncoding.EncodeToString(raw), "1.00")
 	if err == nil || !strings.Contains(err.Error(), "invalid transaction") {
 		t.Fatalf("expected invalid transaction, got %v", err)
 	}
@@ -1151,16 +996,6 @@ func TestUptoRequirementsMaxAmountError(t *testing.T) {
 	}
 }
 
-func TestValidateUptoOpenInstructionRejectsNonOpenDiscriminator(t *testing.T) {
-	payer := testutil.NewPrivateKey().PublicKey()
-	evil := solana.NewInstruction(paymentchannels.ProgramPubkey(), solana.AccountMetaSlice{}, []byte{99})
-	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{evil}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(payer))
-	err := validateUptoOpenInstruction(tx, paymentchannels.ProgramPubkey(), payer, payer, payer, payer, payer, solana.TokenProgramID, payer, 1_000_000, DefaultUptoWithdrawDelaySeconds, "7", "55555", nil)
-	if err == nil || !strings.Contains(err.Error(), "not a channel-open") {
-		t.Fatalf("expected non-open discriminator rejection, got %v", err)
-	}
-}
-
 func TestSignPaykitTransactionRejectsWrongSigner(t *testing.T) {
 	signer := testutil.NewPrivateKey()
 	// Build a transaction with a different fee payer so the signer is not
@@ -1178,6 +1013,20 @@ func TestSignPaykitTransactionRejectsWrongSigner(t *testing.T) {
 }
 
 // ── Helpers ──
+
+// uptoAccepted is the accepted echo of the engine's 1.00 offer.
+func uptoAccepted(t *testing.T, engine *X402Upto) json.RawMessage {
+	t.Helper()
+	requirements, err := engine.UptoRequirements("1.00")
+	if err != nil {
+		t.Fatalf("UptoRequirements: %v", err)
+	}
+	raw, err := json.Marshal(requirements)
+	if err != nil {
+		t.Fatalf("marshal accepted: %v", err)
+	}
+	return raw
+}
 
 func newUptoEngineWithSigner(t *testing.T, signer solana.PrivateKey) *X402Upto {
 	t.Helper()
@@ -1208,12 +1057,13 @@ func TestUptoVerifyOpenRejectsChannelNotOpen(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
 	solanatx.SignTransaction(tx, payerSigner{payerKey})
 	txBase64, _ := solanatx.EncodeTransactionBase64(tx)
-	distHashArr := distributionHash(singleSplitTo(payee))
+	distHashArr := DistributionHash(singleSplitTo(payee))
 	fakeRPC := newUptoTestRPC()
 	fakeRPC.addChannel(channel, &pcgen.Channel{
 		Discriminator: uint8(pcgen.AccountDiscriminator_Channel), Status: uint8(pcgen.ChannelStatus_Sealed),
@@ -1227,9 +1077,9 @@ func TestUptoVerifyOpenRejectsChannelNotOpen(t *testing.T) {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	})
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1252,12 +1102,13 @@ func TestUptoVerifyOpenRejectsMintMismatch(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
 	solanatx.SignTransaction(tx, payerSigner{payerKey})
 	txBase64, _ := solanatx.EncodeTransactionBase64(tx)
-	distHashArr := distributionHash(singleSplitTo(payee))
+	distHashArr := DistributionHash(singleSplitTo(payee))
 	fakeRPC := newUptoTestRPC()
 	fakeRPC.addChannel(channel, &pcgen.Channel{
 		Discriminator: uint8(pcgen.AccountDiscriminator_Channel), Status: uint8(pcgen.ChannelStatus_Open),
@@ -1271,9 +1122,9 @@ func TestUptoVerifyOpenRejectsMintMismatch(t *testing.T) {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	})
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1295,12 +1146,13 @@ func TestUptoVerifyOpenRejectsWrongPayer(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
 	solanatx.SignTransaction(tx, payerSigner{payerKey})
 	txBase64, _ := solanatx.EncodeTransactionBase64(tx)
-	distHashArr := distributionHash(singleSplitTo(payee))
+	distHashArr := DistributionHash(singleSplitTo(payee))
 	fakeRPC := newUptoTestRPC()
 	fakeRPC.addChannel(channel, &pcgen.Channel{
 		Discriminator: uint8(pcgen.AccountDiscriminator_Channel), Status: uint8(pcgen.ChannelStatus_Open),
@@ -1314,9 +1166,9 @@ func TestUptoVerifyOpenRejectsWrongPayer(t *testing.T) {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	})
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1341,6 +1193,7 @@ func TestUptoVerifyOpenAcceptsLegacyOpenTransaction(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	blockhash := solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h")
@@ -1364,7 +1217,7 @@ func TestUptoVerifyOpenAcceptsLegacyOpenTransaction(t *testing.T) {
 		Salt:             salt,
 		Deposit:          1_000_000,
 		GracePeriod:      900,
-		DistributionHash: distributionHash(singleSplitTo(payee)),
+		DistributionHash: DistributionHash(singleSplitTo(payee)),
 		Payer:            payerKey.PublicKey(),
 		Payee:            payee,
 		AuthorizedSigner: operatorKey.PublicKey(),
@@ -1382,9 +1235,9 @@ func TestUptoVerifyOpenAcceptsLegacyOpenTransaction(t *testing.T) {
 		t.Fatalf("NewX402Upto: %v", err)
 	}
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1412,12 +1265,13 @@ func TestUptoVerifyOpenRejectsWrongRentPayer(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
 	solanatx.SignTransaction(tx, payerSigner{payerKey})
 	txBase64, _ := solanatx.EncodeTransactionBase64(tx)
-	distHashArr := distributionHash(singleSplitTo(payee))
+	distHashArr := DistributionHash(singleSplitTo(payee))
 	fakeRPC := newUptoTestRPC()
 	fakeRPC.addChannel(channel, &pcgen.Channel{
 		Discriminator: uint8(pcgen.AccountDiscriminator_Channel), Status: uint8(pcgen.ChannelStatus_Open),
@@ -1431,9 +1285,9 @@ func TestUptoVerifyOpenRejectsWrongRentPayer(t *testing.T) {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	})
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1455,12 +1309,13 @@ func TestUptoVerifyOpenRejectsDepositMismatch(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
 	solanatx.SignTransaction(tx, payerSigner{payerKey})
 	txBase64, _ := solanatx.EncodeTransactionBase64(tx)
-	distHashArr := distributionHash(singleSplitTo(payee))
+	distHashArr := DistributionHash(singleSplitTo(payee))
 	fakeRPC := newUptoTestRPC()
 	fakeRPC.addChannel(channel, &pcgen.Channel{
 		Discriminator: uint8(pcgen.AccountDiscriminator_Channel), Status: uint8(pcgen.ChannelStatus_Open),
@@ -1474,9 +1329,9 @@ func TestUptoVerifyOpenRejectsDepositMismatch(t *testing.T) {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	})
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1498,6 +1353,7 @@ func TestUptoFetchChannelRejectsMissingAccount(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
@@ -1511,9 +1367,9 @@ func TestUptoFetchChannelRejectsMissingAccount(t *testing.T) {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	})
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1534,12 +1390,13 @@ func TestUptoSettleActualAllowsZeroAmount(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: singleSplitTo(payee),
 	}
 	openIx, _ := paymentchannels.BuildOpenInstruction(params)
 	tx, _ := solanatx.NewV0Transaction([]solana.Instruction{openIx}, solana.MustHashFromBase58("4vJ9JU1bJJbzZ4aJ8AqGxH9bK5VwY8bGf3sD5QG6h7h"), solana.TransactionPayer(operatorKey.PublicKey()))
 	solanatx.SignTransaction(tx, payerSigner{payerKey})
 	txBase64, _ := solanatx.EncodeTransactionBase64(tx)
-	distHashArr := distributionHash(singleSplitTo(payee))
+	distHashArr := DistributionHash(singleSplitTo(payee))
 	fakeRPC := newUptoTestRPC()
 	fakeRPC.addChannel(channel, &pcgen.Channel{
 		Discriminator: uint8(pcgen.AccountDiscriminator_Channel), Status: uint8(pcgen.ChannelStatus_Open),
@@ -1553,9 +1410,9 @@ func TestUptoSettleActualAllowsZeroAmount(t *testing.T) {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	})
 	engine.SetRPCForTests(fakeRPC)
-	env := UptoSignatureEnvelope{X402Version: X402Version, Scheme: UptoScheme, Network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", Payload: UptoPayload{
+	env := UptoSignatureEnvelope{X402Version: X402Version, Accepted: uptoAccepted(t, engine), Payload: UptoPayload{
 		From: payerKey.PublicKey().String(), MaxAmount: "1000000",
-		ExpiresAt: time.Now().Add(time.Hour).Unix(), ChannelID: channel.String(), Deposit: "1000000",
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), ChannelID: channel.String(), Deposit: "1000000",
 		Nonce: "7", OpenSlot: "55555", AuthorizedSigner: operatorKey.PublicKey().String(), OpenTransaction: txBase64,
 	}}
 	raw, _ := json.Marshal(env)
@@ -1577,8 +1434,8 @@ func TestUptoSettleActualAllowsZeroAmount(t *testing.T) {
 		t.Fatalf("sent transactions = %d, want 2 (open + settlement)", len(fakeRPC.Sent))
 	}
 	settlementTx := fakeRPC.Sent[1]
-	if len(settlementTx.Message.Instructions) != 5 {
-		t.Fatalf("zero settlement instructions = %d, want 5", len(settlementTx.Message.Instructions))
+	if len(settlementTx.Message.Instructions) != 4 {
+		t.Fatalf("zero settlement instructions = %d, want 4", len(settlementTx.Message.Instructions))
 	}
 	if got := settlementTx.Message.Instructions[0].Data[0]; got != 4 {
 		t.Fatalf("zero settlement discriminator = %d, want settle_and_seal(4)", got)
@@ -1586,7 +1443,7 @@ func TestUptoSettleActualAllowsZeroAmount(t *testing.T) {
 	if got := settlementTx.Message.Instructions[0].Data[1]; got != 0 {
 		t.Fatalf("zero settlement hasVoucher = %d, want 0", got)
 	}
-	for _, idx := range []int{1, 2, 3} {
+	for _, idx := range []int{1, 2} {
 		if program := settlementTx.Message.AccountKeys[settlementTx.Message.Instructions[idx].ProgramIDIndex]; !program.Equals(solana.SPLAssociatedTokenAccountProgramID) {
 			t.Fatalf("instruction %d program = %s, want ATA program", idx, program)
 		}
@@ -1594,7 +1451,7 @@ func TestUptoSettleActualAllowsZeroAmount(t *testing.T) {
 			t.Fatalf("instruction %d discriminator = %d, want create idempotent ATA(1)", idx, got)
 		}
 	}
-	if got := settlementTx.Message.Instructions[4].Data[0]; got != 7 {
+	if got := settlementTx.Message.Instructions[3].Data[0]; got != 7 {
 		t.Fatalf("zero settlement distribute discriminator = %d, want distribute(7)", got)
 	}
 }

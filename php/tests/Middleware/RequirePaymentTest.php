@@ -18,6 +18,7 @@ use PayKit\Price;
 use PayKit\Pricing;
 use PayKit\Protocol;
 use PayKit\Protocols\Mpp\MppConfig;
+use PayKit\Protocols\X402\Adapter as X402Adapter;
 use PayKit\Signer;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
@@ -165,6 +166,109 @@ final class RequirePaymentTest extends TestCase
         $mw = new RequirePayment($this->client, 'reportGate');
         $this->expectException(\LogicException::class);
         $mw->process($this->factory->createServerRequest('GET', '/paid'), $this->nextHandler());
+    }
+
+    public function testFeeGateSkipsX402AndOffersOnlyMpp(): void
+    {
+        $x402Calls = 0;
+        $x402 = new X402Adapter($this->client->config, recentBlockhashProvider: function () use (&$x402Calls): ?string {
+            $x402Calls++;
+            return null;
+        });
+        $gate = new Gate(
+            amount: Price::usd('1.00'),
+            payTo: Signer::generate()->pubkey(),
+            feeWithin: [Signer::generate()->pubkey() => Price::usd('0.10')],
+        );
+        $mw = new RequirePayment($this->client, $gate, x402: $x402);
+        $request = $this->factory->createServerRequest('GET', '/paid')
+            ->withHeader('Payment-Signature', base64_encode('{"x402Version":2}'));
+        $response = $mw->process($request, $this->nextHandler());
+        $this->assertSame(402, $response->getStatusCode());
+        $this->assertSame(0, $x402Calls);
+        $body = json_decode((string) $response->getBody(), true);
+        $this->assertSame(['mpp'], array_column($body['accepts'], 'protocol'));
+    }
+
+    /** An x402 adapter that counts how often it is asked to build an offer. */
+    private function countingX402(Config $config, int &$offers): X402Adapter
+    {
+        return new X402Adapter($config, recentBlockhashProvider: function () use (&$offers): ?string {
+            $offers++;
+            return null;
+        });
+    }
+
+    // Positive control for the fee-gate tests: without fees the same
+    // Payment-Signature does reach the x402 adapter.
+    public function testPlainGateRoutesPaymentSignatureToX402(): void
+    {
+        $offers = 0;
+        $x402 = $this->countingX402($this->client->config, $offers);
+        $gate = new Gate(amount: Price::usd('1.00'), payTo: Signer::generate()->pubkey());
+        $mw = new RequirePayment($this->client, $gate, x402: $x402);
+        $request = $this->factory->createServerRequest('GET', '/paid')
+            ->withHeader('Payment-Signature', base64_encode('{"x402Version":2}'));
+        $response = $mw->process($request, $this->nextHandler());
+        $this->assertSame(402, $response->getStatusCode());
+        $this->assertGreaterThan(0, $offers);
+        $body = json_decode((string) $response->getBody(), true);
+        $this->assertSame(['x402', 'mpp'], array_column($body['accepts'], 'protocol'));
+    }
+
+    public function testFeeOnTopGateNeverRoutesToX402(): void
+    {
+        $offers = 0;
+        $x402 = $this->countingX402($this->client->config, $offers);
+        $gate = new Gate(
+            amount: Price::usd('1.00'),
+            payTo: Signer::generate()->pubkey(),
+            feeOnTop: [Signer::generate()->pubkey() => Price::usd('0.25')],
+        );
+        $mw = new RequirePayment($this->client, $gate, x402: $x402);
+        $request = $this->factory->createServerRequest('GET', '/paid')
+            ->withHeader('X-Payment', base64_encode('{"x402Version":1}'))
+            ->withHeader('Payment-Signature', base64_encode('{"x402Version":2}'));
+        $response = $mw->process($request, $this->nextHandler());
+        $this->assertSame(402, $response->getStatusCode());
+        $this->assertSame(0, $offers);
+    }
+
+    // A gate that names only MPP never hands a credential to x402, even when
+    // the operator wired an x402 adapter and the config accepts it.
+    public function testExplicitMppGateNeverRoutesToX402(): void
+    {
+        $offers = 0;
+        $x402 = $this->countingX402($this->client->config, $offers);
+        $gate = new Gate(amount: Price::usd('1.00'), accept: [Protocol::Mpp]);
+        $mw = new RequirePayment($this->client, $gate, x402: $x402);
+        $request = $this->factory->createServerRequest('GET', '/paid')
+            ->withHeader('Payment-Signature', base64_encode('{"x402Version":2}'));
+        $response = $mw->process($request, $this->nextHandler());
+        $this->assertSame(402, $response->getStatusCode());
+        $this->assertSame(0, $offers);
+        $body = json_decode((string) $response->getBody(), true);
+        $this->assertSame(['mpp'], array_column($body['accepts'], 'protocol'));
+    }
+
+    // An inherited accept list of MPP only refuses x402 the same way.
+    public function testInheritedMppOnlyConfigNeverRoutesToX402(): void
+    {
+        $client = new PayKit(new Config(
+            network: Network::SolanaDevnet,
+            operator: new Operator(recipient: Signer::generate()->pubkey(), signer: Signer::generate(), feePayer: true),
+            preflight: false,
+            accept: [Protocol::Mpp],
+            mpp: new MppConfig(challengeBindingSecret: 'unit-test-secret-0123456789abcdef-01'),
+        ));
+        $offers = 0;
+        $x402 = $this->countingX402($client->config, $offers);
+        $mw = new RequirePayment($client, new Gate(amount: Price::usd('1.00')), x402: $x402);
+        $request = $this->factory->createServerRequest('GET', '/paid')
+            ->withHeader('Payment-Signature', base64_encode('{"x402Version":2}'));
+        $response = $mw->process($request, $this->nextHandler());
+        $this->assertSame(402, $response->getStatusCode());
+        $this->assertSame(0, $offers);
     }
 
     public function testMalformedAuthorizationFallsThroughTo402(): void

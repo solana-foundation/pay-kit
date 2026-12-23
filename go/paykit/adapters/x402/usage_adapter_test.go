@@ -50,11 +50,14 @@ func (r *uptoTestRPC) addChannel(account solana.PublicKey, channel *pcgen.Channe
 	r.mu.Unlock()
 }
 
+// GetAccountInfoWithOpts serves a registered channel only once a
+// transaction was sent: the open creates it, so before broadcast the PDA is
+// empty.
 func (r *uptoTestRPC) GetAccountInfoWithOpts(ctx context.Context, account solana.PublicKey, opts *rpc.GetAccountInfoOpts) (*rpc.GetAccountInfoResult, error) {
 	r.mu.Lock()
 	data, ok := r.channels[account.String()]
 	r.mu.Unlock()
-	if ok {
+	if ok && len(r.Sent) > 0 {
 		return &rpc.GetAccountInfoResult{
 			Value: &rpc.Account{
 				Owner: paymentchannels.ProgramPubkey(),
@@ -310,6 +313,7 @@ func TestUsageAdapterVerifyOpenAndSettleEndToEnd(t *testing.T) {
 		Payer: payerKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Payee: payee, Mint: mint, AuthorizedSigner: operatorKey.PublicKey(),
 		Salt: salt, OpenSlot: 55_555, Deposit: 1_000_000, GracePeriod: 900,
 		TokenProgram: solana.TokenProgramID, ProgramID: paymentchannels.ProgramPubkey(),
+		Recipients: []paymentchannels.Distribution{{Recipient: payee, Bps: 10_000}},
 	}
 	openIx, err := paymentchannels.BuildOpenInstruction(params)
 	if err != nil {
@@ -361,14 +365,21 @@ func TestUsageAdapterVerifyOpenAndSettleEndToEnd(t *testing.T) {
 	ua := adapter.(*usageAdapter)
 	ua.engine.SetRPCForTests(fakeRPC)
 
+	offer, err := ua.engine.UptoRequirements("1.00")
+	if err != nil {
+		t.Fatalf("UptoRequirements: %v", err)
+	}
+	accepted, err := json.Marshal(offer)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
 	envelope := proto.UptoSignatureEnvelope{
 		X402Version: proto.X402Version,
-		Scheme:      proto.UptoScheme,
-		Network:     "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+		Accepted:    accepted,
 		Payload: proto.UptoPayload{
 			From:             payerKey.PublicKey().String(),
 			MaxAmount:        "1000000",
-			ExpiresAt:        time.Now().Add(time.Hour).Unix(),
+			ExpiresAt:        time.Now().Add(time.Minute).Unix(),
 			ValidAfter:       0,
 			Nonce:            "7",
 			ChannelID:        channel.String(),

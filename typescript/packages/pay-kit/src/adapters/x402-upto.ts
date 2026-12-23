@@ -1,5 +1,5 @@
-import { createSolanaRpc, getBase58Decoder } from '@solana/kit';
-import { encodeVoucherMessageBytes, OPEN_SLOT_WINDOW } from '@solana/mpp/server';
+import { createSolanaRpc, getBase58Decoder, getCompiledTransactionMessageDecoder, getU64Decoder } from '@solana/kit';
+import { encodeVoucherMessageBytes, OPEN_SLOT_WINDOW, PAYMENT_CHANNELS_PROGRAM_ID } from '@solana/mpp/server';
 import { x402Facilitator } from '@x402/core/facilitator';
 import {
     decodePaymentSignatureHeader,
@@ -7,7 +7,13 @@ import {
     encodePaymentResponseHeader,
 } from '@x402/core/http';
 import type { Network, PaymentPayload, PaymentRequired, PaymentRequirements } from '@x402/core/types';
-import { getStablecoinTokenProgram, resolveStablecoinMint, toFacilitatorSvmSigner } from '@x402/svm';
+import {
+    decodeTransactionFromPayload,
+    getCompiledInstructions,
+    getStablecoinTokenProgram,
+    resolveStablecoinMint,
+    toFacilitatorSvmSigner,
+} from '@x402/svm';
 import { UptoSvmScheme as UptoSvmFacilitator } from '@x402/svm/upto/facilitator';
 
 import { requireMint, resolveCoin } from '../coin.js';
@@ -170,8 +176,10 @@ export class X402Upto {
      * preflight — the open broadcast moved to `settle()`'s deposit path
      * (no `voucherSignature`, `requirements.amount === payload.maxAmount`).
      * `settle()` runs the same authorization checks `verify()` does before
-     * touching the network, so calling it directly here does not skip any
-     * validation — it is the only path that actually escrows the ceiling.
+     * touching the network, except on its pending-deposit reconcile, which
+     * returns before them; {@link assertOpenDepositIsCeiling} covers the one
+     * binding that path leaves open. It is the only path that actually
+     * escrows the ceiling.
      *
      * @throws {InvalidProofError} when the authorization or the deposit
      *   broadcast fails.
@@ -204,6 +212,7 @@ export class X402Upto {
         this.#assertOpenSlotBoundToChallenge(payload, recentSlot);
 
         const requirements = this.#requirements(maxPrice, recentSlot);
+        assertOpenDepositIsCeiling(payload, BigInt(requirements.amount));
         const settled = await this.#facilitator.settle(payload, requirements);
         if (!settled.success) {
             throw new InvalidProofError(settled.errorReason ?? 'invalid_proof', settled.errorMessage);
@@ -384,6 +393,62 @@ function parseUptoPayload(payload: PaymentPayload): UptoPaymentChannelPayload {
 }
 
 const U64_MAX = (1n << 64n) - 1n;
+
+/** payment-channels `open` instruction discriminator (one byte). */
+const OPEN_DISCRIMINATOR = 1;
+/** Byte offset of `deposit` in `open` data: u8 discriminator, u64 salt, then u64 deposit. */
+const OPEN_DEPOSIT_OFFSET = 9;
+
+/**
+ * Refuse an authorization whose open transaction deposits anything other than
+ * the route ceiling, before the facilitator sees it.
+ *
+ * The facilitator reconciles a broadcast-but-unconfirmed deposit, keyed by the
+ * open's message hash, before it validates anything else, and reports the
+ * payload's `maxAmount`. That message pins the deposit, but `payload.deposit`,
+ * `payload.maxAmount` and the route ceiling sit outside it, so the same pending
+ * open replayed against a pricier route would be credited the pricier ceiling
+ * while escrowing the smaller deposit.
+ *
+ * An open whose deposit cannot be read is left to the facilitator: it cannot
+ * match a pending entry, because only an open that passed full validation is
+ * ever recorded, and full validation rejects it.
+ *
+ * @throws {InvalidProofError} when the open's signed deposit is not `ceiling`.
+ */
+function assertOpenDepositIsCeiling(payload: PaymentPayload, ceiling: bigint): void {
+    const openTransaction = (payload.payload as { openTransaction?: unknown } | undefined)?.openTransaction;
+    const deposit = typeof openTransaction === 'string' ? readOpenDeposit(openTransaction) : undefined;
+    if (deposit === undefined || deposit === ceiling) return;
+    throw new InvalidProofError(
+        'invalid_upto_svm_payload_deposit_not_ceiling',
+        `open transaction deposit ${deposit} != route ceiling ${ceiling}`,
+    );
+}
+
+/**
+ * The deposit of the single payment-channels `open` in a base64 transaction.
+ *
+ * @param openTransaction - The wire open transaction.
+ * @returns The deposit in base units, or `undefined` when the transaction does
+ *   not decode or holds no single readable `open`.
+ */
+function readOpenDeposit(openTransaction: string): bigint | undefined {
+    try {
+        const transaction = decodeTransactionFromPayload({ transaction: openTransaction });
+        const message = getCompiledTransactionMessageDecoder().decode(transaction.messageBytes);
+        const opens = getCompiledInstructions(message).filter(
+            instruction =>
+                message.staticAccounts[instruction.programAddressIndex] === PAYMENT_CHANNELS_PROGRAM_ID &&
+                instruction.data?.[0] === OPEN_DISCRIMINATOR,
+        );
+        const data = opens.length === 1 ? opens[0]?.data : undefined;
+        if (!data || data.length < OPEN_DEPOSIT_OFFSET + 8) return undefined;
+        return getU64Decoder().decode(data, OPEN_DEPOSIT_OFFSET);
+    } catch {
+        return undefined;
+    }
+}
 
 /**
  * Read `payload.openSlot` as a u64. The scheme types it as a number

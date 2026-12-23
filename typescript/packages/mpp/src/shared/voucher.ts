@@ -1,3 +1,4 @@
+import { ed25519 } from '@noble/curves/ed25519';
 // Canonical voucher message encoder and Ed25519 verifier.
 //
 // The 50-byte voucher payload is the exact byte layout the on-chain
@@ -12,7 +13,6 @@
 // so client and server agree on the bytes they sign / verify. The Rust
 // mirror lives in
 // `mpp/src/protocol/intents/session.rs::VoucherData::message_bytes`.
-
 import { getBase58Encoder, getI64Encoder, getU64Encoder, type ReadonlyUint8Array } from '@solana/kit';
 
 import type { AmountLike, SignedVoucher, VoucherData, VoucherDataInput } from './session-types.js';
@@ -114,6 +114,14 @@ export async function verifyVoucherSignature(args: {
     readonly signerBase58: string;
     readonly voucher: VoucherData;
 }): Promise<boolean> {
+    return await Promise.resolve().then(() => verifyVoucherSignatureSync(args));
+}
+
+function verifyVoucherSignatureSync(args: {
+    readonly signatureBase58: string;
+    readonly signerBase58: string;
+    readonly voucher: VoucherData;
+}): boolean {
     const base58 = getBase58Encoder();
     const signatureBytes = toArrayBufferBacked(base58.encode(args.signatureBase58));
     if (signatureBytes.byteLength !== 64) {
@@ -125,8 +133,20 @@ export async function verifyVoucherSignature(args: {
     }
 
     const message = toArrayBufferBacked(encodeVoucherMessage(args.voucher));
-    const key = await crypto.subtle.importKey('raw', pubkeyBytes, 'Ed25519', false, ['verify']);
-    return await crypto.subtle.verify('Ed25519', key, signatureBytes, message);
+    // Noble clears the cofactor even with zip215 disabled. Restrict both
+    // points to the prime-order subgroup so its equation implies the exact
+    // settlement equation; reject identity points separately.
+    try {
+        const commitment = ed25519.ExtendedPoint.fromHex(signatureBytes.slice(0, 32), false);
+        const signer = ed25519.ExtendedPoint.fromHex(pubkeyBytes, false);
+        if (commitment.isSmallOrder() || !commitment.isTorsionFree()) return false;
+        if (signer.isSmallOrder() || !signer.isTorsionFree()) return false;
+    } catch {
+        // Invalid point encodings are expected for untrusted signatures.
+        return false;
+    }
+    // RFC 8032 verification rejects weak keys, unlike Node 22 WebCrypto.
+    return ed25519.verify(signatureBytes, message, pubkeyBytes, { zip215: false });
 }
 
 /**

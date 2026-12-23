@@ -72,7 +72,7 @@ func TestBuildSPLRejectsUnreadableMint(t *testing.T) {
 // are honored without an RPC lookup.
 func TestBuildSPLUsesServerHintsWhenComplete(t *testing.T) {
 	signer := testutil.NewPrivateKey()
-	e := parseEntry(t, `{"scheme":"exact","network":"`+mainnetCAIP2+`","asset":"`+paycore.USDCMainnetMint+`","amount":"100000","payTo":"`+testutil.NewPrivateKey().PublicKey().String()+`","extra":{"tokenProgram":"`+paycore.TokenProgram+`","decimals":6}}`)
+	e := parseEntry(t, `{"scheme":"exact","network":"`+mainnetCAIP2+`","asset":"`+paycore.USDCMainnetMint+`","amount":"100000","payTo":"`+testutil.NewPrivateKey().PublicKey().String()+`","extra":{"feePayer":"`+testutil.NewPrivateKey().PublicKey().String()+`","tokenProgram":"`+paycore.TokenProgram+`","decimals":6}}`)
 	header, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(), &e)
 	if err != nil {
 		t.Fatalf("build with hints: %v", err)
@@ -86,7 +86,7 @@ func TestBuildSPLUsesServerHintsWhenComplete(t *testing.T) {
 // transfer, not transferChecked, matching Rust resolve_mint -> None.
 func TestBuildLiteralSOLAssetIsNative(t *testing.T) {
 	signer := testutil.NewPrivateKey()
-	e := parseEntry(t, `{"protocol":"x402","scheme":"exact","network":"`+mainnetCAIP2+`","asset":"SOL","amount":"5000","payTo":"`+testutil.NewPrivateKey().PublicKey().String()+`"}`)
+	e := parseEntry(t, `{"protocol":"x402","scheme":"exact","network":"`+mainnetCAIP2+`","asset":"SOL","amount":"5000","payTo":"`+testutil.NewPrivateKey().PublicKey().String()+`","extra":{"feePayer":"`+testutil.NewPrivateKey().PublicKey().String()+`"}}`)
 
 	header, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(), &e)
 	if err != nil {
@@ -114,7 +114,7 @@ func TestBuildLiteralSOLAssetIsNative(t *testing.T) {
 // build time, matching Rust memo_instruction MAX_MEMO_BYTES.
 func TestBuildRejectsOversizedSellerMemo(t *testing.T) {
 	signer := testutil.NewPrivateKey()
-	e := parseEntry(t, `{"protocol":"x402","scheme":"exact","network":"`+mainnetCAIP2+`","asset":"`+paycore.USDCMainnetMint+`","amount":"1","payTo":"`+testutil.NewPrivateKey().PublicKey().String()+`","extra":{"memo":"`+strings.Repeat("x", 257)+`","tokenProgram":"`+paycore.TokenProgram+`","decimals":6}}`)
+	e := parseEntry(t, `{"protocol":"x402","scheme":"exact","network":"`+mainnetCAIP2+`","asset":"`+paycore.USDCMainnetMint+`","amount":"1","payTo":"`+testutil.NewPrivateKey().PublicKey().String()+`","extra":{"feePayer":"`+testutil.NewPrivateKey().PublicKey().String()+`","memo":"`+strings.Repeat("x", 257)+`","tokenProgram":"`+paycore.TokenProgram+`","decimals":6}}`)
 
 	_, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(), &e)
 	if err == nil || !strings.Contains(err.Error(), "extra.memo exceeds maximum") {

@@ -51,6 +51,39 @@ instruction. Rust's builders decline unless the caller opts in
 cap; the conformance testee opts in so the vectors can pin the client-paid
 shape.
 
+**C6. Clients order the compute budget as limit, then price, then the
+transfer.** The charge method allows compute budget instructions (“and
+optionally compute budget instructions”) and asks clients to set them
+(“Clients SHOULD set a compute unit limit and priority fee appropriate for
+current network conditions.”) but fixes no order. The x402 exact scheme does:
+a legacy or version-0 single-payee transaction “MUST contain 3 to 7
+instructions in this order”, Set Compute Unit Limit first, Set Compute Unit
+Price second, the `TransferChecked` third. Every pay-kit client builds a
+legacy or version-0 MPP charge in that order, so a fee-sponsored charge also
+verifies on an x402 exact facilitator's static layout path. An MPP server
+MUST NOT refuse a charge for its compute budget order: the cross matrix keeps
+treating an otherwise valid build in another order as one every server
+accepts. Vectors: `charge-build-compute-budget-order`,
+`charge-build-compute-budget-order-sol`. Upstream: the charge spec could
+state the order.
+
+**C7. Push mode is opt-in on Pay Kit servers.** “Push mode does not require
+the on-chain transaction to carry a challenge-specific marker.” A signature
+can therefore match more than one challenge. Pay Kit rejects signature
+credentials by default, before fetching the transaction or claiming the
+signature, and only the boolean `true` opts in (a string such as `"false"`
+does not). This is an SDK policy: the spec lists `type="signature"` as a
+fallback and never requires a server to accept it. Opting in still cannot
+override the fee sponsorship restriction (“Servers MUST reject
+`type="signature"` credentials when the challenge specifies `feePayer:
+true`.”), so a server that configures both refuses to start (TypeScript and
+Ruby; the other servers reject each such credential at verification).
+No vector expresses this rule: a charge verify vector carries a
+`transaction` and no server configuration, so the testee cannot be told
+whether push mode is on. The TypeScript, Ruby, Python and Lua server tests
+share `test/fixtures/charge-push-policy.json` instead; Rust, Go and PHP take
+a typed boolean and test their default in their own suites.
+
 ## MPP core
 
 **P1. An unterminated quoted-string is a grammar error.** The challenge uses
@@ -82,6 +115,20 @@ validates the result is a positive integer at construction.
 the info received; it may append additional info but cannot delete or
 overwrite existing info.”
 
+**X4. A server verifies a credential only under an offer it makes for that
+route.** The 402 `accepts` is the “Array of payment requirement objects
+defining acceptable payment methods”, and a credential's `accepted` is the
+“PaymentRequirements object indicating the payment method chosen” from it. A
+server therefore MUST NOT verify a credential for a protocol it would not
+advertise for the route. In pay-kit terms: a gate whose `accept` (explicit or
+inherited) omits a protocol never hands that protocol's credential to its
+adapter, and a gate with fees is verified over x402 only by an SDK whose x402
+verifier checks every split leg; otherwise x402 is dropped from the gate and
+its adapter refuses the gate. The spec leaves dispatch to the server, so this
+is a harness reading. It is middleware selection, not a single-shot verify,
+so no vector expresses it; the SDKs pin it with unit tests (PHP
+`RequirePaymentTest`, Go `middleware_accept_test.go`). Found as PHP #366.
+
 ## x402 exact on SVM
 
 **S1. `extra.feePayer` is required; decimals are not in `extra`.** The scheme
@@ -89,6 +136,12 @@ overwrite existing info.”
 `memo`, `recentBlockhash`, `lastValidBlockHeight`. A client needing decimals
 for `TransferChecked` reads the mint account. An `extra.decimals` sent by a
 server is a non-spec hint a client MAY use, but a client MUST work without it.
+Only the sponsor named in `extra.feePayer` can co-sign and broadcast the
+payment, so a server with no sponsor does not advertise `exact` (and, per X4,
+does not verify it), and a client refuses an `exact` offer without
+`extra.feePayer` before signing instead of paying its own fee; a client that
+accepts both protocols then moves to the next offer or protocol (PAY1).
+Vector: `x402-exact-v2-build-missing-fee-payer-reject`.
 
 **S2. The client builds a real transfer with a memo.** “Clients MUST include a
 Memo instruction containing either the value of `extra.memo` (when present) or
@@ -341,6 +394,19 @@ the activation list and say the authority MUST exist before the client signs
 the activation (or let `subscribe` take the `init_id` from the same
 transaction).
 
+**SUB5. An activation carries no address lookup table.** The draft does not
+name lookup tables, but the server MUST verify that the activation “uses a
+receiver ATA whose token-account owner equals `recipient`;” and the other
+accounts of the scope list. An account loaded from a lookup table is not in
+the transaction: the server can only check it by trusting the table's
+current on-chain contents, which the table's authority may change before the
+transaction lands, and under fee sponsorship it co-signs whatever the table
+resolves to. As on the charge and session paths, the envelope check refuses
+any lookup table before the scope check (`invalid-payload`):
+`subscription-verify-receiver-in-lookup-table-reject`, paired with
+`subscription-verify-activation`. Upstream: state the static-accounts rule in
+the activation's server checks.
+
 ## x402 batch-settlement on SVM
 
 Pinned `scheme_batch_settlement_svm.md` (x402 @03b3919b); transaction-version
@@ -374,6 +440,25 @@ requirements is `accepted-mismatch` and a non-v2 envelope `unsupported-version`
 (untrusted server-mode operator, `extra.operator` in client mode, a malformed
 requirement) is `invalid-challenge`; wire objects that do not parse are
 `invalid-payload`.
+
+**B4. A voucher signature verifies as the claim's precompile verifies it.**
+Phase 3: “In client mode, verify the Ed25519 signature over the 50-byte voucher
+message using `channelConfig.payerAuthorizer`.” The text does not say which
+Ed25519 verification, but the voucher is only worth what the claim redeems:
+“For each claim it emits an Ed25519 precompile instruction immediately
+followed by the program `settle` instruction.” The Solana Ed25519 precompile
+verifies strictly (ed25519-dalek `verify_strict`): it refuses a small-order or
+noncanonical signer key and a small-order `R`, which a cofactorless check
+(Go's `ed25519.Verify`, OpenSSL through WebCrypto) accepts. A payer controls
+both its `payerAuthorizer` and its signatures, so a server that verifies
+loosely serves requests against vouchers it can never claim and the payer
+spends its deposit for free. The verify vectors therefore reject an identity
+`R` signed by the real authorizer and a small-order `payerAuthorizer` with
+`voucher-signature`: `batch-verify-voucher-identity-r-reject` (pairs with
+`batch-verify-voucher-accept`) and
+`batch-verify-voucher-small-order-authorizer-reject` (pairs with
+`batch-verify-voucher-delegated-authorizer-accept`). Upstream: name the
+precompile's strict verification in Phase 3 step 1.
 
 ## Transaction versions (SIMD-0385)
 
@@ -453,6 +538,43 @@ Vectors: `charge-verify-forged-client-signature-reject`,
 `x402-exact-verify-forged-client-signature-reject`,
 `x402-exact-verify-truncated-signatures-reject`. Upstream: state the check in
 both specs' verification steps.
+
+## Paying clients (both protocols)
+
+**PAY1. A client that sent a credential never pays that request again over
+another rail.** Neither spec covers a client that accepts both protocols. MPP
+has the client pick one challenge (“clients SHOULD select one based on their
+capabilities and user preferences”) and send one credential (“Clients MUST
+send only one Payment credential in the subsequent request”). x402 warns that
+a failed settlement can still land (“the transaction may still confirm on
+chain”) and that the caller must “reconcile on chain before deciding whether
+to retry”. Read together: once the paid retry has left the client, its outcome
+is final for that request. A transport error, timeout, cancellation or any
+error the send raises goes to the caller, and a 402 or 5xx answer is returned
+to the caller unchanged. The client never takes either as a reason to build a
+credential for the other protocol, because the first one may already be
+settled.
+
+The rule, stated once for every client that accepts both protocols: offers
+are tried in the caller's preference order, x402 first unless the caller
+orders MPP first. Before anything is sent, an offer that is missing, denied
+by the client's permissions, or cannot be built and signed (a term the
+builder cannot read, an RPC read that fails, an `exact` offer without
+`extra.feePayer` per S1) moves the client to the next offer or protocol. The
+catch covers building and signing only, never the paid send. When no offer
+can pay, the client reports the permission denial if there was one,
+otherwise the first build error (Rust, TypeScript; Kotlin from its outermost
+interceptor), and sends nothing; Python logs the build error and returns the
+402. Registration order of per-protocol handlers never decides.
+
+A vector cannot express this (it is a send, a failure and a second
+decision), so every auto-paying client covers it with unit tests: Rust
+`client::tests` (`*_falls_back_*`, `build_error_is_returned_*`), Python
+`test_paykit_client_permissions.py` (`test_paid_*`), TypeScript
+`client.test.ts` (`rail selection and the paid retry`), Kotlin
+`StackedInterceptorsTest`. Go and Swift clients answer one protocol each and
+have no fallback. Upstream: state the rule in the core spec's client section
+and in x402 §9.
 
 ## Harness consequences
 

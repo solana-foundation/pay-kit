@@ -218,9 +218,10 @@ class V0MessageDecodeTest {
     }
 
     @Test
-    fun singleSignerWhenNoDistinctFeePayer() {
-        // No feePayer => the signer is the fee payer, so only one signature.
-        val tx = decode(buildPayment(signer, splOffer(feePayer = null), fixedBlockhash).payload.transaction!!)
+    fun singleSignerWhenTheSignerIsTheNamedFeePayer() {
+        // An offer naming the signer itself as feePayer: one signature.
+        val offer = splOffer(feePayer = signerKey.toBase58())
+        val tx = decode(buildPayment(signer, offer, fixedBlockhash).payload.transaction!!)
         assertEquals(1, tx.numRequiredSignatures)
         assertEquals(signerKey.toBase58(), keyB58(tx, 0), "signer is the lone fee payer")
     }

@@ -90,6 +90,33 @@ func (g *Gate) HasFees() bool {
 	return len(g.FeeWithin) > 0 || len(g.FeeOnTop) > 0
 }
 
+// AcceptedProtocols returns, in preference order, the protocols this gate
+// admits. An empty Accept inherits `inherited` (the client's Config.Accept).
+// x402 is dropped on a fee-bearing gate: the exact scheme settles one
+// transfer to PayTo, so verifying a fee gate through it would skip every fee
+// leg. The middleware uses this one list both to pick the adapter that
+// verifies a credential and to build the 402 challenge, so the two cannot
+// disagree.
+func (g *Gate) AcceptedProtocols(inherited []Protocol) []Protocol {
+	accept := g.Accept
+	if len(accept) == 0 {
+		accept = inherited
+	}
+	out := make([]Protocol, 0, len(accept))
+	for _, p := range accept {
+		if p == X402 && g.HasFees() {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// Accepts reports whether the gate admits protocol p; see [Gate.AcceptedProtocols].
+func (g *Gate) Accepts(p Protocol, inherited []Protocol) bool {
+	return containsProtocol(g.AcceptedProtocols(inherited), p)
+}
+
 // Validate enforces the static gate invariants. Called automatically by
 // Client.Require and Client.RequireUsage; safe to call manually inside
 // a unit test.

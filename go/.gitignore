@@ -1,0 +1,2 @@
+# Built by `go build ./cmd/conformance`; pkc runs it with `go run`.
+/conformance

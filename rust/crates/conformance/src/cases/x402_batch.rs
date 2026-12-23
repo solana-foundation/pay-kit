@@ -55,7 +55,7 @@ const WITHDRAW_ENFORCED: &str = "X402-180abaa115";
 const PAYER_NOT_FEE_PAYER: &str = "X402-d171becfd9";
 const AUTHORIZER_NOT_FEE_PAYER: &str = "X402-2f8ea170e2";
 const CONFIG_NOT_FEE_PAYER: &str = "X402-13c8fefbbf";
-const ACCEPTED_EQUAL: &str = "X402-d29d49ebde";
+const ACCEPTED_EQUAL: &str = "X402-7b74ad9aac";
 const VERSION_TWO: &str = "X402-c3d9b43d25";
 const PAYLOAD_VARIANTS: &str = "X402-3485cafa46";
 const DEPOSIT_VOUCHER: &str = "X402-24cd5fed02";
@@ -204,7 +204,7 @@ fn ra_spec() -> SpecRef {
 fn accepted_spec() -> SpecRef {
     s(
         "4.5 Facilitator Interface",
-        "For every request, `paymentPayload.accepted` MUST equal `paymentRequirements`.",
+        "`paymentPayload.accepted` MUST equal `paymentRequirements`, ignoring the",
     )
 }
 fn policy_spec(quote: &str) -> SpecRef {
@@ -218,6 +218,9 @@ fn refund_spec(quote: &str) -> SpecRef {
 }
 fn withdraw_spec() -> SpecRef {
     s("4.1 PaymentRequirements (in PAYMENT-REQUIRED.accepts[])", "MUST be an integer from `900` through `2592000` (15 minutes through 30 days), MUST be `>= maxTimeoutSeconds`")
+}
+fn corrective_resync_spec() -> SpecRef {
+    s("4.6 Corrective PaymentRequired", "When the server has no accepted voucher for the channel, it omits `voucherState` and the client resynchronizes from onchain state instead.")
 }
 fn corrective_spec() -> SpecRef {
     s("4.6 Corrective PaymentRequired", "The client MUST reject the snapshot when the signature does not verify or when `channelState.chargedCumulativeAmount` exceeds `voucherState.signedMaxClaimable`.")
@@ -353,6 +356,28 @@ fn voucher_input(
         Some(fx::store_record(&honest, charged, deposit)),
         fx::rpc_fixtures(Some((&honest, &account)), Atas::Healthy, TOKEN_PROGRAM),
     )
+}
+
+/// A `voucher` payload whose own `config` is the channel the store and the
+/// chain hold: for cases that vary the payerAuthorizer, which the channel
+/// PDA binds.
+fn voucher_input_on(config: &Value, voucher: Value, charged: u64, deposit: u64) -> Value {
+    let account = ChannelAccount {
+        deposit,
+        ..ChannelAccount::default()
+    };
+    verify_input(
+        &route(),
+        &requirements(),
+        &voucher_payload(config, voucher),
+        Some(fx::store_record(config, charged, deposit)),
+        fx::rpc_fixtures(Some((config, &account)), Atas::Healthy, TOKEN_PROGRAM),
+    )
+}
+
+/// The fixture channel with `authorizer` as its payerAuthorizer.
+fn cfg_authorized_by(authorizer: &str) -> Value {
+    with(cfg(), "payerAuthorizer", json!(authorizer))
 }
 
 fn honest_voucher(cumulative: u64) -> Value {
@@ -727,19 +752,39 @@ fn corrective_input(
 }
 
 fn corrective_case(id: &str, description: &str, input: Value, expect: Expect) -> Case {
+    corrective_case_spec(id, corrective_spec(), description, input, expect)
+}
+
+fn corrective_case_spec(
+    id: &str,
+    spec: SpecRef,
+    description: &str,
+    input: Value,
+    expect: Expect,
+) -> Case {
     case(
         id,
         "batch-corrective.json",
         Mode::VerifyTransaction,
         Role::Client,
         BugType::Settlement,
-        corrective_spec(),
+        spec,
         description,
         input,
         expect,
     )
     .requirements(&[CORRECTIVE_VERIFY, CORRECTIVE_REJECT])
     .build()
+}
+
+/// A corrective snapshot that says its whole charge is already settled
+/// onchain (`chargedCumulativeAmount == totalClaimed`), the shape a server
+/// that holds no voucher reports. Only `proof` differs between the pair.
+fn corrective_settled_input(proof: bool) -> Value {
+    let mut input = corrective_input(3_000, 3_000, 0, fx::PAYER_SEED, None, proof);
+    input["batchCorrective"]["requirements"]["extra"]["channelState"]["totalClaimed"] =
+        json!("3000");
+    input
 }
 
 fn close_digest(
@@ -1353,6 +1398,20 @@ crate::registry! {
         corrective_input(3_000, 3_000, 0, fx::PAYER_SEED, None, false),
         rej(RejectCode::CumulativeAmountMismatch),
     );
+    batch_corrective_settled_adopt_own_signature => corrective_case_spec(
+        "batch-corrective-settled-adopt-own-signature",
+        corrective_resync_spec(),
+        "The snapshot says 3000 is charged and already claimed onchain, and proves it with the client's own voucher signature at 3000: the client adopts 3000. Pairs with batch-corrective-settled-without-proof-reject.",
+        corrective_settled_input(true),
+        Expect::Accept(Pin::Outcome),
+    );
+    batch_corrective_settled_without_proof_reject => corrective_case_spec(
+        "batch-corrective-settled-without-proof-reject",
+        corrective_resync_spec(),
+        "The same snapshot without voucherState. chargedCumulativeAmount == totalClaimed looks like settled chain state, but both numbers are the server's word: adopting them lets a server name the base of the client's next voucher, up to the whole deposit. The client must not adopt the snapshot; it resynchronizes from the channel account onchain instead.",
+        corrective_settled_input(false),
+        rej(RejectCode::CumulativeAmountMismatch),
+    );
     batch_corrective_other_channel_reject => corrective_case(
         "batch-corrective-other-channel-reject",
         "The snapshot names another channel than the client's: the proof is reconstructed from the derived channelId, so it cannot be adopted.",
@@ -1415,6 +1474,24 @@ crate::registry! {
         voucher_input(&cfg(), with(honest_voucher(4_000), "signature", json!(fx::sign_voucher(&channel(&cfg()), 3_000, 0, fx::PAYER_SEED))), 3_000, 10_000, ChannelAccount::default()),
         rej(RejectCode::VoucherSignature),
     ).requirements(&[EVERY_PAID_REQUEST]).build();
+    batch_verify_voucher_identity_r_reject => voucher_case(
+        "batch-verify-voucher-identity-r-reject", signature_spec(), BugType::AuthBypass,
+        "The accept case re-signed by payerAuthorizer with R the identity point (S = k * a): a cofactorless verifier accepts it, the Ed25519 precompile the claim runs through refuses a small-order R, so the server would serve a voucher it can never claim (RULINGS B4). Pairs with batch-verify-voucher-accept.",
+        voucher_input(&cfg(), with(honest_voucher(4_000), "signature", json!(fx::sign_voucher_identity_r(&channel(&cfg()), 4_000, 0, fx::PAYER_SEED))), 3_000, 10_000, ChannelAccount::default()),
+        rej(RejectCode::VoucherSignature),
+    ).requirements(&[EVERY_PAID_REQUEST, AUTHORIZER_IS_SIGNER]).build();
+    batch_verify_voucher_delegated_authorizer_accept => voucher_case(
+        "batch-verify-voucher-delegated-authorizer-accept", signature_spec(), BugType::AuthBypass,
+        "Client mode with a payerAuthorizer other than the payer (\"MAY equal `payer`\"): the channel binds that key, the voucher at 4000 is signed by it, and is accepted. Pairs with batch-verify-voucher-small-order-authorizer-reject.",
+        { let config = cfg_authorized_by(&fx::addr(fx::DELEGATE_SEED)); voucher_input_on(&config, fx::voucher(&channel(&config), 4_000, 0, fx::DELEGATE_SEED), 3_000, 10_000) },
+        Expect::Accept(Pin::Outcome),
+    ).requirements(&[EVERY_PAID_REQUEST, AUTHORIZER_IS_SIGNER]).build();
+    batch_verify_voucher_small_order_authorizer_reject => voucher_case(
+        "batch-verify-voucher-small-order-authorizer-reject", signature_spec(), BugType::AuthBypass,
+        "The delegated-authorizer accept case with payerAuthorizer the identity point (a small-order key) and a voucher that verifies cofactorlessly under it (R = [S]B): the Ed25519 precompile refuses a small-order key, so the server would serve against a deposit it can never claim (RULINGS B4).",
+        { let config = cfg_authorized_by(&fx::small_order_authorizer()); let id = channel(&config); voucher_input_on(&config, with(fx::voucher(&id, 4_000, 0, fx::PAYER_SEED), "signature", json!(fx::sign_voucher_small_order_key(&id, 4_000, 0))), 3_000, 10_000) },
+        rej(RejectCode::VoucherSignature),
+    ).requirements(&[EVERY_PAID_REQUEST, AUTHORIZER_IS_SIGNER]).build();
     batch_verify_voucher_channel_id_mismatch_reject => voucher_case(
         "batch-verify-voucher-channel-id-mismatch-reject", channel_id_spec(), BugType::AuthBypass,
         "voucher.channelId names the channel of salt 43 (validly signed for it) while channelConfig derives the salt-42 PDA.",

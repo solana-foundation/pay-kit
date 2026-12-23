@@ -511,11 +511,11 @@ func (m *Mpp) reconcileExpired(
 		return core.Receipt{}, expired
 	}
 	if m.feePayerSigner != nil {
-		if err := solanatx.SignTransaction(tx, m.feePayerSigner); err != nil {
+		if tx, err = tx.Cosign(m.feePayerSigner); err != nil {
 			return core.Receipt{}, expired
 		}
 	}
-	signature, err := solanatx.VerifiedSignature(tx)
+	signature, err := tx.VerifiedSignature()
 	if err != nil {
 		return core.Receipt{}, expired
 	}
@@ -680,22 +680,16 @@ func (m *Mpp) verifyTransaction(
 	if err != nil {
 		return core.Receipt{}, err
 	}
-	// Accept legacy and v0 transactions with only static account keys, but
-	// reject a v0 message carrying address lookup tables: the verifier
-	// cannot resolve ALT-referenced accounts locally, so a transfer hidden
-	// behind a lookup table could not be checked. Mirrors rust
-	// reject_address_lookup_tables (charge.rs:1213-1225), called from the
-	// pre-broadcast verification path.
-	if len(tx.Message.AddressTableLookups) > 0 {
-		return core.Receipt{}, core.NewError(core.ErrCodeInvalidPayload, "v0 transactions with address lookup tables are not supported")
-	}
 	// The server is the fee payer precisely when a fee-payer signer is
 	// configured and the challenge pinned feePayer:true. In that mode apply
 	// the tight compute-unit-price cap (#25): the server co-signs/broadcasts
 	// before paying, so an unconstrained price would bill the priority fee to
 	// the merchant. Client-paid mode keeps the general 5M cap.
 	feeSponsored := m.feePayerSigner != nil && details.FeePayer != nil && *details.FeePayer
-	if err := validateComputeBudgetInstructions(tx, feeSponsored); err != nil {
+	// Version admission (legacy refused, only advertised versions), no
+	// address lookup tables (a transfer hidden behind one could not be
+	// checked locally), the version's wire limits and its compute budget.
+	if err := verifyChargeEnvelope(tx, request.Currency, details, feeSponsored); err != nil {
 		return core.Receipt{}, err
 	}
 	// Reject up-front if the client signed against the wrong network
@@ -716,7 +710,7 @@ func (m *Mpp) verifyTransaction(
 	if err != nil {
 		return core.Receipt{}, err
 	}
-	if err := verifyTransfersAgainstChallenge(tx, amount, request.Currency, m.recipient, request.ExternalID, details); err != nil {
+	if err := verifyTransfersAgainstChallenge(tx.SolanaView(), amount, request.Currency, m.recipient, request.ExternalID, details); err != nil {
 		return core.Receipt{}, err
 	}
 	// The client's signatures must verify over this message before anything
@@ -731,7 +725,7 @@ func (m *Mpp) verifyTransaction(
 		return core.Receipt{}, err
 	}
 	if m.feePayerSigner != nil {
-		if err := solanatx.SignTransaction(tx, m.feePayerSigner); err != nil {
+		if tx, err = tx.Cosign(m.feePayerSigner); err != nil {
 			return core.Receipt{}, err
 		}
 	}
@@ -745,9 +739,17 @@ func (m *Mpp) verifyTransaction(
 	// charge: a concurrent copy would reconcile on that other transaction's
 	// status. The claim key comes only from VerifiedSignature; a refusal
 	// here claims and sends nothing.
-	primary, err := solanatx.VerifiedSignature(tx)
+	primary, err := tx.VerifiedSignature()
 	if err != nil {
 		return core.Receipt{}, core.WrapError(core.ErrCodeInvalidPayload, "verify transaction signatures", err)
+	}
+	// The broadcast goes through solana-go, which sends legacy and version 0
+	// only. This server never advertises version 1 (its challenges carry no
+	// transactionVersions), so the envelope check above already refused one;
+	// this keeps a future advertisement from claiming what it cannot send.
+	sendable, err := tx.Sendable()
+	if err != nil {
+		return core.Receipt{}, core.WrapError(core.ErrCodeInvalidPayload, "invalid payload", err)
 	}
 	finalSignature := primary.String()
 	inserted, err := m.consumed().Claim(ctx, finalSignature)
@@ -774,10 +776,10 @@ func (m *Mpp) verifyTransaction(
 	if err := m.store.Put(ctx, pendingKey, pendingCharge{ChallengeID: credential.Challenge.ID}); err != nil {
 		return core.Receipt{}, err
 	}
-	if err := solanatx.SimulateTransaction(ctx, m.rpc, tx); err != nil {
+	if err := solanatx.SimulateTransaction(ctx, m.rpc, sendable); err != nil {
 		return core.Receipt{}, core.WrapError(core.ErrCodeSimulationFailed, "simulate transaction", err)
 	}
-	signature, err := solanatx.SendTransaction(ctx, m.rpc, tx)
+	signature, err := solanatx.SendTransaction(ctx, m.rpc, sendable)
 	if err != nil {
 		// Only a preflight rejection proves the node did not forward the
 		// transaction, so only then is the claim released for a retry.
@@ -1078,9 +1080,9 @@ func verifyTransfersAgainstChallenge(tx *solana.Transaction, amount uint64, curr
 	if err := verifyRequiredSigners(tx, matched); err != nil {
 		return err
 	}
-	allowedOwners := make([]solana.PublicKey, 0, len(tokenExpected))
-	for _, want := range tokenExpected {
-		allowedOwners = append(allowedOwners, want.recipient)
+	allowedOwners, err := allowedATAOwners(details, requiredOwners)
+	if err != nil {
+		return err
 	}
 	return validateInstructionAllowlist(tx, matched, allowlistParams{
 		expectedMint:         &mint,
@@ -1136,6 +1138,29 @@ func verifyRequiredSigners(tx *solana.Transaction, matched []bool) error {
 		return core.NewError(core.ErrCodeInvalidPayload, "unexpected signer in payment transaction")
 	}
 	return nil
+}
+
+// allowedATAOwners are the owners an ATA creation may target
+// (draft-solana-charge-00: clients "MUST NOT include ATA creation
+// instructions for the top-level recipient, unmarked split recipients, or
+// arbitrary owners" when feePayer is true). The top-level recipient is never
+// one: a sponsored route would otherwise pay rent no split asked for. Under
+// sponsorship only the ataCreationRequired splits are allowed; a client
+// paying its own rent may create any split recipient's account. Mirrors the
+// Rust expected_ata_creation_policy.
+func allowedATAOwners(details paycore.MethodDetails, required []solana.PublicKey) ([]solana.PublicKey, error) {
+	if details.FeePayer != nil && *details.FeePayer && feePayerKey(details) != nil {
+		return required, nil
+	}
+	owners := make([]solana.PublicKey, 0, len(details.Splits))
+	for _, split := range details.Splits {
+		owner, err := solana.PublicKeyFromBase58(split.Recipient)
+		if err != nil {
+			return nil, err
+		}
+		owners = append(owners, owner)
+	}
+	return owners, nil
 }
 
 // requiredATAOwners returns the split recipients whose challenge pinned
@@ -1403,9 +1428,6 @@ func validateCreateATAIdempotentInstruction(
 	if !mint.Equals(*params.expectedMint) {
 		return solana.PublicKey{}, core.NewError(core.ErrCodeInvalidPayload, "ATA creation mint does not match the charge currency")
 	}
-	if !ownerAllowed(owner, params.allowedATAOwners) {
-		return solana.PublicKey{}, core.NewError(core.ErrCodeInvalidPayload, "ATA creation owner is not authorized by the challenge")
-	}
 	if !systemProgram.Equals(solana.MustPublicKeyFromBase58(paycore.SystemProgram)) {
 		return solana.PublicKey{}, core.NewError(core.ErrCodeInvalidPayload, "ATA creation must reference the System Program")
 	}
@@ -1421,6 +1443,9 @@ func validateCreateATAIdempotentInstruction(
 	}
 	if !ata.Equals(expectedATA) {
 		return solana.PublicKey{}, core.NewError(core.ErrCodeInvalidPayload, "ATA creation address does not match owner/mint/token program")
+	}
+	if !ownerAllowed(owner, params.allowedATAOwners) {
+		return solana.PublicKey{}, core.NewError(core.ErrCodeInvalidPayload, "ATA creation owner is not authorized by the challenge")
 	}
 	return owner, nil
 }

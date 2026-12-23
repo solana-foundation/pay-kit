@@ -268,6 +268,11 @@ def parse_receipt(header: str) -> Receipt:
 
 def format_receipt(receipt: Receipt) -> str:
     """Format a Receipt as a Payment-Receipt header value."""
+    return encode_json(receipt_to_dict(receipt))
+
+
+def receipt_to_dict(receipt: Receipt) -> dict[str, Any]:
+    """The Payment-Receipt JSON object of ``receipt``, as a response body."""
     data: dict[str, Any] = {
         "challengeId": receipt.challenge_id,
         "method": receipt.method,
@@ -289,7 +294,7 @@ def format_receipt(receipt: Receipt) -> str:
         data["txHash"] = receipt.tx_hash
     if receipt.refunded:
         data["refunded"] = receipt.refunded
-    return encode_json(data)
+    return data
 
 
 # ---------------------------------------------------------------------------

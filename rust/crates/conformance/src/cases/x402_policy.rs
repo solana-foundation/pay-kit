@@ -17,8 +17,8 @@ use crate::mutate::Mutation;
 const VERIFY: &str = "x402-verify-policy.json";
 const BUILD: &str = "x402-build-policy.json";
 
-const STATIC_LAYOUT: &str = "X402-05c2aacafc";
-const LIGHTHOUSE_ALLOWED: &str = "X402-a1cf65b0f0";
+const STATIC_LAYOUT: &str = "X402-dfbe676edc";
+const LIGHTHOUSE_ALLOWED: &str = "X402-93ee27d634";
 const FUND_SAFETY: &str = "X402-985ecc1ea3";
 const SIGNATURE_ONLY_FOR_FEES: &str = "X402-0ad718daab";
 const NO_EXTRA_SIGNERS: &str = "X402-9b240d95a0";
@@ -80,17 +80,59 @@ crate::registry! {
         "x402-exact-verify-lighthouse-accept",
         VERIFY,
         BugType::Defaults,
-        layout_spec("These are wallet-injected user protection mechanisms and MUST be allowed."),
+        layout_spec("Every guard MUST pass fee payer isolation"),
         &[LIGHTHOUSE_ALLOWED, STATIC_LAYOUT],
         "A Lighthouse assertion instruction (as Phantom and Solflare inject) between the TransferChecked and the Memo. The static layout allows Lighthouse in positions 4 to 6; a verifier that rejects it turns away standard wallets.",
-        mutated(devnet_route(), Mutation::AddProgramInstruction { program: LIGHTHOUSE, data: &[0] }),
+        mutated(devnet_route(), Mutation::AddProgramInstruction { program: LIGHTHOUSE, data: &[2] }),
         Expect::Accept(Pin::Envelope(V2_SHAPE.to_vec())),
     )
     .build();
+    x402_exact_verify_lighthouse_last_assertion_accept => verify_case(
+        "x402-exact-verify-lighthouse-last-assertion-accept",
+        VERIFY,
+        BugType::Defaults,
+        layout_spec("Every guard MUST pass fee payer isolation"),
+        &[LIGHTHOUSE_ALLOWED],
+        "The upper assertion discriminator, 17, remains permitted.",
+        mutated(devnet_route(), Mutation::AddProgramInstruction { program: LIGHTHOUSE, data: &[17] }),
+        Expect::Accept(Pin::Envelope(V2_SHAPE.to_vec())),
+    ).build();
+    x402_exact_verify_lighthouse_memory_write_reject => reject_case(
+        "x402-exact-verify-lighthouse-memory-write-reject",
+        BugType::AuthBypass,
+        layout_spec("Those variants, empty data, and unknown variants MUST be rejected as non-recoverable failures"),
+        &["X402-db5acde833"],
+        "Only Lighthouse assertion discriminators 2 through 17 may be skipped.",
+        mutated(devnet_route(), Mutation::AddProgramInstruction { program: LIGHTHOUSE, data: &[0] }),
+    );
+    x402_exact_verify_lighthouse_memory_close_reject => reject_case(
+        "x402-exact-verify-lighthouse-memory-close-reject",
+        BugType::AuthBypass,
+        layout_spec("Those variants, empty data, and unknown variants MUST be rejected as non-recoverable failures"),
+        &["X402-db5acde833"],
+        "Only Lighthouse assertion discriminators 2 through 17 may be skipped.",
+        mutated(devnet_route(), Mutation::AddProgramInstruction { program: LIGHTHOUSE, data: &[1] }),
+    );
+    x402_exact_verify_lighthouse_empty_reject => reject_case(
+        "x402-exact-verify-lighthouse-empty-reject",
+        BugType::AuthBypass,
+        layout_spec("Those variants, empty data, and unknown variants MUST be rejected as non-recoverable failures"),
+        &["X402-db5acde833"],
+        "Only Lighthouse assertion discriminators 2 through 17 may be skipped.",
+        mutated(devnet_route(), Mutation::AddProgramInstruction { program: LIGHTHOUSE, data: &[] }),
+    );
+    x402_exact_verify_lighthouse_unknown_reject => reject_case(
+        "x402-exact-verify-lighthouse-unknown-reject",
+        BugType::AuthBypass,
+        layout_spec("Those variants, empty data, and unknown variants MUST be rejected as non-recoverable failures"),
+        &["X402-db5acde833"],
+        "Only Lighthouse assertion discriminators 2 through 17 may be skipped.",
+        mutated(devnet_route(), Mutation::AddProgramInstruction { program: LIGHTHOUSE, data: &[18] }),
+    );
     x402_exact_verify_unknown_program_reject => reject_case(
         "x402-exact-verify-unknown-program-reject",
         BugType::Settlement,
-        layout_spec("For a single-payee charge (no extra.splits and no ATA creation), a legacy or version-0 transaction MUST contain 3 to 7 instructions in this order:"),
+        layout_spec("Any other program, anywhere in the sequence, MUST be rejected"),
         &[STATIC_LAYOUT],
         "An instruction of a program that is neither Lighthouse nor Memo (the Stake program) in an optional position of the static layout.",
         mutated(devnet_route(), Mutation::AddProgramInstruction { program: STAKE_PROGRAM, data: &[0] }),
@@ -98,18 +140,24 @@ crate::registry! {
     x402_exact_verify_compute_heap_frame_reject => reject_case(
         "x402-exact-verify-compute-heap-frame-reject",
         BugType::Settlement,
-        layout_spec("For a single-payee charge (no extra.splits and no ATA creation), a legacy or version-0 transaction MUST contain 3 to 7 instructions in this order:"),
+        layout_spec("Any other program, anywhere in the sequence, MUST be rejected"),
         &[STATIC_LAYOUT],
         "Position 1 must be SetComputeUnitLimit (ComputeBudget discriminator 2); here it is RequestHeapFrame (discriminator 1). Only unit limit and unit price are accepted compute budget instructions.",
         mutated(devnet_route(), Mutation::SetComputeBudgetData { index: 0, data: REQUEST_HEAP_FRAME }),
+    ).also_conformant(
+        &[crate::case::Alternative::Reject(crate::case::RejectCode::UnexpectedInstruction)],
+        "The identity scanner rejects RequestHeapFrame as an unknown instruction (§3.1); positional verifiers reject the malformed compute-budget slot.",
     );
     x402_exact_verify_extra_compute_budget_reject => reject_case(
         "x402-exact-verify-extra-compute-budget-reject",
         BugType::Settlement,
-        layout_spec("For a single-payee charge (no extra.splits and no ATA creation), a legacy or version-0 transaction MUST contain 3 to 7 instructions in this order:"),
+        layout_spec("Any other program, anywhere in the sequence, MUST be rejected"),
         &[STATIC_LAYOUT],
         "A third ComputeBudget instruction (RequestHeapFrame) ahead of the unit limit and price, so the transfer is no longer at position 3.",
         mutated(devnet_route(), Mutation::AddComputeBudget { data: REQUEST_HEAP_FRAME }),
+    ).also_conformant(
+        &[crate::case::Alternative::Reject(crate::case::RejectCode::UnexpectedInstruction)],
+        "The identity scanner rejects RequestHeapFrame as an unknown instruction (§3.1); positional verifiers reject the malformed compute-budget slot.",
     );
     x402_exact_verify_fee_payer_sol_drain_reject => reject_case(
         "x402-exact-verify-fee-payer-sol-drain-reject",
@@ -130,7 +178,7 @@ crate::registry! {
     x402_exact_verify_duplicate_memo_reject => reject_case(
         "x402-exact-verify-duplicate-memo-reject",
         BugType::Settlement,
-        layout_spec("If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists and that its data matches extra.memo encoded as UTF-8."),
+        layout_spec("If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists"),
         &[MEMO_ENFORCED],
         "The route sets extra.memo and the transaction carries it twice: both match, but exactly one Memo instruction is required.",
         mutated(X402Route { memo: Some("pi_conformance_0001"), ..devnet_route() }, Mutation::DuplicateMemo { memo: 0 }),

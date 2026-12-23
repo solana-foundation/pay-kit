@@ -205,13 +205,13 @@
     "mode": "canonical-bytes",
     "provenance": "generated",
     "requirements": [
-      "X402-d29d49ebde",
+      "X402-7b74ad9aac",
       "X402-c3d9b43d25"
     ],
     "role": "both",
     "spec": {
       "doc": "x402/specs/schemes/batch-settlement/scheme_batch_settlement_svm.md",
-      "quote": "For every request, `paymentPayload.accepted` MUST equal `paymentRequirements`.",
+      "quote": "`paymentPayload.accepted` MUST equal `paymentRequirements`, ignoring the",
       "section": "4.5 Facilitator Interface"
     },
     "tier": "offline"
