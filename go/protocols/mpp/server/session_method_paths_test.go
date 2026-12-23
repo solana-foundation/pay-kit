@@ -3,12 +3,21 @@ package server
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	solana "github.com/gagliardetto/solana-go"
+	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/gagliardetto/solana-go/rpc/jsonrpc"
+
 	"github.com/solana-foundation/pay-kit/go/internal/testutil"
+	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
+	pcgen "github.com/solana-foundation/pay-kit/go/protocols/programs/paymentchannels"
 )
 
 // hasCode reports whether any *core.Error in err's chain carries code.
@@ -161,6 +170,364 @@ func TestCloseOnIdleSettlesOnce(t *testing.T) {
 		t.Fatalf("settling a sealed channel returned %q %v, want the recorded signature", signature, err)
 	}
 	opened.session.closeOnIdle("unknown-channel")
+}
+
+// settlementRPC is the fake cluster whose latest blockhash is valid through
+// height, which serves no account at finalized when finalizedMissing is set,
+// refuses every send at preflight, leaving it unseen, when refuse is set, and
+// runs polled, once, in place of the next status poll.
+type settlementRPC struct {
+	*testutil.FakeRPC
+	height           uint64
+	finalizedMissing bool
+	refuse           bool
+	polled           func() *rpc.SignatureStatusesResult
+}
+
+func (r *settlementRPC) SendTransactionWithOpts(ctx context.Context, tx *solana.Transaction, opts rpc.TransactionOpts) (solana.Signature, error) {
+	if r.refuse {
+		r.Statuses[tx.Signatures[0].String()] = nil
+		return solana.Signature{}, preflightRefusal
+	}
+	return r.FakeRPC.SendTransactionWithOpts(ctx, tx, opts)
+}
+
+func (r *settlementRPC) GetLatestBlockhash(ctx context.Context, commitment rpc.CommitmentType) (*rpc.GetLatestBlockhashResult, error) {
+	out, err := r.FakeRPC.GetLatestBlockhash(ctx, commitment)
+	if err != nil {
+		return nil, err
+	}
+	out.Value.LastValidBlockHeight = r.height
+	return out, nil
+}
+
+func (r *settlementRPC) GetAccountInfoWithOpts(ctx context.Context, account solana.PublicKey, opts *rpc.GetAccountInfoOpts) (*rpc.GetAccountInfoResult, error) {
+	if r.finalizedMissing && opts.Commitment == rpc.CommitmentFinalized {
+		return nil, rpc.ErrNotFound
+	}
+	return r.FakeRPC.GetAccountInfoWithOpts(ctx, account, opts)
+}
+
+func (r *settlementRPC) GetSignatureStatuses(ctx context.Context, search bool, signatures ...solana.Signature) (*rpc.GetSignatureStatusesResult, error) {
+	if polled := r.polled; polled != nil {
+		r.polled = nil
+		return &rpc.GetSignatureStatusesResult{Value: []*rpc.SignatureStatusesResult{polled()}}, nil
+	}
+	return r.FakeRPC.GetSignatureStatuses(ctx, search, signatures...)
+}
+
+// finalClose returns a close carrying a final voucher of 100.
+func finalClose(t *testing.T, opened openedSession) *intents.ClosePayload {
+	t.Helper()
+	voucher, err := opened.client.VoucherAction(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &intents.ClosePayload{ChannelID: opened.channelID, Voucher: &voucher.Voucher.Voucher}
+}
+
+func TestCloseSettlementSurvivesACanceledRequest(t *testing.T) {
+	opened := newOpenedSession(t)
+	store := opened.session.core.store
+	cluster := &settlementRPC{FakeRPC: opened.fake}
+	opened.session.rpc = cluster
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sentBefore := len(opened.fake.Sent)
+	var atPoll *ChannelState
+	cluster.polled = func() *rpc.SignatureStatusesResult {
+		cancel()
+		atPoll, _ = store.GetChannel(context.Background(), opened.channelID)
+		return nil
+	}
+	reference, err := opened.session.handleClose(ctx, finalClose(t, opened))
+	if err != nil || len(opened.fake.Sent) != sentBefore+1 {
+		t.Fatalf("close: %v, sent %d, want 1", err, len(opened.fake.Sent)-sentBefore)
+	}
+	first := opened.fake.Sent[sentBefore].Signatures[0].String()
+	if atPoll == nil || atPoll.Sealed || atPoll.SettledSignature == nil || *atPoll.SettledSignature != first ||
+		atPoll.SettlementLastValidBlockHeight == nil {
+		t.Fatalf("at the first poll: %+v", atPoll)
+	}
+	state, err := store.GetChannel(context.Background(), opened.channelID)
+	if err != nil || reference != first || !state.Sealed || *state.SettledSignature != first {
+		t.Fatalf("after close: %q %+v %v, want sealed by %s", reference, state, err, first)
+	}
+}
+
+// storedSettlement opens a channel, requests its close and stores an
+// unsealed settlement signature valid through height, returning the close to
+// re-drive.
+func storedSettlement(t *testing.T, opened openedSession, stored string, height *uint64) *intents.ClosePayload {
+	t.Helper()
+	ctx := context.Background()
+	final := finalClose(t, opened)
+	if _, err := opened.session.core.ProcessClose(ctx, final); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opened.session.core.store.UpdateChannel(ctx, opened.channelID, func(current *ChannelState) (ChannelState, error) {
+		next := current.clone()
+		next.SettledSignature, next.SettlementLastValidBlockHeight = &stored, height
+		return next, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return final
+}
+
+// setChannelStatus makes the fake cluster hold opened's channel account at
+// status.
+func setChannelStatus(t *testing.T, opened openedSession, status pcgen.ChannelStatus) {
+	t.Helper()
+	opened.fake.Accounts[opened.channelID] = confirmedChannel(t, opened.params, sessionDistributionHash(nil),
+		func(channel *pcgen.Channel, account *rpc.Account) {
+			channel.Status, account.Owner = uint8(status), paymentchannels.ProgramPubkey()
+		})
+}
+
+// preflightRefusal is the send error of a transaction the node refused to
+// simulate.
+var preflightRefusal = &jsonrpc.RPCError{Code: -32002, Message: "Transaction simulation failed"}
+
+func TestACloseRetryReconcilesTheStoredSettlement(t *testing.T) {
+	ctx := context.Background()
+	// The cluster's latest blockhash is valid through 1000, so its block
+	// height is 850.
+	live, expired := uint64(900), uint64(800)
+	failed := &rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusConfirmed, Err: "InstructionError"}
+	cases := map[string]struct {
+		status           *rpc.SignatureStatusesResult
+		height           *uint64
+		onChain          pcgen.ChannelStatus
+		finalizedMissing bool
+		refused          bool
+		outcome          string
+	}{
+		"landed, confirmed":                       {status: &rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusConfirmed}, height: &live, outcome: "sealed"},
+		"landed, finalized":                       {status: &rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusFinalized}, height: &live, outcome: "sealed"},
+		"unseen, live":                            {height: &live, outcome: "in progress"},
+		"processed, live":                         {status: &rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusProcessed}, height: &live, outcome: "in progress"},
+		"failed at processed":                     {status: &rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusProcessed, Err: "InstructionError"}, height: &live, outcome: "in progress"},
+		"failed on-chain":                         {status: failed, height: &live, outcome: "resettled"},
+		"failed, channel distributed":             {status: failed, height: &live, onChain: pcgen.ChannelStatus_Distributed, outcome: "sealed on-chain"},
+		"failed, channel sealed, not distributed": {status: failed, height: &live, onChain: pcgen.ChannelStatus_Sealed, refused: true, outcome: "unsealed"},
+		"failed, channel missing at finalized":    {status: failed, height: &live, finalizedMissing: true, refused: true, outcome: "unsealed"},
+		"unseen, expired":                         {height: &expired, outcome: "resettled"},
+		"unseen, expired, channel distributed":    {height: &expired, onChain: pcgen.ChannelStatus_Distributed, outcome: "sealed on-chain"},
+		"unseen, no height":                       {outcome: "resettled"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			opened := newOpenedSession(t)
+			store := opened.session.core.store
+			opened.session.rpc = &settlementRPC{FakeRPC: opened.fake, height: 1000, finalizedMissing: tc.finalizedMissing, refuse: tc.refused}
+			stored := solana.Signature{7}.String()
+			final := storedSettlement(t, opened, stored, tc.height)
+			opened.fake.Statuses[stored] = tc.status
+			if tc.onChain != pcgen.ChannelStatus_Open {
+				setChannelStatus(t, opened, tc.onChain)
+			}
+			sentBefore := len(opened.fake.Sent)
+			reference, err := opened.session.handleClose(ctx, final)
+			sent := len(opened.fake.Sent) - sentBefore
+			state, _ := store.GetChannel(ctx, opened.channelID)
+			switch tc.outcome {
+			case "sealed":
+				if err != nil || sent != 0 || reference != stored || !state.Sealed || *state.SettledSignature != stored {
+					t.Errorf("%q %v, sent %d, %+v", reference, err, sent, state)
+				}
+			case "in progress":
+				if !hasCode(err, core.ErrCodeSettlementInProgress) || sent != 0 || state.Sealed ||
+					*state.SettledSignature != stored || !reflect.DeepEqual(state.SettlementLastValidBlockHeight, tc.height) {
+					t.Errorf("%v, sent %d, %+v", err, sent, state)
+				}
+			case "sealed on-chain":
+				if err != nil || sent != 0 || !state.Sealed || state.SettledSignature != nil {
+					t.Errorf("%v, sent %d, %+v", err, sent, state)
+				}
+			case "unsealed":
+				if !hasCode(err, core.ErrCodeRPC) || sent != 0 || state.Sealed || state.SettledSignature != nil {
+					t.Errorf("%v, sent %d, %+v", err, sent, state)
+				}
+			case "resettled":
+				if err != nil || sent != 1 {
+					t.Fatalf("%v, sent %d", err, sent)
+				}
+				resettled := opened.fake.Sent[sentBefore].Signatures[0].String()
+				if reference != resettled || !state.Sealed || *state.SettledSignature != resettled {
+					t.Errorf("%q %+v, want sealed by %s", reference, state, resettled)
+				}
+			}
+		})
+	}
+}
+
+// A retry that finds its failed settlement already replaced by another
+// close's sealed one keeps that record and sends nothing.
+func TestACloseRetryClearsOnlyTheSettlementItReconciled(t *testing.T) {
+	ctx := context.Background()
+	opened := newOpenedSession(t)
+	store := opened.session.core.store
+	failed, other := solana.Signature{7}.String(), solana.Signature{8}.String()
+	final := storedSettlement(t, opened, failed, nil)
+	opened.session.rpc = &settlementRPC{FakeRPC: opened.fake, polled: func() *rpc.SignatureStatusesResult {
+		if _, err := store.UpdateChannel(ctx, opened.channelID, func(current *ChannelState) (ChannelState, error) {
+			next := current.clone()
+			next.Sealed, next.SettledSignature = true, &other
+			return next, nil
+		}); err != nil {
+			t.Error(err)
+		}
+		return &rpc.SignatureStatusesResult{ConfirmationStatus: rpc.ConfirmationStatusConfirmed, Err: "InstructionError"}
+	}}
+	sentBefore := len(opened.fake.Sent)
+	reference, err := opened.session.handleClose(ctx, final)
+	state, _ := store.GetChannel(ctx, opened.channelID)
+	if err != nil || reference != other || len(opened.fake.Sent) != sentBefore || !state.Sealed || *state.SettledSignature != other {
+		t.Fatalf("%q %v, sent %d, %+v, want sealed by %s", reference, err, len(opened.fake.Sent)-sentBefore, state, other)
+	}
+}
+
+// A settlement the node refused at preflight never went out, so the close
+// is retryable at once.
+func TestARefusedSettlementStaysRetryable(t *testing.T) {
+	ctx := context.Background()
+	opened := newOpenedSession(t)
+	store := opened.session.core.store
+	opened.session.rpc = &settlementRPC{FakeRPC: opened.fake, polled: func() *rpc.SignatureStatusesResult { return nil }}
+	opened.fake.SendErr = preflightRefusal
+	final := finalClose(t, opened)
+	if _, err := opened.session.handleClose(ctx, final); !hasCode(err, core.ErrCodeRPC) {
+		t.Fatalf("refused send: %v", err)
+	}
+	if state, _ := store.GetChannel(ctx, opened.channelID); state.SettledSignature != nil || state.SettlementLastValidBlockHeight != nil {
+		t.Fatalf("a refused settlement stayed stored: %+v", state)
+	}
+	sentBefore := len(opened.fake.Sent)
+	opened.fake.SendErr = nil
+	reference, err := opened.session.handleClose(ctx, final)
+	if err != nil || len(opened.fake.Sent) != sentBefore+1 {
+		t.Fatalf("retry: %v, sent %d, want 1", err, len(opened.fake.Sent)-sentBefore)
+	}
+	resettled := opened.fake.Sent[sentBefore].Signatures[0].String()
+	state, _ := store.GetChannel(ctx, opened.channelID)
+	if reference != resettled || !state.Sealed || *state.SettledSignature != resettled {
+		t.Fatalf("retry: %q %+v, want sealed by %s", reference, state, resettled)
+	}
+}
+
+// A settlement refused at preflight seals the channel locally only when its
+// account, read at finalized, is distributed, and the close then succeeds;
+// otherwise the close fails and the next close sends again.
+func TestARefusedSettlementFollowsTheChannelAccount(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]struct {
+		onChain          pcgen.ChannelStatus
+		finalizedMissing bool
+		sealed           bool
+	}{
+		"distributed":                            {onChain: pcgen.ChannelStatus_Distributed, sealed: true},
+		"sealed, not distributed":                {onChain: pcgen.ChannelStatus_Sealed},
+		"present at confirmed, missing at final": {finalizedMissing: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			opened := newOpenedSession(t)
+			store := opened.session.core.store
+			opened.session.rpc = &settlementRPC{FakeRPC: opened.fake, finalizedMissing: tc.finalizedMissing,
+				polled: func() *rpc.SignatureStatusesResult { return nil }}
+			opened.fake.SendErr = preflightRefusal
+			if tc.onChain != pcgen.ChannelStatus_Open {
+				setChannelStatus(t, opened, tc.onChain)
+			}
+			final := finalClose(t, opened)
+			sentBefore := len(opened.fake.Sent)
+			_, err := opened.session.handleClose(ctx, final)
+			state, _ := store.GetChannel(ctx, opened.channelID)
+			if (err == nil) != tc.sealed || (!tc.sealed && !hasCode(err, core.ErrCodeRPC)) ||
+				len(opened.fake.Sent) != sentBefore || state.Sealed != tc.sealed ||
+				state.SettledSignature != nil || state.SettlementLastValidBlockHeight != nil {
+				t.Fatalf("%v, sent %d, %+v", err, len(opened.fake.Sent)-sentBefore, state)
+			}
+			if tc.sealed {
+				return
+			}
+			opened.fake.SendErr = nil
+			reference, err := opened.session.handleClose(ctx, final)
+			if err != nil || len(opened.fake.Sent) != sentBefore+1 {
+				t.Fatalf("retry: %v, sent %d, want 1", err, len(opened.fake.Sent)-sentBefore)
+			}
+			resettled := opened.fake.Sent[sentBefore].Signatures[0].String()
+			state, _ = store.GetChannel(ctx, opened.channelID)
+			if reference != resettled || !state.Sealed || *state.SettledSignature != resettled {
+				t.Errorf("retry: %q %+v, want sealed by %s", reference, state, resettled)
+			}
+		})
+	}
+}
+
+// racingRPC holds the first two blockhash reads until both concurrent closes
+// have read the unsettled channel, and gives each read its own blockhash.
+type racingRPC struct {
+	*settlementRPC
+	arrived sync.WaitGroup
+	next    atomic.Uint32
+}
+
+func (r *racingRPC) GetLatestBlockhash(ctx context.Context, commitment rpc.CommitmentType) (*rpc.GetLatestBlockhashResult, error) {
+	read := r.next.Add(1)
+	if read <= 2 {
+		r.arrived.Done()
+		r.arrived.Wait()
+	}
+	out, err := r.FakeRPC.GetLatestBlockhash(ctx, commitment)
+	if err != nil {
+		return nil, err
+	}
+	out.Value.Blockhash = solana.Hash{byte(read)}
+	return out, nil
+}
+
+func TestConcurrentClosesSendOneSettlement(t *testing.T) {
+	ctx := context.Background()
+	opened := newOpenedSession(t)
+	if _, err := opened.session.core.ProcessClose(ctx, finalClose(t, opened)); err != nil {
+		t.Fatal(err)
+	}
+	cluster := &racingRPC{settlementRPC: &settlementRPC{FakeRPC: opened.fake}}
+	cluster.arrived.Add(2)
+	opened.session.rpc = cluster
+	sentBefore := len(opened.fake.Sent)
+	var closes sync.WaitGroup
+	references, errs := make([]string, 2), make([]error, 2)
+	for i := range references {
+		closes.Add(1)
+		go func() {
+			defer closes.Done()
+			references[i], errs[i] = opened.session.closeAndSettleChannel(ctx, opened.channelID)
+		}()
+	}
+	closes.Wait()
+	if len(opened.fake.Sent) != sentBefore+1 {
+		t.Fatalf("concurrent closes sent %d settlements, want 1", len(opened.fake.Sent)-sentBefore)
+	}
+	landed := opened.fake.Sent[sentBefore].Signatures[0].String()
+	state, _ := opened.session.core.store.GetChannel(ctx, opened.channelID)
+	if !state.Sealed || *state.SettledSignature != landed {
+		t.Fatalf("%+v, want sealed by %s", state, landed)
+	}
+	returnedLanded := false
+	for i, err := range errs {
+		switch {
+		case err == nil && references[i] == landed:
+			returnedLanded = true
+		case !hasCode(err, core.ErrCodeSettlementInProgress):
+			t.Errorf("close %d: %q %v", i, references[i], err)
+		}
+	}
+	if !returnedLanded {
+		t.Errorf("no close returned the landed settlement %s: %q %v", landed, references, errs)
+	}
 }
 
 func TestCloseOnIdleWithoutASignerOnlyFlagsTheClose(t *testing.T) {

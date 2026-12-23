@@ -97,11 +97,21 @@ func NewTopUpTxVerifier(server *SessionServer, rpcClient solanatx.RPCClient) Ses
 }
 
 // broadcastAndConfirm sends a fully signed transaction and waits for
-// confirmed commitment. A send error is not authoritative: the retry of a
-// transaction that landed after its first request ended (for example during
-// a top-up's finalized wait) is refused at preflight as already processed,
-// so the status of this exact signature decides whether to carry on.
+// confirmed commitment.
 func broadcastAndConfirm(ctx context.Context, rpcClient solanatx.RPCClient, tx *txv1.Transaction, label string) error {
+	if err := broadcastSessionTransaction(ctx, rpcClient, tx, label); err != nil {
+		return err
+	}
+	_, err := waitForStatus(ctx, rpcClient, tx.Signatures[0], rpc.ConfirmationStatusConfirmed, label)
+	return err
+}
+
+// broadcastSessionTransaction sends a fully signed transaction. A send error
+// is not authoritative: the retry of a transaction that landed after its
+// first request ended (for example during a top-up's finalized wait) is
+// refused at preflight as already processed, so the status of this exact
+// signature decides whether to carry on.
+func broadcastSessionTransaction(ctx context.Context, rpcClient solanatx.RPCClient, tx *txv1.Transaction, label string) error {
 	signature := tx.Signatures[0]
 	if sendErr := sendSessionTransaction(ctx, rpcClient, tx); sendErr != nil {
 		landed, err := signatureLanded(ctx, rpcClient, signature)
@@ -112,8 +122,7 @@ func broadcastAndConfirm(ctx context.Context, rpcClient solanatx.RPCClient, tx *
 			return fmt.Errorf("send %s transaction: %w", label, sendErr)
 		}
 	}
-	_, err := waitForStatus(ctx, rpcClient, signature, rpc.ConfirmationStatusConfirmed, label)
-	return err
+	return nil
 }
 
 // signatureLanded reports whether signature executed successfully and

@@ -147,14 +147,18 @@ type ChannelState struct {
 	CloseRequestedAt *uint64 `json:"close_requested_at"`
 
 	// SettledSignature is the signature (base58) of the broadcast
-	// settle-and-distribute transaction. A close-pending channel with no
-	// settled signature is re-drivable: a close retry may attempt settlement
-	// again.
+	// settle-and-distribute transaction. On an unsealed channel it was
+	// signed and may have been broadcast, with its outcome unknown, and a
+	// close retry reconciles it against the chain before sending anything new.
 	//
 	// An extension beyond the core channel-state shape, recorded only when
 	// this server drives on-chain settlement. Serialized with omitempty so a
 	// channel state without a settlement round-trips cleanly.
 	SettledSignature *string `json:"settled_signature,omitempty"`
+
+	// SettlementLastValidBlockHeight is the last block height at which the
+	// SettledSignature transaction can land.
+	SettlementLastValidBlockHeight *uint64 `json:"settlement_last_valid_block_height,omitempty"`
 
 	// NextDeliverySequence is the next server-side metered delivery sequence.
 	NextDeliverySequence uint64 `json:"next_delivery_sequence"`
@@ -216,6 +220,10 @@ func (s ChannelState) clone() ChannelState {
 	if s.SettledSignature != nil {
 		v := *s.SettledSignature
 		out.SettledSignature = &v
+	}
+	if s.SettlementLastValidBlockHeight != nil {
+		v := *s.SettlementLastValidBlockHeight
+		out.SettlementLastValidBlockHeight = &v
 	}
 	if s.Authentication != nil {
 		v := *s.Authentication

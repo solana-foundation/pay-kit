@@ -15,9 +15,8 @@ import (
 // ProcessClose records close-pending and accepts the final voucher.
 //
 // Once CloseRequestedAt is set, vouchers, uses, deliveries, commits and
-// top-ups are refused. Before a settlement signature is recorded a close
-// may be re-driven, but only with the recorded final voucher; after it, a
-// second close is refused.
+// top-ups are refused. Until the channel is sealed a close may be
+// re-driven, but only with the recorded final voucher.
 func (s *SessionServer) ProcessClose(ctx context.Context, payload *intents.ClosePayload) (ChannelState, error) {
 	voucher := payload.Voucher
 	// Same routing-key invariant as the voucher action.
@@ -34,9 +33,6 @@ func (s *SessionServer) ProcessClose(ctx context.Context, payload *intents.Close
 			return ChannelState{}, fmt.Errorf("channel %s is already sealed", payload.ChannelID)
 		}
 		redrive := current.CloseRequestedAt != nil
-		if redrive && current.SettledSignature != nil {
-			return ChannelState{}, fmt.Errorf("close already requested")
-		}
 		if err := checkCloseAuthorization(current, payload); err != nil {
 			return ChannelState{}, err
 		}

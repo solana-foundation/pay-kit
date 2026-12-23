@@ -9,7 +9,7 @@ import (
 
 // A cooperative close records the final voucher once; a re-driven close
 // must present that same voucher, and nothing is accepted after the
-// channel settled or sealed.
+// channel sealed.
 func TestProcessCloseAcceptsTheFinalVoucherOnce(t *testing.T) {
 	ctx := context.Background()
 	fx := newSessionFixture(t, nil)
@@ -31,9 +31,13 @@ func TestProcessCloseAcceptsTheFinalVoucherOnce(t *testing.T) {
 	settled := "sig"
 	fx.seedChannel(t, func(s *ChannelState) {
 		s.Cumulative, s.CloseRequestedAt, s.SettledSignature = 400, closed.CloseRequestedAt, &settled
+		s.HighestVoucherSignature = &final.Signature
 	})
-	_, err = server.ProcessClose(ctx, &intents.ClosePayload{ChannelID: state.ChannelID, Voucher: &final})
-	requireRejected(t, "after settlement", err, "close already requested")
+	if _, err := server.ProcessClose(ctx, &intents.ClosePayload{ChannelID: state.ChannelID, Voucher: &final}); err != nil {
+		t.Fatalf("re-driven close after an unsealed settlement: %v", err)
+	}
+	_, err = server.ProcessClose(ctx, &intents.ClosePayload{ChannelID: state.ChannelID, Voucher: &higher})
+	requireRejected(t, "another voucher after settlement", err, "recorded final voucher")
 	fx.seedChannel(t, func(s *ChannelState) { s.Sealed = true })
 	_, err = server.ProcessClose(ctx, &intents.ClosePayload{ChannelID: state.ChannelID, Voucher: &final})
 	requireRejected(t, "sealed", err, "already sealed")
