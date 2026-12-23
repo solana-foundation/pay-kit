@@ -1,5 +1,6 @@
 {
   "claims": {
+    "blood": [],
     "go": [
       "mpp:charge:client",
       "mpp:charge:server",
@@ -313,6 +314,22 @@
     "interop/x402-upto-zero-actual/swift/rust"
   ],
   "shards": [
+    {
+      "id": "blood",
+      "runner": "ubuntu-latest",
+      "toolchains": [
+        "rust",
+        "blood"
+      ],
+      "needsProgram": false,
+      "offline": {
+        "vector": true,
+        "protocol": false,
+        "flow": false
+      },
+      "caseCount": 0,
+      "cases": []
+    },
     {
       "id": "go",
       "runner": "ubuntu-latest",

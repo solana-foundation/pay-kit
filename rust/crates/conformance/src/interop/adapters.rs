@@ -15,7 +15,7 @@ use std::process::Command;
 use super::claims::{Claim, Intent, Role};
 
 /// The toolchains CI sets up per shard (`.github/workflows/harness-interop*.yml`).
-pub const TOOLCHAINS: [&str; 9] = [
+pub const TOOLCHAINS: [&str; 10] = [
     "typescript",
     "rust",
     "go",
@@ -25,6 +25,7 @@ pub const TOOLCHAINS: [&str; 9] = [
     "ruby",
     "lua",
     "php",
+    "blood",
 ];
 
 /// A compiled adapter: one build target, possibly shared by several
