@@ -944,6 +944,7 @@ impl X402BatchSettlement {
                     .then_some(V1_MAX_CLAIM_CHANNELS as u32),
                 max_settle_channels: (self.tx_version() == TxVersion::V1)
                     .then_some(V1_MAX_SETTLE_CHANNELS as u32),
+                stream: None,
             },
         })
     }
@@ -4614,6 +4615,7 @@ mod tests {
                 max_idle_secs: None,
                 max_claim_channels: None,
                 max_settle_channels: None,
+                stream: None,
             },
         };
         let (_, config, channel) = client(&fee_payer, &requirements);

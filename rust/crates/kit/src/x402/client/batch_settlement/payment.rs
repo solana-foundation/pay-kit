@@ -1363,6 +1363,7 @@ mod tests {
                 max_idle_secs: None,
                 max_claim_channels: None,
                 max_settle_channels: None,
+                stream: None,
             },
         }
     }

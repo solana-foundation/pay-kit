@@ -192,6 +192,12 @@ pub struct BatchExtra {
     /// resynchronization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voucher_state: Option<VoucherState>,
+
+    /// Metered streaming `extra.stream` (x402 `streaming.md`), a key the
+    /// protocol reserves in every scheme's `extra`. Typed here so a client
+    /// echoes it in `accepted` unchanged instead of dropping it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<crate::x402::protocol::stream::StreamOffer>,
 }
 
 /// A `batch-settlement` payment requirement (one `accepts[]` entry in a 402).
@@ -921,6 +927,7 @@ mod tests {
             max_idle_secs: None,
             max_claim_channels: None,
             max_settle_channels: None,
+            stream: None,
         }
     }
 
