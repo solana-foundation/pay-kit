@@ -136,6 +136,7 @@ jobs:
           test/artifacts.test.ts test/build-adapters.test.ts test/conformance-runners.test.ts
           test/canonical-json.test.ts test/compute-budget-caps.test.ts test/charge-client-gc.test.ts
           test/x402-amount-base-units.test.ts test/x402-v1-exact.test.ts test/protocol-adversarial.test.ts
+          test/simulation-diagnostics.test.ts
       - name: Typecheck the harness
         working-directory: harness
         run: pnpm typecheck
