@@ -38,7 +38,9 @@ mod batch;
 /// sends a keepalive every 15 s by default; eight missed ones is a dead peer.
 pub const STREAM_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Longest an open or refill request may take before it counts as failed.
+/// Longest an open request may wait for its response headers, and a refill
+/// for its whole response, before it counts as failed. The open's body is a
+/// live stream, so it is bounded by `STREAM_READ_IDLE_TIMEOUT` instead.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Largest `PAYMENT-REQUIRED` header the client decodes, base64 included.
@@ -157,6 +159,7 @@ pub struct StreamClient {
     http: reqwest::Client,
     limits: StreamLimits,
     encoding: DataEncoding,
+    request_timeout: Duration,
 }
 
 impl StreamClient {
@@ -172,7 +175,18 @@ impl StreamClient {
             http,
             limits,
             encoding,
+            request_timeout: REQUEST_TIMEOUT,
         })
+    }
+
+    /// Replace `REQUEST_TIMEOUT` for this client's requests.
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        assert!(
+            !request_timeout.is_zero(),
+            "a request timeout must be positive"
+        );
+        self.request_timeout = request_timeout;
+        self
     }
 
     /// Open the metered stream at `url`, write its application bytes to
@@ -211,7 +225,7 @@ impl StreamClient {
             .http
             .get(url)
             .header(reqwest::header::ACCEPT, "text/event-stream")
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(self.request_timeout)
             .send()
             .await
             .map_err(|e| StreamError::Transport(e.to_string()))?;
@@ -236,15 +250,21 @@ impl StreamClient {
     }
 
     async fn open(&self, url: &str, payment: &str) -> Result<reqwest::Response, StreamError> {
-        let response = self
+        // Only the wait for headers is bounded here: a per-request reqwest
+        // timeout would also cover the body, which is the whole stream, and
+        // cut every stream longer than the timeout.
+        let send = self
             .http
             .get(url)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(PAYMENT_SIGNATURE_HEADER, payment)
             .header(PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
+            .send();
+        let response = tokio::time::timeout(self.request_timeout, send)
             .await
+            .map_err(|_| {
+                StreamError::Transport("no response headers before the request timeout".into())
+            })?
             .map_err(|e| StreamError::Transport(e.to_string()))?;
         let is_event_stream = response
             .headers()
@@ -271,7 +291,7 @@ impl StreamClient {
             .http
             .post(url)
             .header(PAYMENT_SIGNATURE_HEADER, payment)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(self.request_timeout)
             .send()
             .await;
         match sent {

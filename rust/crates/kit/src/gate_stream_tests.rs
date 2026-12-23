@@ -3,6 +3,7 @@
 //! seeded in the store and the RPC is a mock, so no validator is needed.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use ed25519_dalek::Signer as _;
@@ -172,6 +173,40 @@ async fn a_client_pays_every_chunk_of_a_stream_end_to_end() {
         .unwrap()
         .unwrap();
     assert_eq!(state.cumulative, 3 * PRICE_ATOMIC);
+}
+
+/// A stream that runs longer than the client's request timeout still plays to
+/// the end: the timeout bounds the wait for headers, not the live body.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_outlives_the_request_timeout() {
+    const UNIT_DELAY: Duration = Duration::from_millis(400);
+    const UNITS: u64 = 6;
+    let fixture = fixture().await;
+    let config = StreamConfig::new(Some("second".into()), 2, None, Some(1)).unwrap();
+    let producer = move |_request: StreamRequest, mut stream: MeteredStream<BatchChunkScheme>| async move {
+        for unit in 0..UNITS {
+            tokio::time::sleep(UNIT_DELAY).await;
+            let bytes = format!("unit-{unit};");
+            if let SendStatus::Ended(_) = stream.send_bytes(bytes.as_bytes(), 1).await.unwrap() {
+                return;
+            }
+        }
+        stream.end().await;
+    };
+    let route = paid_batch_stream(producer, PRICE, config, &fixture.pay).unwrap();
+    let url = serve(Router::new().route("/song", route)).await;
+    let mut payer = stream_payer(&fixture);
+    // The stream takes about 2.4 s; the request timeout is 1 s.
+    let client = StreamClient::new(StreamLimits::default(), DataEncoding::Base64)
+        .unwrap()
+        .with_request_timeout(Duration::from_secs(1));
+    let mut sink = Vec::new();
+
+    let summary = client.run(&url, &mut payer, &mut sink).await.unwrap();
+
+    let expected: String = (0..UNITS).map(|unit| format!("unit-{unit};")).collect();
+    assert_eq!(String::from_utf8(sink).unwrap(), expected);
+    assert_eq!(summary.end.expect("stream-end").reason, EndReason::Complete);
 }
 
 #[tokio::test(flavor = "multi_thread")]
