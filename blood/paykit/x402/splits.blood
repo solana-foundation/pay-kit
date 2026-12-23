@@ -1,0 +1,184 @@
+/// Exact split payments (scheme_exact_svm.md §5): absolute carve-outs of the total for up to eight
+/// more recipients, and sponsor-funded ATA creation for marked recipients. Terms are validated
+/// once, before any network call or signature, into at most nine legs. Mirrors `exact/splits.rs`.
+namespace paykit.x402
+
+/// What a sponsor commits to in `/supported`. Absent means none: no splits, no ATA rent.
+@derive(Copy, Eq, Show)
+pub struct SplitPolicy {
+    pub max_splits: u8 = 0
+    pub ata_creation_sponsored: bool = false
+}
+
+/// The primary remainder or one split, in transaction order.
+@derive(Copy, Eq, Show)
+pub struct PaymentLeg {
+    pub owner: paykit.solana.Pubkey
+    pub amount: u64
+    pub ata_creation_required: bool
+}
+
+/// Refuses an impossible advertisement before any payment is handled.
+pub fn SplitPolicy.validate(policy: SplitPolicy) fails { Error } {
+    if policy.max_splits.to_u64() > MAX_SPLITS { fail Error.refused(.SplitCountExceeded) }
+}
+
+/// Whether the split layout applies: a non-empty `extra.splits`, or any `ataCreationRequired`
+/// other than `false`.
+pub fn uses_split_terms(r: PaymentRequirements) -> bool {
+    let .Some(extra) = r.extra else { return false }
+    if !extra.is_object() && !extra.is_null() { return true }
+    let splits = json_get(extra, "splits")
+    let has_splits = splits is .Some(value) && !value.is_null() && (if value is .List { items } { items.len() > 0 } else { true })
+    let creation = json_get(extra, "ataCreationRequired")
+    has_splits || (creation is .Some(value) && !(value is .Bool(false)))
+}
+
+priv fn splits_invalid() -> Error { Error.refused(.SplitsInvalid) }
+
+/// A positive u64 in canonical decimal: digits only, no leading zero.
+priv fn leg_amount(text: str) -> u64 fails { Error } {
+    if text.is_empty() || text.len() > MAX_AMOUNT_DIGITS || text.byte(0) == '0' { fail splits_invalid() }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { fail splits_invalid() }
+    }
+    std.num.parse_u64(text) catch { _ => fail splits_invalid() }
+}
+
+priv fn optional_flag(value: Option<std.json.Value>) -> bool fails { Error } {
+    let .Some(v) = value else { return false }
+    let .Some(flag) = v.as_bool() else { fail splits_invalid() }
+    flag
+}
+
+priv fn parse_leg(entry: std.json.Value, asset: str) -> PaymentLeg fails { Error } {
+    if !entry.is_object() { fail splits_invalid() }
+    let .Some(owner_text) = json_get_str(entry, "payTo") else { fail splits_invalid() }
+    if owner_text.len() < 32 || owner_text.len() > 44 { fail splits_invalid() }
+    let owner = paykit.solana.Pubkey.parse(owner_text) catch { _ => fail splits_invalid() }
+    if json_get(entry, "asset") is .Some(a) && a.as_str() != .Some(asset.clone()) { fail splits_invalid() }
+    if json_get(entry, "memo") is .Some(memo) {
+        let .Some(label) = memo.as_str() else { fail splits_invalid() }
+        if label.len() > MAX_SPLIT_MEMO_BYTES { fail splits_invalid() }
+    }
+    let .Some(amount_text) = json_get_str(entry, "amount") else { fail splits_invalid() }
+    let amount = leg_amount(amount_text)?
+    let creation = optional_flag(json_get(entry, "ataCreationRequired"))?
+    assert amount > 0
+    PaymentLeg { owner, amount, ata_creation_required: creation }
+}
+
+/// The primary remainder followed by each split. Refuses malformed amounts and owners, a repeated
+/// owner, a split in another asset, a bad label, a non-boolean flag, more than eight splits, and
+/// splits that leave the primary nothing.
+pub fn payment_legs(r: PaymentRequirements) -> Vec<PaymentLeg> fails { Error } {
+    let primary = paykit.solana.Pubkey.parse(r.recipient) catch { _ => fail splits_invalid() }
+    let total = leg_amount(r.amount)?
+    let extra: std.json.Value = r.extra.clone() ?? std.json.Value.Null
+    if !extra.is_object() && !extra.is_null() { fail splits_invalid() }
+    let entries: Vec<std.json.Value> = []
+    if json_get(extra, "splits") is .Some(raw) && !raw.is_null() {
+        let .List { items } = raw else { fail splits_invalid() }
+        if items.len() > MAX_SPLITS { fail splits_invalid() }
+        for i in 0..items.len() { entries.push(items.get(i).clone()) }
+    }
+    let legs: Vec<PaymentLeg> = []
+    let seen: Vec<paykit.solana.Pubkey> = [primary]
+    let remaining = total
+    for entry in entries {
+        let leg = parse_leg(entry, r.currency)?
+        if seen.contains(leg.owner) { fail splits_invalid() }
+        seen.push(leg.owner)
+        if leg.amount >= remaining { fail Error.refused(.SplitRemainderNotPositive) }
+        remaining -= leg.amount
+        legs.push(leg)
+    }
+    let creation = optional_flag(json_get(extra, "ataCreationRequired"))?
+    let out: Vec<PaymentLeg> = [PaymentLeg { owner: primary, amount: remaining, ata_creation_required: creation }]
+    for leg in legs { out.push(leg) }
+    assert out.len() <= MAX_SPLITS + 1
+    out
+}
+
+/// The sponsor's commitments, applied independently of the payer-controlled terms.
+pub fn validate_split_policy(r: PaymentRequirements, policy: SplitPolicy) -> Vec<PaymentLeg> fails { Error } {
+    policy.validate()?
+    let legs = payment_legs(r)?
+    if legs.len() - 1 > policy.max_splits.to_u64() { fail Error.refused(.SplitCountExceeded) }
+    for leg in legs {
+        if leg.ata_creation_required && !policy.ata_creation_sponsored { fail Error.refused(.SplitAtaCreationNotAuthorized) }
+    }
+    legs
+}
+
+/// The ordered suffix after guards and budget: idempotent ATA creations for marked legs, one
+/// transfer per leg under one authority, then Memo instructions only.
+pub fn verify_split_layout(message: paykit.solana.Message, instructions: Vec<paykit.solana.CompiledInstruction>, r: PaymentRequirements, managed: Vec<paykit.solana.Pubkey>, policy: SplitPolicy) fails { Error } {
+    let legs = validate_split_policy(r, policy)?
+    let offset: u64 = 0
+    let created: Vec<paykit.solana.Pubkey> = []
+    for ix in instructions {
+        let .Some(program) = message.program_of(ix) else { fail Error.refused(.SplitAtaCreationNotAuthorized) }
+        if !program.is(paykit.solana.ASSOCIATED_TOKEN_PROGRAM) { break }
+        let owner = verify_ata(message, ix, r, legs)?
+        if created.contains(owner) { fail Error.refused(.SplitAtaCreationNotAuthorized) }
+        created.push(owner)
+        offset += 1
+    }
+    let authority: Option<u8> = .None
+    for index in 0..legs.len() {
+        let .Some(ix) = instructions.get_view(offset) else { fail Error.refused(.SplitLegUnmatched) }
+        let transfer_authority = verify_leg(message, ix, r, managed, legs[index], index == 0)?
+        if authority is .Some(previous) && previous != transfer_authority { fail Error.refused(.SplitAuthorityMismatch) }
+        authority = .Some(transfer_authority)
+        offset += 1
+    }
+    for i in offset..instructions.len() {
+        let ix = instructions[i]
+        let .Some(program) = message.program_of(ix) else { fail Error.refused(.SplitUnexpectedTransfer) }
+        if !program.is(paykit.solana.MEMO_PROGRAM) { fail Error.refused(.SplitUnexpectedTransfer) }
+        verify_fee_payer_isolation(message, [ix.clone()], managed)?
+    }
+    assert offset >= legs.len()
+}
+
+/// One leg's transfer. Paying the wrong recipient, mint or program does not match the leg; an
+/// underpayment or a fee-payer authority keeps its own reason. Returns the authority's index.
+priv fn verify_leg(message: paykit.solana.Message, ix: paykit.solana.CompiledInstruction, r: PaymentRequirements, managed: Vec<paykit.solana.Pubkey>, leg: PaymentLeg, is_primary: bool) -> u8 fails { Error } {
+    let expected = PaymentRequirements { recipient: leg.owner.to_base58(), amount: "${leg.amount}", ..r.clone() }
+    verify_transfer_instruction(message, ix, expected, managed) catch {
+        Error.Refused { reason, detail } if reason == .AmountMismatch || reason == .FeePayerTransferringFunds || reason == .FeePayerIncludedInInstructionAccounts => fail .Refused { reason, detail: detail.clone() },
+        _ => fail Error.refused(.SplitLegUnmatched),
+    }
+    if !is_primary && transfer_amount(ix.data) != leg.amount { fail Error.refused(.AmountMismatch) }
+    verify_fee_payer_isolation(message, [ix.clone()], managed)?
+    assert ix.data.len() == TRANSFER_CHECKED_DATA_BYTES
+    ix.accounts[3]
+}
+
+/// Only a CreateIdempotent of ATA(owner, mint, program) paid by the sponsor (account zero, the
+/// offer's fee payer) for an owner whose leg is marked.
+priv fn verify_ata(message: paykit.solana.Message, ix: paykit.solana.CompiledInstruction, r: PaymentRequirements, legs: Vec<PaymentLeg>) -> paykit.solana.Pubkey fails { Error } {
+    let invalid = Error.refused(.SplitAtaCreationNotAuthorized)
+    if ix.data != [CREATE_IDEMPOTENT_TAG] || ix.accounts.len() != 6 { fail invalid }
+    let accounts: Vec<paykit.solana.Pubkey> = []
+    for index in ix.accounts {
+        let .Some(key) = message.key_at(index) else { fail invalid }
+        accounts.push(key)
+    }
+    let .Some(payer) = message.keys.get_cloned(0) else { fail invalid }
+    let .Some(mint_text) = resolve_stablecoin_mint(r.currency, r.cluster) else { fail invalid }
+    let mint = paykit.solana.Pubkey.parse(mint_text) catch { _ => fail invalid }
+    let program = accounts[5]
+    if !program.is(paykit.solana.TOKEN_PROGRAM) && !program.is(paykit.solana.TOKEN_2022_PROGRAM) { fail invalid }
+    if r.token_program is .Some(hint) && hint != program.to_base58() { fail invalid }
+    let owner = accounts[2]
+    let destination = paykit.solana.associated_token_address(owner, mint, program)
+    let expected: Vec<paykit.solana.Pubkey> = [payer, destination, owner, mint, paykit.solana.Pubkey.zero(), program]
+    let marked = false
+    for leg in legs { if leg.owner == owner && leg.ata_creation_required { marked = true } }
+    let sponsor_pays = r.fee_payer_key == .Some(payer.to_base58())
+    if accounts != expected || !marked || !sponsor_pays { fail invalid }
+    owner
+}

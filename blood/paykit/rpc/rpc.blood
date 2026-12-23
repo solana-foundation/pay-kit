@@ -52,6 +52,7 @@ pub service Rpc {
     fn latest_blockhash() -> LatestBlockhash fails { RpcError };
     fn account(key: paykit.solana.Pubkey) -> Option<Account> fails { RpcError };
     fn accounts(keys: Vec<paykit.solana.Pubkey>) -> Vec<Option<Account>> fails { RpcError };
+    fn is_blockhash_valid(blockhash: paykit.solana.Blockhash) -> bool fails { RpcError };
     fn send_transaction(wire_base64: str) -> paykit.solana.Signature fails { RpcError };
     fn signature_status(signature: paykit.solana.Signature) -> SignatureStatus fails { RpcError };
 }
@@ -97,6 +98,11 @@ pub layer Rpc.Http(move url: str): Rpc needs { http.Client } {
         let params = "[[${std.text.join(names, ",")}],{\"encoding\":\"base64\",\"commitment\":\"confirmed\"}]"
         let result = call(url, "getMultipleAccounts", params)?
         parse_accounts(field(result, "value")?, keys.len())?
+    }
+    fn is_blockhash_valid(blockhash: paykit.solana.Blockhash) -> bool fails { RpcError } {
+        let params = "[\"${blockhash.to_base58()}\",{\"commitment\":\"confirmed\"}]"
+        let result = call(url, "isBlockhashValid", params)?
+        field(result, "value")?.as_bool() ?? false
     }
     fn send_transaction(wire_base64: str) -> paykit.solana.Signature fails { RpcError } {
         let params = "[\"$wire_base64\",{\"encoding\":\"base64\",\"preflightCommitment\":\"confirmed\"}]"

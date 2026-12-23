@@ -1,0 +1,76 @@
+/// x402 protocol and `exact` scheme constants. Mirrors the Rust kit's `x402::constants` and the
+/// constants of `protocol/schemes/exact`.
+namespace paykit.x402
+
+pub const X402_VERSION_V1: u64 = 1
+pub const X402_VERSION_V2: u64 = 2
+
+/// v2 headers.
+pub const PAYMENT_REQUIRED_HEADER: str = "PAYMENT-REQUIRED"
+pub const PAYMENT_SIGNATURE_HEADER: str = "PAYMENT-SIGNATURE"
+pub const PAYMENT_RESPONSE_HEADER: str = "PAYMENT-RESPONSE"
+/// Legacy v1 headers.
+pub const X402_V1_PAYMENT_HEADER: str = "X-PAYMENT"
+pub const X402_V1_PAYMENT_REQUIRED_HEADER: str = "X-PAYMENT-REQUIRED"
+pub const X402_V1_PAYMENT_RESPONSE_HEADER: str = "X-PAYMENT-RESPONSE"
+
+pub const EXACT_SCHEME: str = "exact"
+/// The network slug older Solana integrations (and v1) use for mainnet.
+pub const SOLANA_NETWORK: str = "solana"
+pub const SOLANA_MAINNET: str = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+pub const SOLANA_DEVNET: str = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+pub const SOLANA_TESTNET: str = "solana:4uhcVJyU9pJkvQyS88uRDiswHXSCkY3z"
+
+/// `maxTimeoutSeconds` advertised when a requirement sets none.
+pub const DEFAULT_MAX_TIMEOUT_SECONDS: u64 = 300
+/// The largest seller-pinned `extra.memo` (scheme_exact_svm.md: "Maximum 256 bytes").
+pub const MAX_MEMO_BYTES: u64 = 256
+/// The largest payment header accepted: a version-1 transaction in base64, plus the envelope.
+pub const MAX_PAYMENT_HEADER_BYTES: u64 = 16_384
+/// The largest 402 body or PAYMENT-REQUIRED header read by the client.
+pub const MAX_PAYMENT_REQUIRED_BYTES: u64 = 65_536
+/// The most offers read from one 402.
+pub const MAX_ACCEPTS: u64 = 32
+
+/// Sponsor caps (scheme_exact_svm.md §2.2.1): Path 1 price and the compute unit maximum.
+pub const MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS: u64 = 5_000_000
+pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 400_000
+
+/// The loaded-account-data budget a client sets on a version-1 payment (§1.5: it MUST be set);
+/// 4 MiB, as the TypeScript, Go, Python and Rust clients.
+pub const X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT: u32 = 4_194_304
+/// Compute units a client requests: a transfer, each further transfer, each ATA creation.
+pub const BASE_COMPUTE_UNITS: u32 = 20_000
+pub const SPLIT_COMPUTE_UNITS: u32 = 15_000
+pub const ATA_COMPUTE_UNITS: u32 = 40_000
+/// The client's unit price: 1 microlamport, far under every sponsor cap.
+pub const DEFAULT_COMPUTE_UNIT_PRICE_MICROLAMPORTS: u64 = 1
+/// Random memo nonce size when the offer pins no `extra.memo` (at least 16 bytes, hex).
+pub const MEMO_NONCE_BYTES: u64 = 16
+
+/// Lighthouse assertion instructions are discriminators 2 through 17.
+pub const LIGHTHOUSE_FIRST_ASSERTION: u8 = 2
+pub const LIGHTHOUSE_LAST_ASSERTION: u8 = 17
+
+/// SPL mint and token-account layouts.
+pub const MINT_DECIMALS_OFFSET: u64 = 44
+pub const TOKEN_ACCOUNT_LEN: u64 = 165
+pub const TOKEN_ACCOUNT_STATE_OFFSET: u64 = 108
+pub const TOKEN_ACCOUNT_INITIALIZED: u8 = 1
+pub const TOKEN_ACCOUNT_FROZEN: u8 = 2
+/// TransferChecked: discriminator 12, u64 amount, u8 decimals.
+pub const TRANSFER_CHECKED_TAG: u8 = 12
+pub const TRANSFER_CHECKED_DATA_BYTES: u64 = 10
+/// AssociatedTokenAccount CreateIdempotent.
+pub const CREATE_IDEMPOTENT_TAG: u8 = 1
+
+/// Splits (scheme_exact_svm.md §5).
+pub const MAX_SPLITS: u64 = 8
+pub const MAX_SPLIT_MEMO_BYTES: u64 = 566
+/// The longest canonical u64 decimal.
+pub const MAX_AMOUNT_DIGITS: u64 = 20
+
+/// payment-identifier ids are 16 to 128 characters of [A-Za-z0-9_-].
+pub const PAYMENT_IDENTIFIER_MIN_LEN: u64 = 16
+pub const PAYMENT_IDENTIFIER_MAX_LEN: u64 = 128
+pub const PAYMENT_IDENTIFIER_EXTENSION: str = "payment-identifier"

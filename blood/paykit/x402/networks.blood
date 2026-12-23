@@ -1,0 +1,103 @@
+/// Networks, clusters and stablecoin mints. Mirrors the Rust kit's `exact/types.rs` helpers and
+/// `core::mints`.
+namespace paykit.x402
+
+pub const USDC_MAINNET: str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+pub const USDC_DEVNET: str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+pub const USDTEST_DEVNET: str = "6MJyWHwFpPsaTEuYarEz49ngtsSKPYn6yHqtJUW2a9St"
+pub const USDT_MAINNET: str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+pub const USDG_MAINNET: str = "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH"
+pub const USDG_DEVNET: str = "4F6PM96JJxngmHnZLBh9n58RH4aTVNWvDs2nuwrT5BP7"
+pub const PYUSD_MAINNET: str = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo"
+pub const PYUSD_DEVNET: str = "CXk2AMBfi3TwaEL2468s6zP8xq9NxTXjp9gjMgzeUynM"
+pub const CASH_MAINNET: str = "CASHx9KJUStyftLFWGvEVf59SGeG9sh5FfcnZMVPCASH"
+
+/// The CAIP-2 network of a cluster name; anything unknown is mainnet, as the Rust kit.
+pub fn caip2_network_for_cluster(cluster: str) -> str {
+    if cluster == SOLANA_TESTNET || cluster == "testnet" || cluster == "solana-testnet" { return SOLANA_TESTNET }
+    if cluster == SOLANA_DEVNET || cluster == "devnet" || cluster == "localnet" || cluster == "solana-devnet" { return SOLANA_DEVNET }
+    SOLANA_MAINNET
+}
+
+/// The cluster of a recognized Solana network identifier; `.None` for any other.
+pub fn cluster_for_caip2_network(network: str) -> Option<str> {
+    if network == SOLANA_NETWORK || network == "mainnet" || network == "mainnet-beta" || network == "solana:mainnet" || network == SOLANA_MAINNET { return .Some("mainnet-beta") }
+    if network == "solana-devnet" || network == "devnet" || network == "localnet" || network == "solana:devnet" || network == SOLANA_DEVNET { return .Some("devnet") }
+    if network == "solana-testnet" || network == "testnet" || network == "solana:testnet" || network == SOLANA_TESTNET { return .Some("testnet") }
+    .None
+}
+
+/// Cluster slugs and legacy names to CAIP-2; CAIP-2 and unknown identifiers unchanged.
+pub fn normalize_network_identifier(network: str) -> str {
+    if network == SOLANA_NETWORK || network == "mainnet" || network == "mainnet-beta" { return SOLANA_MAINNET }
+    if network == "solana-devnet" || network == "devnet" || network == "localnet" { return SOLANA_DEVNET }
+    if network == "solana-testnet" || network == "testnet" { return SOLANA_TESTNET }
+    network.clone()
+}
+
+/// ASCII letters upper-cased; other bytes unchanged (Rust `to_uppercase` on these symbols).
+pub fn ascii_upper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub fn is_native_sol(currency: str) -> bool { ascii_upper(currency) == "SOL" }
+
+priv fn is_devnet_like(cluster: Option<str>) -> bool {
+    cluster is .Some(c) && (c == SOLANA_DEVNET || c == "devnet" || c == "localnet")
+}
+
+priv fn is_testnet_like(cluster: Option<str>) -> bool {
+    cluster is .Some(c) && (c == SOLANA_TESTNET || c == "testnet")
+}
+
+/// The mint of a stablecoin symbol on a cluster; `.None` for native SOL; any other currency (a
+/// mint address) unchanged.
+pub fn resolve_stablecoin_mint(currency: str, cluster: Option<str>) -> Option<str> {
+    if is_native_sol(currency) { return .None }
+    let symbol = ascii_upper(currency)
+    if symbol == "USDC" { return .Some(if is_devnet_like(cluster) || is_testnet_like(cluster) { USDC_DEVNET } else { USDC_MAINNET }) }
+    if symbol == "USDTEST" && cluster is .Some(c) && (c == SOLANA_DEVNET || c == "devnet" || c == "solana-devnet") { return .Some(USDTEST_DEVNET) }
+    if symbol == "USDT" { return .Some(USDT_MAINNET) }
+    if symbol == "USDG" { return .Some(if is_devnet_like(cluster) || is_testnet_like(cluster) { USDG_DEVNET } else { USDG_MAINNET }) }
+    if symbol == "PYUSD" { return .Some(if is_devnet_like(cluster) || is_testnet_like(cluster) { PYUSD_DEVNET } else { PYUSD_MAINNET }) }
+    if symbol == "CASH" { return .Some(CASH_MAINNET) }
+    .Some(currency.clone())
+}
+
+/// As `resolve_stablecoin_mint`, refusing USDtest off devnet.
+pub fn try_resolve_stablecoin_mint(currency: str, cluster: Option<str>) -> Option<str> fails { Error } {
+    let devnet = cluster is .Some(c) && (c == SOLANA_DEVNET || c == "devnet" || c == "solana-devnet")
+    let usdtest = ascii_upper(currency) == "USDTEST" || currency == USDTEST_DEVNET
+    if usdtest && !devnet {
+        let actual = cluster ?? "mainnet-beta"
+        fail .Config { detail: "USDtest is devnet-only; set cluster to `devnet` (got `$actual`)" }
+    }
+    resolve_stablecoin_mint(currency, cluster)
+}
+
+priv fn stablecoin_symbol(currency: str) -> Option<str> {
+    if is_native_sol(currency) { return .None }
+    let upper = ascii_upper(currency)
+    for symbol in ["USDC", "USDTEST", "USDT", "USDG", "PYUSD", "CASH"] {
+        if upper == symbol { return .Some(symbol.clone()) }
+    }
+    if currency == USDC_MAINNET || currency == USDC_DEVNET { return .Some("USDC") }
+    if currency == USDTEST_DEVNET { return .Some("USDTEST") }
+    if currency == USDT_MAINNET { return .Some("USDT") }
+    if currency == USDG_MAINNET || currency == USDG_DEVNET { return .Some("USDG") }
+    if currency == PYUSD_MAINNET || currency == PYUSD_DEVNET { return .Some("PYUSD") }
+    if currency == CASH_MAINNET { return .Some("CASH") }
+    .None
+}
+
+/// Token-2022 for the stablecoins that use it, the legacy Token program otherwise.
+pub fn default_token_program_for_currency(currency: str, cluster: Option<str>) -> str {
+    let mint = resolve_stablecoin_mint(currency, cluster) ?? currency.clone()
+    let symbol = stablecoin_symbol(mint) ?? ""
+    if symbol == "USDTEST" || symbol == "USDG" || symbol == "PYUSD" || symbol == "CASH" { paykit.solana.TOKEN_2022_PROGRAM } else { paykit.solana.TOKEN_PROGRAM }
+}
