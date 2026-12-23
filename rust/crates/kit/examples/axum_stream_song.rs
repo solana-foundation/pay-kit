@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if song.len() > SONG_BYTES_MAX {
         return Err(format!("{path} is larger than {SONG_BYTES_MAX} bytes").into());
     }
-    let bitrate_kbps = mp3_bitrate_kbps(&song).ok_or("not an MP3 (no frame header found)")?;
+    let bitrate_kbps = mp3_bitrate_kbps(&song).ok_or("not a constant-bitrate MP3; convert it first: ffmpeg -i in.m4a -vn -ac 2 -b:a 128k out.mp3")?;
     let bytes_per_second = bitrate_kbps as usize * 1000 / 8;
     let seconds = song.len().div_ceil(bytes_per_second);
     eprintln!("{path}: {bitrate_kbps} kbps, about {seconds} s");
@@ -171,31 +171,29 @@ fn spawn_claimer(pay: &PayKit) {
     });
 }
 
-/// Bitrate of the first MPEG audio Layer III frame, after any ID3v2 tag.
+/// Bitrate of the MPEG audio Layer III frame that must start right after any
+/// ID3v2 tag. The header is not searched for: other containers (an `.m4a`,
+/// say) contain byte pairs that look like a frame sync, and pacing a file by
+/// a bitrate read from one of them streams garbage at the wrong rate.
 fn mp3_bitrate_kbps(bytes: &[u8]) -> Option<u32> {
     const MPEG1_LAYER3_KBPS: [u32; 15] = [
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
     ];
     const MPEG2_LAYER3_KBPS: [u32; 15] =
         [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-    // A frame header must appear within the first 64 KiB after the tag.
-    const SYNC_SEARCH_BYTES_MAX: usize = 64 * 1024;
     let start = id3v2_length(bytes);
-    let end = bytes.len().min(start + SYNC_SEARCH_BYTES_MAX);
-    let window = bytes.get(start..end)?;
-    window.windows(4).find_map(|header| {
-        let is_sync = header[0] == 0xFF && header[1] & 0xE0 == 0xE0;
-        let version = (header[1] >> 3) & 0b11; // 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5
-        let layer = (header[1] >> 1) & 0b11; // 1 = Layer III
-        let index = usize::from(header[2] >> 4);
-        if !is_sync || layer != 1 || version == 1 || index == 0 || index == 15 {
-            return None;
-        }
-        Some(if version == 3 {
-            MPEG1_LAYER3_KBPS[index]
-        } else {
-            MPEG2_LAYER3_KBPS[index]
-        })
+    let header = bytes.get(start..start.checked_add(4)?)?;
+    let is_sync = header[0] == 0xFF && header[1] & 0xE0 == 0xE0;
+    let version = (header[1] >> 3) & 0b11; // 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5
+    let layer = (header[1] >> 1) & 0b11; // 1 = Layer III
+    let index = usize::from(header[2] >> 4);
+    if !is_sync || layer != 1 || version == 1 || index == 0 || index == 15 {
+        return None;
+    }
+    Some(if version == 3 {
+        MPEG1_LAYER3_KBPS[index]
+    } else {
+        MPEG2_LAYER3_KBPS[index]
     })
 }
 
