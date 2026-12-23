@@ -227,11 +227,9 @@ def RequireSession(  # noqa: N802 - factory reads as a dependency constructor
     :func:`RequirePayment` uses) and returns the receipt headers dict, so a
     handler can ``Depends`` on it to attach them to a ``StreamingResponse``.
 
-    A replayed request (a ``use`` under an ``Idempotency-Key`` already
-    charged, a landed ``topUp`` or an ``open`` submitted again) was already
-    served, so the handler does not run: the dependency raises
-    ``HTTPException`` with status 200, the receipt header and the receipt
-    (draft-solana-session-00 §Concurrency and Idempotency). :func:`install`
+    Closes and replays return the receipt without running the handler.
+    The dependency raises ``HTTPException`` with status 200, the receipt
+    header and the receipt. :func:`install`
     renders it with the receipt as the body; bare FastAPI wraps it in
     ``{"detail": ...}``.
     """
@@ -244,7 +242,7 @@ def RequireSession(  # noqa: N802 - factory reads as a dependency constructor
             challenge_options,
             idempotency_key=request.headers.get("Idempotency-Key", ""),
         )
-        if not result.ok or result.replayed:
+        if not result.should_serve:
             raise HTTPException(result.status, detail=result.body, headers=result.headers)
         setattr(request.state, _SETTLEMENT_STATE_ATTR, dict(result.headers))
         return result.headers

@@ -126,16 +126,15 @@ BlockhashProvider = Callable[[], "tuple[str, int] | None"]
 
 
 class SessionOutcome(enum.Enum):
-    """Whether a verified session action changed channel state now or had
-    already been applied by an earlier identical request. A replayed request
-    must not be served again (draft-solana-session-00 §Concurrency and
-    Idempotency)."""
+    """Only APPLIED authorizes the host to serve the resource."""
 
-    #: This request applied the action.
+    #: The action paid for this request.
     APPLIED = "applied"
     #: An earlier identical request applied it; this one changed nothing and
     #: is answered with the receipt alone.
     REPLAYED = "replayed"
+    #: The server accepted a close, including a retry while settlement is pending.
+    CLOSE = "close"
 
 
 @dataclass(frozen=True)

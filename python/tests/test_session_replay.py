@@ -32,10 +32,13 @@ from solana_pay_kit.protocols.mpp._paymentchannels import PROGRAM_ID, find_chann
 from solana_pay_kit.protocols.mpp.core.headers import format_authorization  # noqa: E402
 from solana_pay_kit.protocols.mpp.core.types import PaymentChallenge, PaymentCredential  # noqa: E402
 from solana_pay_kit.protocols.mpp.intents.session import (  # noqa: E402
+    ClosePayload,
     OpenPayload,
     SessionAction,
+    SignedVoucher,
     TopUpPayload,
     UsePayload,
+    VoucherData,
     sign_session_authentication,
 )
 from solana_pay_kit.protocols.mpp.server.session import SessionConfig, SessionServer  # noqa: E402
@@ -132,7 +135,7 @@ def _credential(challenge: PaymentChallenge, action: SessionAction) -> PaymentCr
 
 
 def _expect_receipt_only(response: Any) -> None:
-    """A replay is answered with the receipt, in the header and the body."""
+    """The receipt appears in both the header and the body."""
     assert response.status_code == 200
     assert "payment-receipt" in response.headers
     body = response.json()
@@ -232,6 +235,34 @@ async def test_a_replayed_open_is_served_once() -> None:
     assert gate.served == 1
     state = await store.get_channel(payload.channel_id)
     assert state is not None and state.deposit == 1_000
+
+
+async def test_close_and_retry_return_only_the_receipt() -> None:
+    store = MemoryChannelStore()
+    session, core = _session(_config(), store)
+    gate = _Gate(session)
+    signer = Keypair.from_seed(bytes([13] * 32))
+    payload = _client_open(signer)
+    challenge = await _challenge(core)
+    opened = _credential(challenge, SessionAction.open_action(payload))
+    assert gate.get(opened).json() == {"content": "paid"}
+
+    channel = payload.channel_id
+    invalid = _credential(challenge, SessionAction.close_action(ClosePayload(channel)))
+    assert gate.get(invalid).status_code == 402
+
+    data = VoucherData(channel, "100")
+    voucher = SignedVoucher(
+        data=data,
+        signer=str(signer.pubkey()),
+        signature=str(signer.sign_message(data.message_bytes())),
+    )
+    close = _credential(challenge, SessionAction.close_action(ClosePayload(channel, voucher=voucher)))
+    _expect_receipt_only(gate.get(close))
+    _expect_receipt_only(gate.get(close))
+    assert gate.served == 1
+    state = await store.get_channel(channel)
+    assert state is not None and state.close_requested_at is not None and state.cumulative == 100
 
 
 async def test_a_repeated_landed_top_up_is_served_and_credited_once() -> None:

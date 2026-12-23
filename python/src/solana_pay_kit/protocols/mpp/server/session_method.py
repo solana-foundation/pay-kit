@@ -184,11 +184,9 @@ class SessionGateResult:
     Framework-agnostic so any host (FastAPI, ASGI, a test) can render it. On
     success ``ok`` is True, ``status`` is 200 and ``headers`` carries the
     receipt header. When ``outcome`` is :attr:`SessionOutcome.APPLIED` the
-    host serves the route with those headers and ``body`` is None. When it is
-    :attr:`SessionOutcome.REPLAYED` the request was already served: ``body``
-    is the receipt and the host MUST answer with ``status``, ``headers`` and
-    ``body`` without running the route (draft-solana-session-00 §Concurrency
-    and Idempotency: a replay "MUST NOT ... deliver additional service"). On a
+    host serves the route with those headers and ``body`` is None. For a close
+    or replay, the host returns the receipt in ``body`` with the supplied
+    status and headers without running the route. On a
     missing or invalid credential ``ok`` is False, ``status`` is 402,
     ``outcome`` is None, ``headers`` carries the ``WWW-Authenticate``
     challenge, and ``body`` is the ``application/problem+json`` problem
@@ -201,24 +199,24 @@ class SessionGateResult:
     status: int
     # headers are the receipt headers on success, else the 402 challenge headers.
     headers: dict[str, str]
-    # body is None for an applied request, the receipt for a replayed one,
-    # else the 402 problem document.
+    # Closes and replays carry the receipt. A 402 carries the problem document.
     body: dict[str, Any] | None = None
-    # outcome is whether a verified request applied its action or replayed
-    # one already applied; None when answering 402.
     outcome: SessionOutcome | None = None
 
     @property
+    def should_serve(self) -> bool:
+        """True when the host should run the paid route."""
+        return self.ok and self.outcome is SessionOutcome.APPLIED
+
+    @property
     def replayed(self) -> bool:
-        """True when the host must answer with ``body`` and not serve."""
+        """True for a replayed open, use or top-up."""
         return self.outcome is SessionOutcome.REPLAYED
 
 
 @dataclass(frozen=True)
 class SessionVerification:
-    """A verified credential's receipt and whether its request applied the
-    action or replayed one already applied. A replayed request MUST NOT be
-    served again: answer it with the receipt alone."""
+    """A verified credential's receipt and the outcome that determines whether to serve."""
 
     receipt: Receipt
     outcome: SessionOutcome
@@ -361,8 +359,8 @@ class Session:
         options this route issues its challenges with; ``None`` is the
         configured price), then dispatch on the payload action. Challenge
         expiry gates ``open`` only; an opened channel's stored authentication
-        proof remains valid until idle timeout or closure. The outcome says
-        whether the request replayed an open, use or top-up already applied.
+        proof remains valid until idle timeout or closure. Only an APPLIED
+        outcome authorizes the host to serve the resource.
         """
         await self._reconcile_lifecycle()
         challenge = PaymentChallenge(
@@ -407,6 +405,7 @@ class Session:
         elif action.close is not None:
             await self._handle_close(action.close)
             channel_id = action.close.channel_id
+            outcome = SessionOutcome.CLOSE
         else:
             raise PaymentError("unknown session action", code="invalid-payload")
 
@@ -430,9 +429,8 @@ class Session:
         or answer 402 with a fresh challenge.
 
         When ``authorization`` is present it is parsed and verified; on success the
-        result carries the receipt header and status 200, and a replayed
-        request also the receipt as ``body``: the host answers it without
-        serving (see :class:`SessionGateResult`). A
+        result carries the receipt header and status 200. Closes and replays
+        also carry the receipt as ``body`` (see :class:`SessionGateResult`). A
         :class:`~solana_pay_kit._paycore.errors.PaymentError` (or any other exception,
         mapped to ``invalid-payload``) falls through to a 402 carrying the
         ``WWW-Authenticate`` challenge built from ``challenge_options``. Mirrors
@@ -444,12 +442,11 @@ class Session:
                 verified = await self.verify_credential_with_outcome(
                     parse_authorization(authorization), route=challenge_options, idempotency_key=idempotency_key
                 )
-                replayed = verified.outcome is SessionOutcome.REPLAYED
                 return SessionGateResult(
                     ok=True,
                     status=200,
                     headers={PAYMENT_RECEIPT_HEADER: format_receipt(verified.receipt)},
-                    body=receipt_to_dict(verified.receipt) if replayed else None,
+                    body=None if verified.outcome is SessionOutcome.APPLIED else receipt_to_dict(verified.receipt),
                     outcome=verified.outcome,
                 )
             except PaymentError as err:
