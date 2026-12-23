@@ -65,6 +65,15 @@ type ProcessedUse struct {
 	Amount *uint64 `json:"amount,omitempty"`
 }
 
+// PendingSettlement is a signed settlement not yet known to have landed.
+type PendingSettlement struct {
+	// Signature is the transaction signature (base58).
+	Signature string `json:"signature"`
+
+	// LastValidBlockHeight is the last block height at which it can land.
+	LastValidBlockHeight uint64 `json:"lastValidBlockHeight"`
+}
+
 // ChannelState is the persisted state of a single payment channel from the
 // server's point of view. The JSON tags are the shared snake_case wire
 // names, so durable stores can interoperate across the language SDKs.
@@ -147,14 +156,20 @@ type ChannelState struct {
 	CloseRequestedAt *uint64 `json:"close_requested_at"`
 
 	// SettledSignature is the signature (base58) of the broadcast
-	// settle-and-distribute transaction. A close-pending channel with no
-	// settled signature is re-drivable: a close retry may attempt settlement
-	// again.
+	// settle-and-distribute transaction, recorded when the channel is sealed.
+	// An unsealed channel holding one was written by an older version and is
+	// reconciled like a PendingSettlement.
 	//
 	// An extension beyond the core channel-state shape, recorded only when
 	// this server drives on-chain settlement. Serialized with omitempty so a
 	// channel state without a settlement round-trips cleanly.
 	SettledSignature *string `json:"settled_signature,omitempty"`
+
+	// PendingSettlement is the settle-and-distribute transaction of an
+	// unsealed channel. It was signed and may have been broadcast, with its
+	// outcome unknown, and a close retry reconciles it against the chain
+	// before sending anything new.
+	PendingSettlement *PendingSettlement `json:"pending_settlement,omitempty"`
 
 	// NextDeliverySequence is the next server-side metered delivery sequence.
 	NextDeliverySequence uint64 `json:"next_delivery_sequence"`
@@ -217,6 +232,10 @@ func (s ChannelState) clone() ChannelState {
 		v := *s.SettledSignature
 		out.SettledSignature = &v
 	}
+	if s.PendingSettlement != nil {
+		v := *s.PendingSettlement
+		out.PendingSettlement = &v
+	}
 	if s.Authentication != nil {
 		v := *s.Authentication
 		out.Authentication = &v
@@ -238,6 +257,20 @@ func (s ChannelState) clone() ChannelState {
 		out.CommittedDeliveries = append([]CommittedDelivery(nil), s.CommittedDeliveries...)
 	}
 	return out
+}
+
+// unconfirmedSettlement returns the signature of the settlement an unsealed
+// channel holds, or "".
+func (s ChannelState) unconfirmedSettlement() string {
+	switch {
+	case s.Sealed:
+		return ""
+	case s.PendingSettlement != nil:
+		return s.PendingSettlement.Signature
+	case s.SettledSignature != nil:
+		return *s.SettledSignature
+	}
+	return ""
 }
 
 // ListChannelsFilter is an optional filter for ChannelStore.ListChannels.

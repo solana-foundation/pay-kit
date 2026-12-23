@@ -15,9 +15,8 @@ import (
 // ProcessClose records close-pending and accepts the final voucher.
 //
 // Once CloseRequestedAt is set, vouchers, uses, deliveries, commits and
-// top-ups are refused. Before a settlement signature is recorded a close
-// may be re-driven, but only with the recorded final voucher; after it, a
-// second close is refused.
+// top-ups are refused. Until the channel is sealed a close may be
+// re-driven, but only with the recorded final voucher.
 func (s *SessionServer) ProcessClose(ctx context.Context, payload *intents.ClosePayload) (ChannelState, error) {
 	voucher := payload.Voucher
 	// Same routing-key invariant as the voucher action.
@@ -34,9 +33,6 @@ func (s *SessionServer) ProcessClose(ctx context.Context, payload *intents.Close
 			return ChannelState{}, fmt.Errorf("channel %s is already sealed", payload.ChannelID)
 		}
 		redrive := current.CloseRequestedAt != nil
-		if redrive && current.SettledSignature != nil {
-			return ChannelState{}, fmt.Errorf("close already requested")
-		}
 		if err := checkCloseAuthorization(current, payload); err != nil {
 			return ChannelState{}, err
 		}
@@ -83,7 +79,8 @@ func checkCloseAuthorization(current *ChannelState, payload *intents.ClosePayloa
 
 // acceptFinalVoucher records a final voucher above the watermark, or
 // accepts an idempotent replay of the highest voucher; both must still
-// outlast the settlement window.
+// outlast the settlement window, except a replay while a settlement is
+// pending, whose resend is checked before it is signed.
 func (s *SessionServer) acceptFinalVoucher(next, current *ChannelState, voucher *intents.SignedVoucher, redrive bool) error {
 	cumulative, err := voucher.Data.CumulativeBaseUnits()
 	if err != nil {
@@ -99,7 +96,12 @@ func (s *SessionServer) acceptFinalVoucher(next, current *ChannelState, voucher 
 		if !replay {
 			return fmt.Errorf("final voucher cumulative %d must exceed watermark %d", cumulative, current.Cumulative)
 		}
-		if err := verifySessionVoucher(*voucher, current.AuthorizedSigner, s.settlementWindow()); err != nil {
+		if current.unconfirmedSettlement() != "" {
+			err = verifyVoucherSignatureBytes(*voucher, current.AuthorizedSigner)
+		} else {
+			err = verifySessionVoucher(*voucher, current.AuthorizedSigner, s.settlementWindow())
+		}
+		if err != nil {
 			return err
 		}
 		if next.HighestVoucherExpiresAt == nil {
