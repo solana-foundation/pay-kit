@@ -1,0 +1,33 @@
+namespace paykit.core
+
+test "128-bit fee arithmetic does not wrap" {
+    assert mul_div_ceil(20_000, 1, 1_000_000) == 1
+    assert mul_div_ceil(400_000, 5_000_000, 1_000_000) == 2_000_000
+    assert mul_div_ceil(std.u64.MAX, std.u64.MAX, std.u64.MAX) == std.u64.MAX
+    assert mul_div_ceil(std.u64.MAX, 2, 4) == std.u64.MAX / 2 + 1
+    assert mul_div_ceil(std.u64.MAX, 3, 1) == std.u64.MAX
+    assert mul_le(std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX)
+    assert !mul_le(std.u64.MAX, 2, std.u64.MAX, 1)
+}
+
+test "the client builds the highest version both sides accept" {
+    assert negotiate(.None, .None)? == .V0
+    assert negotiate(.Some([.V0, .V1]), .None)? == .V1
+    assert negotiate(.Some([.V0, .V1]), .Some(.V0))? == .V0
+    assert (try negotiate(.Some([]), .None)) is .Err(error) && error.kind == .UnsupportedVersion
+    assert (try negotiate(.Some([.V1]), .Some(.V0))) is .Err(error) && error.kind == .UnsupportedVersion
+}
+
+test "a version-0 build leads with the budget, a version-1 build carries it in the header" {
+    let payer = Pubkey.of("7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9")
+    let memo = Instruction { program: Pubkey.of(MEMO_PROGRAM), accounts: [], data: std.bytes.of_str("x") }
+    let budget = ComputeBudget.new(20_000, 1)
+    let v0 = build_unsigned(.V0, payer, [memo.clone()], Blockhash { bytes: [0; 32] }, budget)?
+    assert v0.message.instructions.len() == 3
+    assert check_priority_fee(v0.message, MAX_SPONSORED_PRIORITY_FEE_LAMPORTS)? == 1
+    let v1 = build_unsigned(.V1, payer, [memo], Blockhash { bytes: [0; 32] }, budget)?
+    assert v1.message.instructions.len() == 1
+    assert v1.message.config.priority_fee_lamports == .Some(1)
+    assert (try check_envelope(v1, [.V0])) is .Err(error) && error.kind == .UnsupportedVersion
+    assert Transaction.decode(v1.serialize())? == v1
+}

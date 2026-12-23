@@ -1,0 +1,57 @@
+namespace paykit.core
+
+/// A version-0 transfer the Rust kit built and signed (conformance vector
+/// `x402-exact-v2-verify-accept`): fee-payer slot empty, client slot signed.
+priv const RUST_V0: str = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD6s9oKL+F5omiSddAzVyDG1WQ5jcad3K6DKmz08VDP9XcF97MIfgjKX0usoYw+zyV13E60Y9pMcrzCbKz1IrkJgAIBBAj9FyQ4WqDHW2T7eM1gL6HZkf3r92sTxY7XAurINen2GOpKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsBdL/WVbpW4ZDrEB/bbVuriY5dJBdECPnHaPeUyjhyltrhP5UBZmQpuojCNxliFWtlYplHhRXJiP3+tOT27AT7AMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAABUpTWpkpIQZNJOhxYNo4fHw1td28kruB5B+oQEEFRI0G3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8AqTtELLORIVfxOpM9ATQoLQMrX/7NAaLb8bd5BgjfAC6nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEBAAFAkANAwAEAAkDAQAAAAAAAAAGBAMHAgEKDOgDAAAAAAAABgUAIHg0MDJleGFjdHYydmVyaWYwMDAwMDAwMDAwMDAwMDAwAA=="
+
+/// A version-1 transfer the Rust kit built (vector `x402-verify-v1-accept`): the budget is in
+/// the header, signatures trail the message.
+priv const RUST_V1: str = "gQIBAw8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIH/RckOFqgx1tk+3jNYC+h2ZH96/drE8WO1wLqyDXp9hjqSmxj4pxSCr71UHsTLsX5lUd2rr6+e5JCHuppFEbSLAXS/1lW6VuGQ6xAf221bq4mOXSQXRAj5x2j3lMo4cpba4T+VAWZkKbqIwjcZYhVrZWKZR4UVyYj9/rTk9uwE+wFSlNamSkhBk0k6HFg2jh8fDW13bySu4HkH6hAQQVEjQbd9uHXZaGT2cvhRs7reawctIXtX1s3kTqM9YV+/wCpO0Qss5EhV/E6kz0BNCgtAytf/s0Botvxt3kGCN8ALqcBAAAAAAAAAEANAwAAAAAEBQQKAAQAIAADBgIBDOgDAAAAAAAABng0MDJ2ZXJpZnl2MWFjY2UwMDAwMDAwMDAwMDAwMDAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHanFtWO+eXPRkYcMc17zN39CLBlmALNmYv9xFFX/Cy+UgQxUuqJhvoGOArcGR/CXisy0chL8fZURMf3uTgYg8="
+
+test "a Rust version-0 transaction decodes and re-encodes byte for byte" {
+    let tx = Transaction.decode_base64(RUST_V0)?
+    assert tx.message.format == .V0
+    assert tx.signatures.len() == 2 && tx.signatures[0].is_empty() && !tx.signatures[1].is_empty()
+    assert tx.message.header.required_signatures == 2
+    assert tx.message.instructions.len() == 4
+    assert tx.to_base64() == RUST_V0
+}
+
+test "a Rust version-1 transaction decodes its header budget" {
+    let tx = Transaction.decode_base64(RUST_V1)?
+    assert tx.message.format == .V1
+    assert tx.message.config.compute_unit_limit == .Some(200_000)
+    assert tx.message.config.priority_fee_lamports == .Some(1)
+    assert tx.message.config.loaded_accounts_data_size_limit == .Some(67_108_864)
+    assert tx.message.config.heap_size == .None
+    assert tx.to_base64() == RUST_V1
+}
+
+test "trailing bytes, truncation and oversize input are refused" {
+    let raw = std.enc.base64_decode_vec(RUST_V0, std.enc.Base64.Standard)?
+    let longer = raw.clone()
+    longer.push(0)
+    assert (try Transaction.decode(longer)) is .Err(error) && error.kind == .Malformed
+    let shorter = raw.view_of()[0..raw.len() - 1].to_vec()
+    assert (try Transaction.decode(shorter)) is .Err(error) && error.kind == .Malformed
+    let huge: Vec<u8> = []
+    for _ in 0..(MAX_WIRE_BYTES + 1) { huge.push(1) }
+    assert (try Transaction.decode(huge)) is .Err(error) && error.kind == .Malformed
+    assert (try Transaction.decode([])) is .Err(_)
+}
+
+test "recompiling the Rust instructions reproduces the Rust message" {
+    let tx = Transaction.decode_base64(RUST_V0)?
+    let message = tx.message
+    let instructions: Vec<Instruction> = []
+    for ix in message.instructions {
+        let metas: Vec<AccountMeta> = []
+        for index in ix.accounts {
+            let i = index.to_u64()
+            metas.push(AccountMeta { key: message.keys[i], is_signer: message.is_signer(i), is_writable: message.is_writable(i) })
+        }
+        instructions.push(Instruction { program: message.keys[ix.program_index.to_u64()], accounts: metas, data: ix.data.clone() })
+    }
+    let rebuilt = compile(.V0, message.keys[0], instructions, message.recent_blockhash, TxConfig {})?
+    assert std.bytes.eq(rebuilt.serialize(), message.serialize())
+}

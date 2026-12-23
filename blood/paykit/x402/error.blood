@@ -1,0 +1,173 @@
+/// What can go wrong building, verifying or settling an x402 `exact` payment. Mirrors the Rust
+/// kit's `x402::Error`; the canonical reasons of scheme_exact_svm.md are a closed `Reason` enum
+/// instead of strings, so a verifier cannot misspell one and a caller can match on them.
+namespace paykit.x402
+
+/// The x402 SVM `exact` reasons (scheme_exact_svm.md §2, §3.1, §5).
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Transaction
+    InstructionsLength
+    ComputeLimitInstruction
+    ComputeLimitTooHigh
+    ComputePriceInstruction
+    ComputePriceTooHigh
+    V1ComputeBudgetInstruction
+    V1HeapSize
+    LoadedAccountsDataSizeLimitMissing
+    InvalidLighthouseInstruction
+    NoTransferInstruction
+    FeePayerTransferringFunds
+    FeePayerIncludedInInstructionAccounts
+    MintMismatch
+    RecipientMismatch
+    AmountMismatch
+    DecimalsMismatch
+    DecimalsMissing
+    UnexpectedSigner
+    MemoCount
+    MemoMismatch
+    UnknownFourthInstruction
+    UnknownFifthInstruction
+    UnknownSixthInstruction
+    UnknownSeventhInstruction
+    UnknownInstruction
+    SplitsInvalid
+    SplitRemainderNotPositive
+    SplitCountExceeded
+    SplitAtaCreationNotAuthorized
+    SplitLegUnmatched
+    SplitUnexpectedTransfer
+    SplitAuthorityMismatch
+    UnsupportedTransactionVersion
+}
+
+/// The wire spelling of a reason.
+pub fn Reason.code(reason: Reason) -> str {
+    match reason {
+        .Transaction => "invalid_exact_svm_payload_transaction",
+        .InstructionsLength => "invalid_exact_svm_payload_transaction_instructions_length",
+        .ComputeLimitInstruction => "invalid_exact_svm_payload_transaction_instructions_compute_limit_instruction",
+        .ComputeLimitTooHigh => "invalid_exact_svm_payload_transaction_instructions_compute_limit_instruction_too_high",
+        .ComputePriceInstruction => "invalid_exact_svm_payload_transaction_instructions_compute_price_instruction",
+        .ComputePriceTooHigh => "invalid_exact_svm_payload_transaction_instructions_compute_price_instruction_too_high",
+        .V1ComputeBudgetInstruction => "invalid_exact_svm_payload_transaction_v1_compute_budget_instruction",
+        .V1HeapSize => "invalid_exact_svm_payload_transaction_v1_heap_size",
+        .LoadedAccountsDataSizeLimitMissing => "invalid_exact_svm_payload_transaction_loaded_accounts_data_size_limit_missing",
+        .InvalidLighthouseInstruction => "invalid_exact_svm_payload_invalid_lighthouse_instruction",
+        .NoTransferInstruction => "invalid_exact_svm_payload_no_transfer_instruction",
+        .FeePayerTransferringFunds => "invalid_exact_svm_payload_transaction_fee_payer_transferring_funds",
+        .FeePayerIncludedInInstructionAccounts => "invalid_exact_svm_payload_transaction_fee_payer_included_in_instruction_accounts",
+        .MintMismatch => "invalid_exact_svm_payload_mint_mismatch",
+        .RecipientMismatch => "invalid_exact_svm_payload_recipient_mismatch",
+        .AmountMismatch => "invalid_exact_svm_payload_amount_mismatch",
+        .DecimalsMismatch => "invalid_exact_svm_payload_decimals_mismatch",
+        .DecimalsMissing => "invalid_exact_svm_payload_decimals_missing",
+        .UnexpectedSigner => "invalid_exact_svm_payload_transaction_unexpected_signer",
+        .MemoCount => "invalid_exact_svm_payload_memo_count",
+        .MemoMismatch => "invalid_exact_svm_payload_memo_mismatch",
+        .UnknownFourthInstruction => "invalid_exact_svm_payload_unknown_fourth_instruction",
+        .UnknownFifthInstruction => "invalid_exact_svm_payload_unknown_fifth_instruction",
+        .UnknownSixthInstruction => "invalid_exact_svm_payload_unknown_sixth_instruction",
+        .UnknownSeventhInstruction => "invalid_exact_svm_payload_unknown_seventh_instruction",
+        .UnknownInstruction => "invalid_exact_svm_payload_unknown_instruction",
+        .SplitsInvalid => "invalid_exact_svm_splits_invalid",
+        .SplitRemainderNotPositive => "split_remainder_not_positive",
+        .SplitCountExceeded => "split_count_exceeded",
+        .SplitAtaCreationNotAuthorized => "split_ata_creation_not_authorized",
+        .SplitLegUnmatched => "split_leg_unmatched",
+        .SplitUnexpectedTransfer => "split_unexpected_transfer",
+        .SplitAuthorityMismatch => "invalid_exact_svm_payload_split_authority_mismatch",
+        .UnsupportedTransactionVersion => "unsupported_transaction_version",
+    }
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// A canonical x402 reason; `detail` adds context and may be empty.
+    Refused { reason: Reason, detail: str }
+    /// The transaction payload does not decode or its envelope is refused
+    /// ("Invalid transaction payload: ...").
+    InvalidTransactionPayload { error: paykit.core.TxError }
+    /// The payment header or 402 body is not the x402 JSON it should be.
+    InvalidPaymentRequired { detail: str }
+    UnsupportedX402Version { version: u64 }
+    /// A v1 credential for another scheme, or an offer under another scheme.
+    InvalidPayloadType { detail: str }
+    /// A v1 credential signed for another network.
+    WrongNetwork { expected: str, got: str }
+    /// A v2 credential's `accepted` disagrees with the route.
+    AcceptedNetworkMismatch { expected: str, got: str }
+    AcceptedAmountMismatch { expected: str, got: str }
+    AcceptedRecipientMismatch
+    AcceptedCurrencyMismatch { expected: str, got: str }
+    AcceptedStructuralMismatch
+    /// No offered option matches the credential's `accepted`.
+    AcceptedMismatch
+    ResourceMismatch { detail: str }
+    /// The route requires `payment-identifier` and the id is missing or malformed (HTTP 400).
+    PaymentIdentifierRequired { detail: str }
+    /// The client refuses the offer: a required term is missing or unusable.
+    InvalidChallenge { detail: str }
+    /// A key or amount in the offer is not parseable ("Invalid recipient: ...").
+    InvalidField { field: str, text: str }
+    /// The client cannot build an advertised version, or the advertisement is malformed.
+    UnsupportedVersion { detail: str }
+    /// The transaction does not compile or is over its version's limits.
+    BuildFailed { error: paykit.core.TxError }
+    MemoTooLong { bytes: u64 }
+    Rpc { error: paykit.core.RpcError }
+    Sign { error: paykit.core.SignError }
+    /// The server's route is configured wrong (refused at configuration, not per payment).
+    Config { detail: str }
+    /// This payment was already settled once.
+    SignatureConsumed
+    /// Broadcast, but the outcome is unknown; retry the same payment, do not pay again.
+    SettlementPending { detail: str }
+    /// Definitively not settled; the payer may retry.
+    SettlementFailed { detail: str }
+}
+
+pub fn Error.refused(reason: Reason) -> Error { .Refused { reason, detail: "" } }
+
+pub fn Error.refused_with(reason: Reason, detail: str) -> Error { .Refused { reason, detail: detail.clone() } }
+
+/// The HTTP status a resource server answers with: 400 for a missing or malformed required
+/// payment identifier (the extension's rule), 402 otherwise.
+pub fn Error.http_status(error: Error) -> u16 {
+    match error {
+        .PaymentIdentifierRequired { .. } => 400,
+        _ => 402,
+    }
+}
+
+/// The Rust kit's wording, so logs and HTTP bodies read the same across SDKs.
+pub fn Error.message(error: Error) -> str {
+    match error {
+        .Refused { reason, detail } => if detail.is_empty() { reason.code() } else { "${reason.code()}: $detail" },
+        .InvalidTransactionPayload { error: cause } => "Invalid transaction payload: ${cause.detail}",
+        .InvalidPaymentRequired { detail } => "Invalid 402 response: $detail",
+        .UnsupportedX402Version { version } => "Invalid 402 response: Unsupported x402 version: $version",
+        .InvalidPayloadType { detail } => "Invalid payload type: $detail",
+        .WrongNetwork { expected, got } => "Network mismatch: expected $expected, got $got",
+        .AcceptedNetworkMismatch { expected, got } => "Network mismatch: expected $expected, got $got",
+        .AcceptedAmountMismatch { expected, got } => "Amount mismatch: expected $expected, got $got",
+        .AcceptedRecipientMismatch => "Recipient mismatch: credential claims a different recipient",
+        .AcceptedCurrencyMismatch { expected, got } => "Currency mismatch: expected $expected, got $got",
+        .AcceptedStructuralMismatch => "Credential's accepted requirements do not structurally match this route's expected requirements",
+        .AcceptedMismatch => "Credential's accepted does not match any offered payment option",
+        .ResourceMismatch { detail } => detail.clone(),
+        .PaymentIdentifierRequired { detail } => "payment-identifier required: $detail",
+        .InvalidChallenge { detail } => "invalid challenge: $detail",
+        .InvalidField { field, text } => "Invalid $field: $text",
+        .UnsupportedVersion { detail } => "unsupported_transaction_version: $detail",
+        .BuildFailed { error: cause } => cause.detail.clone(),
+        .MemoTooLong { bytes } => "extra.memo exceeds maximum $MAX_MEMO_BYTES bytes (got $bytes)",
+        .Rpc { error: cause } => "RPC error: ${std.text.show(cause)}",
+        .Sign { error: cause } => "signing failed: ${std.text.show(cause)}",
+        .Config { detail } => detail.clone(),
+        .SignatureConsumed => "Transaction signature already consumed",
+        .SettlementPending { detail } => "Settlement pending: $detail",
+        .SettlementFailed { detail } => "exact settlement broadcast failed: $detail",
+    }
+}

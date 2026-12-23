@@ -1,0 +1,37 @@
+/// Message versions the kit builds and accepts, and their wire limits. Mirrors the Rust kit's
+/// `core/tx/version.rs`.
+namespace paykit.core
+
+/// The largest transaction of any version (version 1); larger input is refused before decoding.
+pub const MAX_WIRE_BYTES: u64 = 4096
+/// The legacy / version-0 packet limit (1280 - 40 - 8).
+pub const PACKET_DATA_BYTES: u64 = 1232
+/// The legacy / version-0 account lock limit.
+pub const MAX_TX_ACCOUNT_LOCKS: u64 = 64
+pub const V1_MAX_ADDRESSES: u64 = 64
+pub const V1_MAX_INSTRUCTIONS: u64 = 64
+pub const V1_MAX_SIGNATURES: u64 = 12
+
+/// A message version as policy sees it: legacy is policed as version 0.
+@derive(Copy, Eq, Ord, Show)
+pub enum TxVersion { V0, V1 }
+
+pub fn TxVersion.number(version: TxVersion) -> u8 {
+    match version {
+        .V0 => 0,
+        .V1 => 1,
+    }
+}
+
+pub fn TxVersion.from_number(n: u64) -> Option<TxVersion> {
+    match n {
+        0 => .Some(.V0),
+        1 => .Some(.V1),
+        _ => .None,
+    }
+}
+
+/// The accepted set: `[0]` when nothing is advertised; a present, empty list accepts nothing.
+pub fn accepted_versions(advertised: Option<Vec<TxVersion>>) -> Vec<TxVersion> {
+    advertised.clone() ?? [.V0]
+}

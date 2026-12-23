@@ -1,0 +1,50 @@
+/// Program-derived addresses and associated token accounts. The Rust kit takes these from the
+/// `solana-pubkey` and `spl-associated-token-account` crates.
+namespace paykit.core
+
+/// Solana allows at most 16 seeds of at most 32 bytes each.
+pub const MAX_SEEDS: u64 = 16
+pub const MAX_SEED_BYTES: u64 = 32
+
+priv const PDA_MARKER: [u8; 21] = b"ProgramDerivedAddress"
+
+/// sha256(seeds || program || "ProgramDerivedAddress"), on or off the curve.
+pub fn create_program_address(seeds: Vec<Vec<u8>>, program: Pubkey) -> Pubkey
+    requires seeds.len() <= MAX_SEEDS
+{
+    let hasher = std.crypto.Sha256.new()
+    for seed in seeds {
+        assert seed.len() <= MAX_SEED_BYTES
+        hasher.update(seed)
+    }
+    hasher.update(program.bytes)
+    hasher.update(PDA_MARKER)
+    Pubkey { bytes: hasher.finish() }
+}
+
+/// The first off-curve address for bump 255, 254, ... and its bump, as `find_program_address`.
+/// Every bump being on the curve has probability 2^-256; that case returns `.None`.
+pub fn find_program_address(seeds: Vec<Vec<u8>>, program: Pubkey) -> Option<(Pubkey, u8)>
+    requires seeds.len() < MAX_SEEDS
+{
+    loop (bump: u64 = 255) {
+        let with_bump = seeds.clone()
+        with_bump.push([bump.to_u8()])
+        let address = create_program_address(with_bump, program)
+        if !is_on_curve(address.bytes) { break .Some((address, bump.to_u8())) }
+        if bump == 0 { break .None }
+        continue(bump - 1)
+    }
+}
+
+/// The associated token account of `owner` for `mint` under `token_program`.
+pub fn associated_token_address(owner: Pubkey, mint: Pubkey, token_program: Pubkey) -> Pubkey {
+    let seeds: Vec<Vec<u8>> = [owner.bytes.to_vec(), token_program.bytes.to_vec(), mint.bytes.to_vec()]
+    let found = find_program_address(seeds, Pubkey.of(ASSOCIATED_TOKEN_PROGRAM))
+    // An address with no off-curve bump cannot be built by any SDK; keep the invariant visible.
+    let .Some((address, _)) = found else {
+        assert false
+        return Pubkey.zero()
+    }
+    address
+}

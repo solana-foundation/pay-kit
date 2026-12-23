@@ -1,0 +1,12 @@
+/// The conformance testee: speaks the harness testee ABI on stdin/stdout and passes every vector
+/// to the `paykit` SDK unchanged.
+Package {
+    name: "conformance"
+    entry: "conformance.main"
+    deps: [
+        Dep { name: "paykit", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // Providing `paykit.core.Signer.Sodium` per case wires libsodium below `main`.
+    ffi: Ffi {}
+}

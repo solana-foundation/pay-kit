@@ -1,0 +1,46 @@
+/// The decoded shape of a payment header the harness asserts (schema.ts X402EnvelopeShape), read
+/// leniently from the header the SDK produced or was given.
+namespace conformance
+
+priv fn get(value: std.json.Value, key: str) -> Option<std.json.Value> { paykit.x402.json_get(value, key) }
+
+priv fn get_str(value: std.json.Value, key: str) -> Option<str> { paykit.x402.json_get_str(value, key) }
+
+/// The shape as JSON, or `.None` when the header does not decode.
+pub fn envelope_shape(header: str) -> Option<std.json.Value> {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(header, std.enc.Base64.Standard) else { return .None }
+    let .Ok(envelope) = try std.json.Value.parse_bytes(bytes) else { return .None }
+    let fields: Vec<(str, std.json.Value)> = []
+    let version = if get(envelope, "x402Version") is .Some(v) { paykit.x402.json_as_u64(v) ?? 0 } else { 0 }
+    fields.push(("x402Version", std.json.Value.from_u64(version)))
+    if get_str(envelope, "scheme") is .Some(s) { fields.push(("scheme", paykit.x402.json_str(s))) }
+    if get_str(envelope, "network") is .Some(n) { fields.push(("network", paykit.x402.json_str(n))) }
+    let accepted: std.json.Value = get(envelope, "accepted") ?? std.json.Value.Null
+    fields.push(("hasAccepted", paykit.x402.json_bool(!accepted.is_null())))
+    let payload: std.json.Value = get(envelope, "payload") ?? std.json.Value.Null
+    let transaction = get_str(payload, "transaction") ?? ""
+    fields.push(("payloadHasTransaction", paykit.x402.json_bool(!transaction.is_empty())))
+    if !accepted.is_null() {
+        for pair in [("acceptedScheme", "scheme"), ("acceptedNetwork", "network"), ("acceptedAsset", "asset"), ("acceptedPayTo", "payTo"), ("acceptedAmount", "amount")] {
+            if get_str(accepted, pair.1) is .Some(text) && !text.is_empty() { fields.push((pair.0.clone(), paykit.x402.json_str(text))) }
+        }
+    }
+    push_extensions(mut fields, get(envelope, "extensions"))
+    .Some(paykit.x402.json_object(fields))
+}
+
+priv fn push_extensions(mut fields: Vec<(str, std.json.Value)>, raw: Option<std.json.Value>) {
+    let keys: Vec<std.json.Value> = []
+    let has_identifier = false
+    if raw is .Some(value) && !value.is_null() && (try paykit.x402.PaymentExtensions.from_json(value)) is .Ok(extensions) {
+        for key in extensions.keys() { keys.push(paykit.x402.json_str(key)) }
+        if extensions.payment_identifier is .Some(identifier) {
+            has_identifier = true
+            if identifier.required is .Some(required) { fields.push(("paymentIdentifierRequired", paykit.x402.json_bool(required))) }
+            if identifier.id is .Some(id) { fields.push(("paymentIdentifierId", paykit.x402.json_str(id))) }
+        }
+    }
+    fields.push(("hasExtensions", paykit.x402.json_bool(!keys.is_empty())))
+    fields.push(("hasPaymentIdentifier", paykit.x402.json_bool(has_identifier)))
+    fields.push(("extensionKeys", paykit.x402.json_list(move keys)))
+}

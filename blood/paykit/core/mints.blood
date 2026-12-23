@@ -1,0 +1,12 @@
+/// Canonical mint addresses of the supported stablecoins. Mirrors the Rust kit's `core/mints.rs`.
+namespace paykit.core
+
+pub const USDC_MAINNET: str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+pub const USDC_DEVNET: str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+pub const USDTEST_DEVNET: str = "6MJyWHwFpPsaTEuYarEz49ngtsSKPYn6yHqtJUW2a9St"
+pub const USDT_MAINNET: str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+pub const USDG_MAINNET: str = "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH"
+pub const USDG_DEVNET: str = "4F6PM96JJxngmHnZLBh9n58RH4aTVNWvDs2nuwrT5BP7"
+pub const PYUSD_MAINNET: str = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo"
+pub const PYUSD_DEVNET: str = "CXk2AMBfi3TwaEL2468s6zP8xq9NxTXjp9gjMgzeUynM"
+pub const CASH_MAINNET: str = "CASHx9KJUStyftLFWGvEVf59SGeG9sh5FfcnZMVPCASH"

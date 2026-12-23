@@ -1,0 +1,561 @@
+/// The `exact` scheme's wire types. Mirrors the Rust kit's `exact/types.rs`: networks and
+/// stablecoin resolution, `PaymentRequirements`, and the wire envelopes.
+namespace paykit.x402
+
+// Networks, clusters and stablecoin mints.
+
+/// The CAIP-2 network of a cluster name; anything unknown is mainnet, as the Rust kit.
+pub fn caip2_network_for_cluster(cluster: str) -> str {
+    if cluster == SOLANA_TESTNET || cluster == "testnet" || cluster == "solana-testnet" { return SOLANA_TESTNET }
+    if cluster == SOLANA_DEVNET || cluster == "devnet" || cluster == "localnet" || cluster == "solana-devnet" { return SOLANA_DEVNET }
+    SOLANA_MAINNET
+}
+
+/// The cluster of a recognized Solana network identifier; `.None` for any other.
+pub fn cluster_for_caip2_network(network: str) -> Option<str> {
+    if network == SOLANA_NETWORK || network == "mainnet" || network == "mainnet-beta" || network == "solana:mainnet" || network == SOLANA_MAINNET { return .Some("mainnet-beta") }
+    if network == "solana-devnet" || network == "devnet" || network == "localnet" || network == "solana:devnet" || network == SOLANA_DEVNET { return .Some("devnet") }
+    if network == "solana-testnet" || network == "testnet" || network == "solana:testnet" || network == SOLANA_TESTNET { return .Some("testnet") }
+    .None
+}
+
+/// Cluster slugs and legacy names to CAIP-2; CAIP-2 and unknown identifiers unchanged.
+pub fn normalize_network_identifier(network: str) -> str {
+    if network == SOLANA_NETWORK || network == "mainnet" || network == "mainnet-beta" { return SOLANA_MAINNET }
+    if network == "solana-devnet" || network == "devnet" || network == "localnet" { return SOLANA_DEVNET }
+    if network == "solana-testnet" || network == "testnet" { return SOLANA_TESTNET }
+    network.clone()
+}
+
+/// ASCII letters upper-cased; other bytes unchanged (Rust `to_uppercase` on these symbols).
+pub fn ascii_upper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub fn is_native_sol(currency: str) -> bool { ascii_upper(currency) == "SOL" }
+
+priv fn is_devnet_like(cluster: Option<str>) -> bool {
+    cluster is .Some(c) && (c == SOLANA_DEVNET || c == "devnet" || c == "localnet")
+}
+
+priv fn is_testnet_like(cluster: Option<str>) -> bool {
+    cluster is .Some(c) && (c == SOLANA_TESTNET || c == "testnet")
+}
+
+/// The mint of a stablecoin symbol on a cluster; `.None` for native SOL; any other currency (a
+/// mint address) unchanged.
+pub fn resolve_stablecoin_mint(currency: str, cluster: Option<str>) -> Option<str> {
+    if is_native_sol(currency) { return .None }
+    let symbol = ascii_upper(currency)
+    if symbol == "USDC" { return .Some(if is_devnet_like(cluster) || is_testnet_like(cluster) { paykit.core.USDC_DEVNET } else { paykit.core.USDC_MAINNET }) }
+    if symbol == "USDTEST" && cluster is .Some(c) && (c == SOLANA_DEVNET || c == "devnet" || c == "solana-devnet") { return .Some(paykit.core.USDTEST_DEVNET) }
+    if symbol == "USDT" { return .Some(paykit.core.USDT_MAINNET) }
+    if symbol == "USDG" { return .Some(if is_devnet_like(cluster) || is_testnet_like(cluster) { paykit.core.USDG_DEVNET } else { paykit.core.USDG_MAINNET }) }
+    if symbol == "PYUSD" { return .Some(if is_devnet_like(cluster) || is_testnet_like(cluster) { paykit.core.PYUSD_DEVNET } else { paykit.core.PYUSD_MAINNET }) }
+    if symbol == "CASH" { return .Some(paykit.core.CASH_MAINNET) }
+    .Some(currency.clone())
+}
+
+/// As `resolve_stablecoin_mint`, refusing USDtest off devnet.
+pub fn try_resolve_stablecoin_mint(currency: str, cluster: Option<str>) -> Option<str> fails { Error } {
+    let devnet = cluster is .Some(c) && (c == SOLANA_DEVNET || c == "devnet" || c == "solana-devnet")
+    let usdtest = ascii_upper(currency) == "USDTEST" || currency == paykit.core.USDTEST_DEVNET
+    if usdtest && !devnet {
+        let actual = cluster ?? "mainnet-beta"
+        fail .Config { detail: "USDtest is devnet-only; set cluster to `devnet` (got `$actual`)" }
+    }
+    resolve_stablecoin_mint(currency, cluster)
+}
+
+priv fn stablecoin_symbol(currency: str) -> Option<str> {
+    if is_native_sol(currency) { return .None }
+    let upper = ascii_upper(currency)
+    for symbol in ["USDC", "USDTEST", "USDT", "USDG", "PYUSD", "CASH"] {
+        if upper == symbol { return .Some(symbol.clone()) }
+    }
+    if currency == paykit.core.USDC_MAINNET || currency == paykit.core.USDC_DEVNET { return .Some("USDC") }
+    if currency == paykit.core.USDTEST_DEVNET { return .Some("USDTEST") }
+    if currency == paykit.core.USDT_MAINNET { return .Some("USDT") }
+    if currency == paykit.core.USDG_MAINNET || currency == paykit.core.USDG_DEVNET { return .Some("USDG") }
+    if currency == paykit.core.PYUSD_MAINNET || currency == paykit.core.PYUSD_DEVNET { return .Some("PYUSD") }
+    if currency == paykit.core.CASH_MAINNET { return .Some("CASH") }
+    .None
+}
+
+/// Token-2022 for the stablecoins that use it, the legacy Token program otherwise.
+pub fn default_token_program_for_currency(currency: str, cluster: Option<str>) -> str {
+    let mint = resolve_stablecoin_mint(currency, cluster) ?? currency.clone()
+    let symbol = stablecoin_symbol(mint) ?? ""
+    if symbol == "USDTEST" || symbol == "USDG" || symbol == "PYUSD" || symbol == "CASH" { paykit.core.TOKEN_2022_PROGRAM } else { paykit.core.TOKEN_PROGRAM }
+}
+
+// `PaymentRequirements` for the `exact` scheme on Solana. Mirrors the Rust kit's type: it reads
+// both the v1 and v2 wire shapes, keeps normalized fields for the code that builds and verifies,
+// and keeps the canonical v2 object verbatim so a credential echoes exactly what it was offered.
+
+/// `resource` of a v2 402: what is being paid for.
+@derive(Eq, Show)
+pub struct ResourceInfo {
+    pub url: str
+    pub description: Option<str> = .None
+    pub mime_type: Option<str> = .None
+}
+
+/// Why an offer could not be read.
+@derive(Eq, Show)
+pub enum RequirementsError {
+    NotObject
+    /// `network` is required: an offer without it is never signed for a guessed network.
+    MissingNetwork
+    /// `extra.transactionVersions` is not an array of the integers 0 and 1 (§1.5).
+    TransactionVersions { detail: str }
+}
+
+pub fn RequirementsError.message(error: RequirementsError) -> str {
+    match error {
+        .NotObject => "payment requirement must be an object",
+        .MissingNetwork => "payment requirement is missing network",
+        .TransactionVersions { detail } => "unsupported_transaction_version: $detail",
+    }
+}
+
+@derive(Eq)
+pub struct PaymentRequirements {
+    /// CAIP-2 network.
+    pub network: str
+    /// The cluster the offer names or its network implies.
+    pub cluster: Option<str> = .None
+    pub recipient: str
+    /// Base units, as the wire string.
+    pub amount: str
+    /// A mint address, a stablecoin symbol, or "SOL".
+    pub currency: str
+    pub decimals: Option<u8> = .None
+    pub token_program: Option<str> = .None
+    pub resource: str = ""
+    pub description: Option<str> = .None
+    pub max_age: Option<u64> = .None
+    pub recent_blockhash: Option<str> = .None
+    pub fee_payer: Option<bool> = .None
+    pub fee_payer_key: Option<str> = .None
+    /// `extra.transactionVersions`; `.None` when absent (the accepted set is `[0]`).
+    pub transaction_versions: Option<Vec<paykit.core.TxVersion>> = .None
+    pub extra: Option<std.json.Value> = .None
+    /// The offer as received, when it was a canonical v2 object (or named another scheme).
+    pub accepted: Option<std.json.Value> = .None
+    pub resource_info: Option<ResourceInfo> = .None
+}
+
+priv fn u8_of(value: Option<std.json.Value>) -> Option<u8> {
+    let .Some(v) = value else { return .None }
+    let .Some(n) = json_as_u64(v) else { return .None }
+    if n > 255 { .None } else { .Some(n.to_u8()) }
+}
+
+priv fn u64_of(value: Option<std.json.Value>) -> Option<u64> {
+    let .Some(v) = value else { return .None }
+    json_as_u64(v)
+}
+
+/// §1.5: any entry that is not the integer 0 or 1 refuses the whole field.
+pub fn parse_transaction_versions(value: std.json.Value) -> Vec<paykit.core.TxVersion> fails { RequirementsError } {
+    let .List { items } = value else { fail .TransactionVersions { detail: "extra.transactionVersions must be an array" } }
+    let out: Vec<paykit.core.TxVersion> = []
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        let version: Option<paykit.core.TxVersion> = if json_as_u64(entry) is .Some(n) { paykit.core.TxVersion.from_number(n) } else { .None }
+        let .Some(v) = version else {
+            fail .TransactionVersions { detail: "extra.transactionVersions entries must be the integers 0 or 1 (got ${entry.encode()})" }
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// Reads one offer (one `accepts[]` entry, or a credential's `accepted`). Each term comes from
+/// its x402 field only (RULINGS X1); `amount` falls back to v1 `maxAmountRequired`.
+pub fn PaymentRequirements.from_json(value: std.json.Value) -> PaymentRequirements fails { RequirementsError } {
+    if !value.is_object() { fail .NotObject }
+    let .Some(raw_network) = json_get_str(value, "network") else { fail .MissingNetwork }
+    let network = normalize_network_identifier(raw_network)
+    let cluster: Option<str> = if json_get_str(value, "cluster") is .Some(c) { .Some(c) } else if cluster_for_caip2_network(network) is .Some(c) {
+        .Some(if raw_network.starts_with("solana:") { raw_network.clone() } else { c })
+    } else { .None }
+    let extra = json_get(value, "extra")
+    let extra_object: std.json.Value = if extra is .Some(e) && e.is_object() { e.clone() } else { std.json.Value.Null }
+    let fee_payer_key = json_get_str(extra_object, "feePayer")
+    let fee_payer: Option<bool> = if json_get(value, "feePayer") is .Some(b) && b.as_bool() is .Some(flag) { .Some(flag) } else if fee_payer_key.is_some() { .Some(true) } else { .None }
+    let versions: Option<Vec<paykit.core.TxVersion>> = if json_get(extra_object, "transactionVersions") is .Some(field) { .Some(parse_transaction_versions(field)?) } else { .None }
+    let scheme = json_get(value, "scheme")
+    let other_scheme = scheme is .Some(s) && s.as_str() != .Some(EXACT_SCHEME)
+    let canonical = json_get(value, "amount").is_some() && json_get(value, "asset").is_some() && json_get(value, "payTo").is_some()
+    PaymentRequirements {
+        network
+        cluster
+        recipient: json_get_str(value, "payTo") ?? ""
+        amount: json_get_str(value, "amount") ?? (json_get_str(value, "maxAmountRequired") ?? "")
+        currency: json_get_str(value, "asset") ?? "SOL"
+        decimals: u8_of(json_get(extra_object, "decimals"))
+        token_program: json_get_str(extra_object, "tokenProgram")
+        resource: json_get_str(value, "resource") ?? ""
+        description: json_get_str(value, "description")
+        max_age: if u64_of(json_get(value, "maxTimeoutSeconds")) is .Some(t) { .Some(t) } else { u64_of(json_get(value, "maxAge")) }
+        recent_blockhash: json_get_str(extra_object, "recentBlockhash")
+        fee_payer
+        fee_payer_key
+        transaction_versions: versions
+        extra
+        accepted: if other_scheme || canonical { .Some(value.clone()) } else { .None }
+    }
+}
+
+/// False when the offer declares a scheme other than `exact`: never sign it as an exact payment.
+pub fn PaymentRequirements.is_exact_scheme(r: PaymentRequirements) -> bool {
+    let .Some(accepted) = r.accepted else { return true }
+    let .Some(scheme) = json_get(accepted, "scheme") else { return true }
+    scheme.as_str() == .Some(EXACT_SCHEME)
+}
+
+priv fn versions_json(versions: Vec<paykit.core.TxVersion>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for v in versions { items.push(std.json.Value.from_u64(v.number().to_u64())) }
+    json_list(move items)
+}
+
+/// `extra` with the normalized fields added where the offer's own `extra` lacks them.
+priv fn canonical_extra(r: PaymentRequirements) -> std.json.Value {
+    let extra: std.json.Value = if r.extra is .Some(e) && e.is_object() { e.clone() } else { json_object([]) }
+    let add: Vec<(str, std.json.Value)> = []
+    if r.fee_payer_key is .Some(key) { add.push(("feePayer", json_str(key))) }
+    if r.recent_blockhash is .Some(hash) { add.push(("recentBlockhash", json_str(hash))) }
+    if r.token_program is .Some(program) { add.push(("tokenProgram", json_str(program))) }
+    if r.decimals is .Some(d) { add.push(("decimals", std.json.Value.from_u64(d.to_u64()))) }
+    if r.transaction_versions is .Some(versions) { add.push(("transactionVersions", versions_json(versions))) }
+    for entry in add {
+        if json_get(extra, entry.0).is_none() { extra = json_with(extra, entry.0, entry.1) }
+    }
+    extra
+}
+
+/// The canonical v2 `accepted` object: the offer verbatim when it was one.
+pub fn PaymentRequirements.to_accepted_value(r: PaymentRequirements) -> std.json.Value {
+    if r.accepted is .Some(accepted) { return accepted.clone() }
+    json_object([
+        ("scheme", json_str(EXACT_SCHEME)),
+        ("network", json_str(r.network)),
+        ("amount", json_str(r.amount)),
+        ("asset", json_str(r.currency)),
+        ("payTo", json_str(r.recipient)),
+        ("maxTimeoutSeconds", std.json.Value.from_u64(r.max_age ?? DEFAULT_MAX_TIMEOUT_SECONDS)),
+        ("extra", canonical_extra(r)),
+    ])
+}
+
+/// The `resource` a v2 credential names: the challenge's, else one made from the offer.
+pub fn PaymentRequirements.resource_info_or_default(r: PaymentRequirements) -> Option<ResourceInfo> {
+    if r.resource_info is .Some(info) { return .Some(info.clone()) }
+    if r.resource.is_empty() { return .None }
+    .Some(ResourceInfo { url: r.resource.clone(), description: r.description.clone() })
+}
+
+/// The memo the seller pinned in `extra.memo`.
+pub fn PaymentRequirements.expected_memo(r: PaymentRequirements) -> Option<str> {
+    let .Some(extra) = r.extra else { return .None }
+    json_get_str(extra, "memo")
+}
+
+pub fn ResourceInfo.from_json(value: std.json.Value) -> Option<ResourceInfo> {
+    let .Some(url) = json_get_str(value, "url") else { return .None }
+    .Some(ResourceInfo { url, description: json_get_str(value, "description"), mime_type: json_get_str(value, "mimeType") })
+}
+
+pub fn ResourceInfo.to_json(info: ResourceInfo) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("url", json_str(info.url))]
+    if info.description is .Some(d) { fields.push(("description", json_str(d))) }
+    if info.mime_type is .Some(m) { fields.push(("mimeType", json_str(m))) }
+    json_object(fields)
+}
+
+// The wire envelopes: `PaymentRequired` (the 402), `PaymentPayload` (PAYMENT-SIGNATURE, or v1
+// X-PAYMENT) and the v2 `extensions` object. Base64 of compact JSON on the wire.
+
+/// What the client proves payment with.
+@derive(Eq, Show)
+pub enum PaymentProof {
+    /// A partially signed transaction (base64) the sponsor co-signs and sends.
+    Transaction { transaction: str }
+    /// A transaction the client already sent (base58 signature).
+    Signature { signature: str }
+}
+
+/// The `payment-identifier` extension: `info.required` from the server, `info.id` from the
+/// client, the schema echoed verbatim.
+@derive(Eq)
+pub struct PaymentIdentifierExtension {
+    pub required: Option<bool> = .None
+    pub id: Option<str> = .None
+    pub schema: Option<std.json.Value> = .None
+}
+
+/// The v2 `extensions` object: the payment-identifier typed, every other extension kept
+/// verbatim so echoing never drops one (x402 v2 §5.1.2).
+@derive(Eq)
+pub struct PaymentExtensions {
+    pub payment_identifier: Option<PaymentIdentifierExtension> = .None
+    pub other: Vec<(str, std.json.Value)> = []
+}
+
+@derive(Eq)
+pub struct PaymentRequiredEnvelope {
+    pub x402_version: u64
+    pub resource: Option<ResourceInfo> = .None
+    pub accepts: Vec<PaymentRequirements> = []
+    pub error: Option<str> = .None
+    pub extensions: Option<std.json.Value> = .None
+}
+
+@derive(Eq)
+pub struct PaymentSignatureEnvelope {
+    /// v1 only.
+    pub scheme: Option<str> = .None
+    /// v1 only.
+    pub network: Option<str> = .None
+    pub x402_version: u64
+    /// v2: the requirements the client says it pays, echoed verbatim.
+    pub accepted: Option<std.json.Value> = .None
+    pub resource: Option<ResourceInfo> = .None
+    pub payload: PaymentProof
+    pub extensions: Option<PaymentExtensions> = .None
+}
+
+// --- Extensions ---
+
+pub fn PaymentExtensions.is_empty(e: PaymentExtensions) -> bool { e.payment_identifier.is_none() && e.other.is_empty() }
+
+pub fn PaymentExtensions.requires_payment_identifier(e: PaymentExtensions) -> bool {
+    e.payment_identifier is .Some(p) && p.required == .Some(true)
+}
+
+pub fn PaymentExtensions.payment_identifier_id(e: PaymentExtensions) -> Option<str> {
+    let .Some(p) = e.payment_identifier else { return .None }
+    p.id.clone()
+}
+
+/// Sets the client's id, creating the entry when the server advertised none.
+pub fn PaymentExtensions.with_payment_identifier_id(e: PaymentExtensions, id: str) -> PaymentExtensions {
+    let entry = e.payment_identifier.clone() ?? PaymentIdentifierExtension {}
+    PaymentExtensions { payment_identifier: .Some(PaymentIdentifierExtension { id: .Some(id.clone()), ..entry }), other: e.other.clone() }
+}
+
+/// The top-level keys, sorted.
+pub fn PaymentExtensions.keys(e: PaymentExtensions) -> Vec<str> {
+    let keys: Vec<str> = []
+    if e.payment_identifier.is_some() { keys.push(PAYMENT_IDENTIFIER_EXTENSION.clone()) }
+    for entry in e.other { keys.push(entry.0.clone()) }
+    keys.sort()
+    keys
+}
+
+priv fn optional_bool(value: std.json.Value, key: str) -> Option<bool> fails { Error } {
+    let .Some(field) = json_get(value, key) else { return .None }
+    if field.is_null() { return .None }
+    let .Some(flag) = field.as_bool() else { fail .InvalidPaymentRequired { detail: "$key must be a boolean" } }
+    .Some(flag)
+}
+
+priv fn optional_str(value: std.json.Value, key: str) -> Option<str> fails { Error } {
+    let .Some(field) = json_get(value, key) else { return .None }
+    if field.is_null() { return .None }
+    let .Some(text) = field.as_str() else { fail .InvalidPaymentRequired { detail: "$key must be a string" } }
+    .Some(text)
+}
+
+/// Reads an `extensions` object. Anything but an object is malformed.
+pub fn PaymentExtensions.from_json(value: std.json.Value) -> PaymentExtensions fails { Error } {
+    if !value.is_object() { fail .InvalidPaymentRequired { detail: "extensions must be an object" } }
+    let result = PaymentExtensions {}
+    for entry in json_fields(value) {
+        if entry.0 != PAYMENT_IDENTIFIER_EXTENSION {
+            result.other.push(entry.clone())
+            continue
+        }
+        if !entry.1.is_object() { fail .InvalidPaymentRequired { detail: "payment-identifier must be an object" } }
+        let info = json_get(entry.1, "info") ?? json_object([])
+        if !info.is_null() && !info.is_object() { fail .InvalidPaymentRequired { detail: "payment-identifier.info must be an object" } }
+        let schema: Option<std.json.Value> = if json_get(entry.1, "schema") is .Some(s) && !s.is_null() { .Some(s) } else { .None }
+        result.payment_identifier = .Some(PaymentIdentifierExtension { required: optional_bool(info, "required")?, id: optional_str(info, "id")?, schema })
+    }
+    result
+}
+
+pub fn PaymentExtensions.to_json(e: PaymentExtensions) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if e.payment_identifier is .Some(p) {
+        let info: Vec<(str, std.json.Value)> = []
+        if p.required is .Some(r) { info.push(("required", json_bool(r))) }
+        if p.id is .Some(id) { info.push(("id", json_str(id))) }
+        let entry: Vec<(str, std.json.Value)> = [("info", json_object(info))]
+        if p.schema is .Some(s) { entry.push(("schema", s.clone())) }
+        fields.push((PAYMENT_IDENTIFIER_EXTENSION, json_object(entry)))
+    }
+    let other = e.other.clone()
+    other.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in other { fields.push(entry.clone()) }
+    json_object(fields)
+}
+
+/// A payment-identifier id: 16 to 128 characters of [A-Za-z0-9_-].
+pub fn check_payment_identifier_id(id: str) fails { Error } {
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { fail .PaymentIdentifierRequired { detail: "payment-identifier id may only contain A-Z, a-z, 0-9, '_' and '-'" } }
+    }
+    if id.len() < PAYMENT_IDENTIFIER_MIN_LEN || id.len() > PAYMENT_IDENTIFIER_MAX_LEN {
+        fail .PaymentIdentifierRequired { detail: "payment-identifier id must be $PAYMENT_IDENTIFIER_MIN_LEN-$PAYMENT_IDENTIFIER_MAX_LEN characters, got ${id.len()}" }
+    }
+}
+
+/// A fresh `pay_` id: 16 random bytes in lower-case hex (36 characters).
+pub fn generate_payment_identifier_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    "pay_${std.enc.hex_str(std.sys.Random.bytes(16)?)}"
+}
+
+/// What a server advertises for the extension: `info.required` and its JSON schema.
+pub fn payment_identifier_advertisement(required: bool) -> std.json.Value {
+    let schema = std.json.Value.parse("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"properties\":{\"required\":{\"type\":\"boolean\"},\"id\":{\"type\":\"string\",\"minLength\":16,\"maxLength\":128}},\"required\":[\"required\"]}") ?? std.json.Value.Null
+    json_object([("info", json_object([("required", json_bool(required))])), ("schema", schema)])
+}
+
+// --- Base64 JSON ---
+
+priv fn decode_header_json(header: str) -> std.json.Value fails { Error } {
+    if header.len() > MAX_PAYMENT_HEADER_BYTES { fail .InvalidPaymentRequired { detail: "header is ${header.len()} bytes, over $MAX_PAYMENT_HEADER_BYTES" } }
+    let bytes = std.enc.base64_decode_vec(header, std.enc.Base64.Standard) catch { _ => fail .InvalidPaymentRequired { detail: "the header is not base64" } }
+    std.json.Value.parse_bytes(bytes) catch { _ => fail .InvalidPaymentRequired { detail: "the header is not JSON" } }
+}
+
+pub fn encode_header_json(value: std.json.Value) -> str {
+    std.enc.base64_str(std.bytes.of_str(value.encode()), std.enc.Base64.Standard)
+}
+
+// --- PaymentPayload ---
+
+priv fn read_proof(value: std.json.Value) -> PaymentProof fails { Error } {
+    if json_get_str(value, "transaction") is .Some(transaction) { return .Transaction { transaction } }
+    if json_get_str(value, "signature") is .Some(signature) { return .Signature { signature } }
+    fail .InvalidPaymentRequired { detail: "payload carries neither a transaction nor a signature" }
+}
+
+/// Decodes a PAYMENT-SIGNATURE (or v1 X-PAYMENT) header into its envelope, as serde would:
+/// required fields present and typed, nothing else checked yet.
+pub fn PaymentSignatureEnvelope.decode(header: str) -> PaymentSignatureEnvelope fails { Error } {
+    let value = decode_header_json(header)?
+    if !value.is_object() { fail .InvalidPaymentRequired { detail: "the envelope is not an object" } }
+    let .Some(version_field) = json_get(value, "x402Version") else { fail .InvalidPaymentRequired { detail: "missing field `x402Version`" } }
+    let .Some(version) = json_as_u64(version_field) else { fail .InvalidPaymentRequired { detail: "x402Version must be an unsigned integer" } }
+    let .Some(payload) = json_get(value, "payload") else { fail .InvalidPaymentRequired { detail: "missing field `payload`" } }
+    let resource: Option<ResourceInfo> = if json_get(value, "resource") is .Some(r) && !r.is_null() {
+        let .Some(info) = ResourceInfo.from_json(r) else { fail .InvalidPaymentRequired { detail: "resource must name a url" } }
+        .Some(info)
+    } else { .None }
+    let extensions: Option<PaymentExtensions> = if json_get(value, "extensions") is .Some(e) && !e.is_null() { .Some(PaymentExtensions.from_json(e)?) } else { .None }
+    let accepted: Option<std.json.Value> = if json_get(value, "accepted") is .Some(a) && !a.is_null() { .Some(a) } else { .None }
+    PaymentSignatureEnvelope {
+        scheme: optional_str(value, "scheme")?
+        network: optional_str(value, "network")?
+        x402_version: version
+        accepted
+        resource
+        payload: read_proof(payload)?
+        extensions
+    }
+}
+
+pub fn PaymentSignatureEnvelope.to_json(e: PaymentSignatureEnvelope) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if e.scheme is .Some(s) { fields.push(("scheme", json_str(s))) }
+    if e.network is .Some(n) { fields.push(("network", json_str(n))) }
+    fields.push(("x402Version", std.json.Value.from_u64(e.x402_version)))
+    if e.accepted is .Some(a) { fields.push(("accepted", a.clone())) }
+    if e.resource is .Some(r) { fields.push(("resource", r.to_json())) }
+    let payload = match e.payload {
+        .Transaction { transaction } => json_object([("transaction", json_str(transaction))]),
+        .Signature { signature } => json_object([("signature", json_str(signature))]),
+    }
+    fields.push(("payload", payload))
+    if e.extensions is .Some(x) { fields.push(("extensions", x.to_json())) }
+    json_object(fields)
+}
+
+/// The base64 header value.
+pub fn PaymentSignatureEnvelope.encode(e: PaymentSignatureEnvelope) -> str { encode_header_json(e.to_json()) }
+
+/// The `payment-identifier` id a credential echoes.
+pub fn PaymentSignatureEnvelope.payment_identifier_id(e: PaymentSignatureEnvelope) -> Option<str> {
+    let .Some(x) = e.extensions else { return .None }
+    x.payment_identifier_id()
+}
+
+// --- PaymentRequired ---
+
+/// Reads a 402 envelope (the decoded PAYMENT-REQUIRED header or a 402 JSON body). At most
+/// `MAX_ACCEPTS` offers are read; an unreadable offer fails the whole envelope.
+pub fn PaymentRequiredEnvelope.from_json(value: std.json.Value) -> PaymentRequiredEnvelope fails { Error } {
+    if !value.is_object() { fail .InvalidPaymentRequired { detail: "the 402 body is not an object" } }
+    let .Some(version) = (if json_get(value, "x402Version") is .Some(v) { json_as_u64(v) } else { Option<u64>.None }) else {
+        fail .InvalidPaymentRequired { detail: "missing field `x402Version`" }
+    }
+    let resource: Option<ResourceInfo> = if json_get(value, "resource") is .Some(r) && !r.is_null() { ResourceInfo.from_json(r) } else { .None }
+    let accepts: Vec<PaymentRequirements> = []
+    if json_get(value, "accepts") is .Some(list) {
+        let .List { items } = list else { fail .InvalidPaymentRequired { detail: "accepts must be an array" } }
+        if items.len() > MAX_ACCEPTS { fail .InvalidPaymentRequired { detail: "more than $MAX_ACCEPTS offers" } }
+        for i in 0..items.len() {
+            let offer = PaymentRequirements.from_json(items.get(i)) catch { error => fail .InvalidPaymentRequired { detail: error.message() } }
+            accepts.push(PaymentRequirements { resource_info: resource.clone(), resource: if offer.resource.is_empty() && resource is .Some(r) { r.url.clone() } else { offer.resource.clone() }, description: if offer.description.is_none() && resource is .Some(r) { r.description.clone() } else { offer.description.clone() }, ..offer })
+        }
+    }
+    let extensions: Option<std.json.Value> = if json_get(value, "extensions") is .Some(x) && !x.is_null() { .Some(x) } else { .None }
+    PaymentRequiredEnvelope { x402_version: version, resource, accepts, error: json_get_str(value, "error"), extensions }
+}
+
+pub fn PaymentRequiredEnvelope.to_json(e: PaymentRequiredEnvelope) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("x402Version", std.json.Value.from_u64(e.x402_version))]
+    if e.resource is .Some(r) { fields.push(("resource", r.to_json())) }
+    let accepts: Vec<std.json.Value> = []
+    for offer in e.accepts { accepts.push(offer.to_accepted_value()) }
+    fields.push(("accepts", json_list(move accepts)))
+    if e.error is .Some(err) { fields.push(("error", json_str(err))) }
+    if e.extensions is .Some(x) { fields.push(("extensions", x.clone())) }
+    json_object(fields)
+}
+
+/// The base64 PAYMENT-REQUIRED header value.
+pub fn PaymentRequiredEnvelope.encode(e: PaymentRequiredEnvelope) -> str { encode_header_json(e.to_json()) }
+
+pub fn PaymentRequiredEnvelope.decode(header: str) -> PaymentRequiredEnvelope fails { Error } {
+    PaymentRequiredEnvelope.from_json(decode_header_json(header)?)?
+}
+
+/// The PAYMENT-RESPONSE settlement body.
+pub struct SettlementResponse {
+    pub success: bool
+    pub transaction: str
+    pub network: str
+    pub payer: str
+}
+
+pub fn SettlementResponse.encode(r: SettlementResponse) -> str {
+    encode_header_json(json_object([
+        ("success", json_bool(r.success)),
+        ("transaction", json_str(r.transaction)),
+        ("network", json_str(r.network)),
+        ("payer", json_str(r.payer)),
+    ]))
+}

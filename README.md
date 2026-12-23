@@ -15,7 +15,7 @@
 
 <p align="center">
   <b>Add a stablecoin paywall to any HTTP route.</b><br/>
-  In TypeScript, Rust, Go, Python, Ruby, PHP, Lua, Kotlin, or Swift.
+  In TypeScript, Rust, Go, Python, Ruby, PHP, Lua, Kotlin, Swift, or Blood.
 </p>
 
 ---
@@ -94,7 +94,7 @@ curl     -i http://127.0.0.1:4567/report   # → 402 Payment Required
 pay curl -i http://127.0.0.1:4567/report   # → 200 OK + receipt
 ```
 
-The same surface is available in nine languages — server-side, client-side, or both:
+The same surface is available in nine languages — server-side, client-side, or both. The Blood SDK is experimental and covers x402 `exact` only:
 
 | Language   | Server | Client |
 |------------|:------:|:------:|
@@ -107,6 +107,7 @@ The same surface is available in nine languages — server-side, client-side, or
 | [Lua](lua/)               |   ✅   |   —    |
 | [Kotlin](kotlin/)         |   —    |   ✅   |
 | [Swift](swift/)           |   —    |   ✅   |
+| [Blood](blood/)           |   ✅   |   ✅   |
 
 Each language directory has its own README with framework-specific snippets (Sinatra/Rails, Express, FastAPI, Axum, Gin, …).
 

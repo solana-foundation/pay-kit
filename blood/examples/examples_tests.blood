@@ -1,0 +1,43 @@
+/// The client example pays the server example's 402, against an in-memory chain.
+namespace examples
+
+priv const CLIENT_SEED: [u8; 32] = [7; 32]
+priv const FEE_PAYER_SEED: [u8; 32] = [9; 32]
+
+/// One six-decimal USDC devnet mint, every blockhash live, every sent transaction confirmed.
+priv layer FakeChain: paykit.core.Rpc {
+    fn latest_blockhash() -> paykit.core.LatestBlockhash fails { paykit.core.RpcError } {
+        paykit.core.LatestBlockhash { blockhash: paykit.core.Blockhash { bytes: [3; 32] }, last_valid_block_height: 100 }
+    }
+    fn account(key: paykit.core.Pubkey) -> Option<paykit.core.Account> fails { paykit.core.RpcError } {
+        if !key.is(paykit.core.USDC_DEVNET) { return .None }
+        let data: Vec<u8> = []
+        for i in 0..82u64 { data.push(if i == paykit.x402.MINT_DECIMALS_OFFSET { 6 } else { 0 }) }
+        .Some(paykit.core.Account { owner: paykit.core.Pubkey.of(paykit.core.TOKEN_PROGRAM), lamports: 1_000_000, data })
+    }
+    fn accounts(keys: Vec<paykit.core.Pubkey>) -> Vec<Option<paykit.core.Account>> fails { paykit.core.RpcError } {
+        let out: Vec<Option<paykit.core.Account>> = []
+        for _ in keys { out.push(.None) }
+        out
+    }
+    fn is_blockhash_valid(blockhash: paykit.core.Blockhash) -> bool fails { paykit.core.RpcError } { true }
+    fn send_transaction(wire_base64: str) -> paykit.core.Signature fails { paykit.core.RpcError } {
+        let tx = paykit.core.Transaction.decode_base64(wire_base64) catch { _ => fail .Malformed { detail: "bad wire" } }
+        tx.signatures[0]
+    }
+    fn signature_status(signature: paykit.core.Signature) -> paykit.core.SignatureStatus fails { paykit.core.RpcError } { .Confirmed }
+}
+
+test "the client example pays the server example's 402 once" {
+    provide { paykit.core.Ed25519, std.sys.Random.Live, FakeChain } {
+        let server = route("https://api.devnet.solana.com")?
+        let headers: Vec<(str, str)> = [("PAYMENT-REQUIRED", payment_required(server)?)]
+        let header = provide { paykit.core.Signer.Sodium(CLIENT_SEED) } { pay(headers, "{}")? }
+        assert header.is_some()
+        let .Some(paid) = header else { return }
+        provide { paykit.core.Signer.Sodium(FEE_PAYER_SEED), paykit.core.ReplayStore.Memory, std.sys.Clock.Fixed } {
+            assert !charge(server, paid)?.is_empty()
+            assert (try charge(server, paid)) is .Err(.SignatureConsumed)
+        }
+    }
+}

@@ -1,0 +1,314 @@
+/// The client side of x402 `exact`: pick an offer from a 402, build and sign the transfer it asks
+/// for, and wrap it in a PAYMENT-SIGNATURE. Mirrors the Rust kit's `client/exact/payment.rs`.
+///
+/// The client never funds anything but the payment itself: the offer must name a sponsor in
+/// `extra.feePayer`, which pays the fee and any marked ATA rent, and an offer whose sponsor is the
+/// client's own key cannot ask it to create ATAs.
+namespace paykit.x402
+
+/// Which offer a client takes from a 402.
+pub struct ChallengeSelection {
+    /// The network the client is configured for (slug or CAIP-2). Only offers on it are taken.
+    /// `.None` prefers mainnet, else the cheapest Solana offer.
+    pub network: Option<str> = .None
+    /// Currencies (symbols or mints) in priority order. `.None` takes the cheapest.
+    pub currencies: Option<Vec<str>> = .None
+}
+
+/// Builds the transaction an offer asks for and returns its proof. `max_version` is the highest
+/// message version the signer can sign (`.None`: every version this SDK builds).
+pub fn build_payment(r: PaymentRequirements, max_version: Option<paykit.core.TxVersion>) -> PaymentProof
+    needs { paykit.core.Signer, paykit.core.Rpc, std.sys.Random }
+    fails { Error }
+{
+    if !r.is_exact_scheme() { fail .InvalidPayloadType { detail: "refusing to sign a non-exact offer as an exact payment" } }
+    let legs: Option<Vec<PaymentLeg>> = if uses_split_terms(r) { .Some(payment_legs(r)?) } else { .None }
+    let amount = std.num.parse_u64(r.amount) catch { _ => fail .InvalidChallenge { detail: "Invalid amount: ${r.amount}" } }
+    let signer = paykit.core.Signer.public_key() catch { error => fail .Sign { error } }
+    let recipient = paykit.core.Pubkey.parse(r.recipient) catch { _ => fail .InvalidField { field: "recipient", text: r.recipient.clone() } }
+    // scheme_exact_svm.md requires `extra.feePayer` (RULINGS S1): without a sponsor nobody
+    // co-signs and broadcasts, so a self-paid transaction would never settle.
+    let .Some(fee_payer_text) = r.fee_payer_key else { fail .InvalidChallenge { detail: "x402 exact offer is missing the required extra.feePayer" } }
+    let fee_payer = paykit.core.Pubkey.parse(fee_payer_text) catch { _ => fail .InvalidField { field: "fee payer", text: fee_payer_text.clone() } }
+    if fee_payer == signer && legs is .Some(all) && creates_any_ata(all) {
+        fail Error.refused_with(.SplitsInvalid, "payer-funded ATA creation is not authorized")
+    }
+    let cluster = signing_cluster(r)?
+    let mint = try_resolve_stablecoin_mint(r.currency, .Some(cluster))?
+    let budget = paykit.core.ComputeBudget { unit_limit: BASE_COMPUTE_UNITS, unit_price_micro_lamports: DEFAULT_COMPUTE_UNIT_PRICE_MICROLAMPORTS, loaded_accounts_data_size_limit: X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT }
+    let instructions: Vec<paykit.core.Instruction> = []
+    if mint is .Some(mint_text) {
+        let mint_key = paykit.core.Pubkey.parse(mint_text) catch { _ => fail .InvalidField { field: "mint", text: mint_text.clone() } }
+        let (decimals, program) = mint_metadata(r, mint_key)?
+        if legs is .Some(all) {
+            let creations = append_split_creations(mut instructions, all, fee_payer, mint_key, program)
+            let limit = BASE_COMPUTE_UNITS.to_u64() + (all.len() - 1) * SPLIT_COMPUTE_UNITS.to_u64() + creations * ATA_COMPUTE_UNITS.to_u64()
+            budget.unit_limit = std.num.min(limit, MAX_COMPUTE_UNIT_LIMIT.to_u64()).to_u32()
+            for leg in all { instructions.push(transfer_checked(signer, leg.owner, mint_key, program, leg.amount, decimals)) }
+        } else {
+            instructions.push(transfer_checked(signer, recipient, mint_key, program, amount, decimals))
+        }
+    } else {
+        if legs.is_some() { fail Error.refused_with(.SplitsInvalid, "SPL assets required") }
+        instructions.push(system_transfer(signer, recipient, amount))
+    }
+    instructions.push(memo_instruction(r)?)
+    let blockhash = challenge_blockhash(r.recent_blockhash)?
+    let version = paykit.core.negotiate(r.transaction_versions, max_version) catch { error => fail .UnsupportedVersion { detail: error.detail } }
+    let tx = paykit.core.build_unsigned(version, fee_payer, instructions, blockhash, budget) catch { error => fail .BuildFailed { error } }
+    paykit.core.sign_slot(mut tx) catch {
+        paykit.core.TxError { kind, detail } => fail .BuildFailed { error: paykit.core.TxError.new(kind, detail) },
+        paykit.core.SignError { status } => fail .Sign { error: paykit.core.SignError { status } },
+    }
+    .Transaction { transaction: tx.to_base64() }
+}
+
+priv fn creates_any_ata(legs: Vec<PaymentLeg>) -> bool {
+    for leg in legs { if leg.ata_creation_required { return true } }
+    false
+}
+
+/// The canonical v2 PAYMENT-SIGNATURE value: `accepted` echoes the offer, `extensions` the
+/// server's with the client's fields filled in.
+pub fn build_payment_header(r: PaymentRequirements, extensions: Option<PaymentExtensions>, max_version: Option<paykit.core.TxVersion>) -> str
+    needs { paykit.core.Signer, paykit.core.Rpc, std.sys.Random }
+    fails { Error }
+{
+    let payload = build_payment(r, max_version)?
+    PaymentSignatureEnvelope { x402_version: X402_VERSION_V2, accepted: .Some(r.to_accepted_value()), resource: r.resource_info_or_default(), payload, extensions: extensions.clone() }.encode()
+}
+
+/// The legacy v1 X-PAYMENT value: scheme and a plain network slug, no `accepted`.
+pub fn build_payment_header_v1(r: PaymentRequirements, max_version: Option<paykit.core.TxVersion>) -> str
+    needs { paykit.core.Signer, paykit.core.Rpc, std.sys.Random }
+    fails { Error }
+{
+    let payload = build_payment(r, max_version)?
+    PaymentSignatureEnvelope { scheme: .Some(EXACT_SCHEME), network: .Some(v1_network(r)), x402_version: X402_VERSION_V1, payload }.encode()
+}
+
+/// The server's `extensions`, echoed (x402 v2 §5.1.2). When it requires a payment identifier,
+/// `application_id` is used if given, else a fresh `pay_` id; reuse the same id for every retry
+/// of one request. `.None` when nothing was advertised.
+pub fn echo_extensions(advertised: Option<std.json.Value>, application_id: Option<str>) -> Option<PaymentExtensions> needs { std.sys.Random } fails { Error } {
+    let .Some(value) = advertised else { return .None }
+    let echoed = PaymentExtensions.from_json(value)?
+    if !echoed.requires_payment_identifier() { return .Some(echoed) }
+    let id = if application_id is .Some(given) { given.clone() } else {
+        generate_payment_identifier_id() catch { _ => fail .InvalidChallenge { detail: "no randomness for a payment identifier" } }
+    }
+    .Some(echoed.with_payment_identifier_id(id))
+}
+
+/// The cluster the payment is signed for: a recognized Solana network, agreeing with any
+/// explicit cluster.
+priv fn signing_cluster(r: PaymentRequirements) -> str fails { Error } {
+    let .Some(cluster) = cluster_for_caip2_network(r.network) else { fail .InvalidChallenge { detail: "Unsupported x402 network: ${r.network}" } }
+    if r.cluster is .Some(named) && cluster_for_caip2_network(named) != .Some(cluster.clone()) {
+        fail .InvalidChallenge { detail: "x402 cluster `$named` does not match network ${r.network}" }
+    }
+    cluster
+}
+
+priv fn v1_network(r: PaymentRequirements) -> str {
+    let name = r.cluster.clone() ?? r.network.clone()
+    if name == "devnet" || name == "solana-devnet" || name == SOLANA_DEVNET { "solana-devnet" } else { SOLANA_NETWORK }
+}
+
+/// Decimals and token program: the offer's hints when it carries both, else the mint account,
+/// which is authoritative and must agree with any hint.
+priv fn mint_metadata(r: PaymentRequirements, mint: paykit.core.Pubkey) -> (u8, paykit.core.Pubkey) needs { paykit.core.Rpc } fails { Error } {
+    if r.decimals is .Some(decimals) && r.token_program is .Some(hint) {
+        let program = paykit.core.Pubkey.parse(hint) catch { _ => fail .InvalidChallenge { detail: "unsupported token program" } }
+        if !program.is(paykit.core.TOKEN_PROGRAM) && !program.is(paykit.core.TOKEN_2022_PROGRAM) { fail .InvalidChallenge { detail: "unsupported token program" } }
+        return (decimals, program)
+    }
+    let found = paykit.core.Rpc.account(mint) catch { error => fail .Rpc { error } }
+    let .Some(account) = found else { fail .InvalidChallenge { detail: "failed to fetch mint account ${mint.to_base58()}" } }
+    let owner = account.owner
+    if !owner.is(paykit.core.TOKEN_PROGRAM) && !owner.is(paykit.core.TOKEN_2022_PROGRAM) { fail .InvalidChallenge { detail: "${mint.to_base58()} is not an SPL token mint" } }
+    let .Some(decimals) = account.data.get_cloned(MINT_DECIMALS_OFFSET) else { fail .InvalidChallenge { detail: "${mint.to_base58()} is not an SPL token mint" } }
+    let disagree = (r.decimals is .Some(hint) && hint != decimals) || (r.token_program is .Some(hint) && hint != owner.to_base58())
+    if disagree { fail .InvalidChallenge { detail: "mint metadata hints disagree with the mint" } }
+    (decimals, owner)
+}
+
+/// The offer's `recentBlockhash` once the client's own RPC confirms it is live (a hash from
+/// another cluster would sign for that cluster); a missing or malformed hint is fetched instead,
+/// as the spec says. The Rust kit refuses a malformed hint; this follows the spec text.
+priv fn challenge_blockhash(hint: Option<str>) -> paykit.core.Blockhash needs { paykit.core.Rpc } fails { Error } {
+    let parsed: Option<paykit.core.Blockhash> = if hint is .Some(text) { (try paykit.core.Blockhash.parse(text)).ok() } else { .None }
+    let .Some(blockhash) = parsed else {
+        let latest = paykit.core.Rpc.latest_blockhash() catch { error => fail .Rpc { error } }
+        return latest.blockhash
+    }
+    let live = paykit.core.Rpc.is_blockhash_valid(blockhash) catch { error => fail .Rpc { error } }
+    if !live { fail .InvalidChallenge { detail: "challenge recentBlockhash ${blockhash.to_base58()} is not a live blockhash on the client's cluster" } }
+    blockhash
+}
+
+/// The one Memo every payment carries: the seller's `extra.memo`, else a random 16-byte nonce
+/// in hex, so otherwise identical payments stay distinct on-chain.
+priv fn memo_instruction(r: PaymentRequirements) -> paykit.core.Instruction needs { std.sys.Random } fails { Error } {
+    let data: Vec<u8> = if r.expected_memo() is .Some(memo) {
+        if memo.len() > MAX_MEMO_BYTES { fail .MemoTooLong { bytes: memo.len() } }
+        std.bytes.of_str(memo)
+    } else {
+        let nonce = std.sys.Random.bytes(MEMO_NONCE_BYTES) catch { _ => fail .InvalidChallenge { detail: "Failed to generate nonce" } }
+        std.bytes.of_str(std.enc.hex_str(nonce))
+    }
+    paykit.core.Instruction { program: paykit.core.Pubkey.of(paykit.core.MEMO_PROGRAM), accounts: [], data }
+}
+
+/// An idempotent ATA creation, funded by the sponsor, for every marked leg whose token account
+/// is not confirmed initialized. One bounded `getMultipleAccounts`; anything unconfirmed is
+/// created, as §5.4 requires. Returns how many were added.
+priv fn append_split_creations(mut instructions: Vec<paykit.core.Instruction>, legs: Vec<PaymentLeg>, payer: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey) -> u64 needs { paykit.core.Rpc } {
+    let marked: Vec<PaymentLeg> = []
+    for leg in legs { if leg.ata_creation_required { marked.push(leg) } }
+    if marked.is_empty() { return 0 }
+    assert marked.len() <= MAX_SPLITS + 1
+    let addresses: Vec<paykit.core.Pubkey> = []
+    for leg in marked { addresses.push(paykit.core.associated_token_address(leg.owner, mint, program)) }
+    let read = try paykit.core.Rpc.accounts(addresses)
+    let accounts: Vec<Option<paykit.core.Account>> = match move read {
+        .Ok(found) => if found.len() == marked.len() { move found } else { [] },
+        .Err(_) => [],
+    }
+    let count: u64 = 0
+    for i in 0..marked.len() {
+        let exists = if accounts.get_view(i) is .Some(entry) && entry is .Some(account) { initialized_token_account(account, marked[i].owner, mint, program) } else { false }
+        if !exists {
+            instructions.push(create_idempotent(payer, marked[i].owner, mint, program))
+            count += 1
+        }
+    }
+    count
+}
+
+/// Initialized (or frozen) token state for `owner` and `mint` under `program`. A prefunded System
+/// account is not an ATA.
+priv fn initialized_token_account(account: paykit.core.Account, owner: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey) -> bool {
+    if account.owner != program || account.data.len() < TOKEN_ACCOUNT_LEN { return false }
+    let data = account.data.view_of()
+    let state = data[TOKEN_ACCOUNT_STATE_OFFSET]
+    std.bytes.eq(data[0..32], mint.bytes) && std.bytes.eq(data[32..64], owner.bytes) && (state == TOKEN_ACCOUNT_INITIALIZED || state == TOKEN_ACCOUNT_FROZEN)
+}
+
+pub fn create_idempotent(payer: paykit.core.Pubkey, owner: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey) -> paykit.core.Instruction {
+    paykit.core.Instruction {
+        program: paykit.core.Pubkey.of(paykit.core.ASSOCIATED_TOKEN_PROGRAM)
+        accounts: [
+            paykit.core.AccountMeta.writable(payer, true),
+            paykit.core.AccountMeta.writable(paykit.core.associated_token_address(owner, mint, program), false),
+            paykit.core.AccountMeta.readonly(owner, false),
+            paykit.core.AccountMeta.readonly(mint, false),
+            paykit.core.AccountMeta.readonly(paykit.core.Pubkey.zero(), false),
+            paykit.core.AccountMeta.readonly(program, false),
+        ]
+        data: [CREATE_IDEMPOTENT_TAG]
+    }
+}
+
+/// TransferChecked from the authority's ATA to the owner's ATA.
+pub fn transfer_checked(authority: paykit.core.Pubkey, owner: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey, amount: u64, decimals: u8) -> paykit.core.Instruction {
+    let data = std.bytes.Bytes.with_capacity(TRANSFER_CHECKED_DATA_BYTES)
+    data.push_byte(TRANSFER_CHECKED_TAG)
+    data.push_u64_le(amount)
+    data.push_byte(decimals)
+    paykit.core.Instruction {
+        program
+        accounts: [
+            paykit.core.AccountMeta.writable(paykit.core.associated_token_address(authority, mint, program), false),
+            paykit.core.AccountMeta.readonly(mint, false),
+            paykit.core.AccountMeta.writable(paykit.core.associated_token_address(owner, mint, program), false),
+            paykit.core.AccountMeta.readonly(authority, true),
+        ]
+        data: std.bytes.Bytes.into_vec(move data)
+    }
+}
+
+/// A System Program transfer (native SOL offers).
+pub fn system_transfer(from: paykit.core.Pubkey, to: paykit.core.Pubkey, lamports: u64) -> paykit.core.Instruction {
+    let data = std.bytes.Bytes.with_capacity(12)
+    data.push_u32_le(2)
+    data.push_u64_le(lamports)
+    paykit.core.Instruction {
+        program: paykit.core.Pubkey.zero()
+        accounts: [paykit.core.AccountMeta.writable(from, true), paykit.core.AccountMeta.writable(to, false)]
+        data: std.bytes.Bytes.into_vec(move data)
+    }
+}
+
+// --- Picking an offer ---
+
+/// The 402's envelope: the PAYMENT-REQUIRED header (base64), else the legacy X-PAYMENT-REQUIRED
+/// header (one v1 offer as JSON), else the body. `headers` are (name, value) pairs.
+pub fn payment_required_envelope(headers: Vec<(str, str)>, body: Option<str>) -> Option<PaymentRequiredEnvelope> {
+    for header in headers {
+        if header_named(header.0, PAYMENT_REQUIRED_HEADER) && (try PaymentRequiredEnvelope.decode(header.1)) is .Ok(envelope) { return .Some(envelope) }
+    }
+    for header in headers {
+        if header_named(header.0, X402_V1_PAYMENT_REQUIRED_HEADER) && header.1.len() <= MAX_PAYMENT_REQUIRED_BYTES {
+            if (try std.json.Value.parse(header.1)) is .Ok(value) && (try PaymentRequirements.from_json(value)) is .Ok(offer) {
+                return .Some(PaymentRequiredEnvelope { x402_version: X402_VERSION_V1, accepts: [offer] })
+            }
+        }
+    }
+    let .Some(text) = body else { return .None }
+    if text.len() > MAX_PAYMENT_REQUIRED_BYTES { return .None }
+    let .Ok(value) = try std.json.Value.parse(text) else { return .None }
+    (try PaymentRequiredEnvelope.from_json(value)).ok()
+}
+
+priv fn header_named(name: str, want: str) -> bool { ascii_upper(name) == ascii_upper(want) }
+
+/// The offer to pay from a 402, per the client's preferences; `.None` when none fits.
+pub fn select_offer(headers: Vec<(str, str)>, body: Option<str>, selection: ChallengeSelection) -> Option<PaymentRequirements> {
+    let .Some(envelope) = payment_required_envelope(headers, body) else { return .None }
+    let preferred: str = if selection.network is .Some(n) { caip2_network_for_cluster(n) } else { SOLANA_MAINNET }
+    let solana: Vec<PaymentRequirements> = []
+    for offer in envelope.accepts { if cluster_for_caip2_network(offer.network).is_some() { solana.push(offer.clone()) } }
+    let on_network: Vec<PaymentRequirements> = []
+    for offer in solana {
+        let by_cluster = offer.cluster is .Some(c) && caip2_network_for_cluster(c) == preferred
+        if offer.network == preferred || (preferred == SOLANA_MAINNET && offer.network == SOLANA_NETWORK) || by_cluster { on_network.push(offer.clone()) }
+    }
+    if selection.currencies is .Some(wanted) {
+        for currency in wanted {
+            for offer in on_network {
+                // Symbols and mints are interchangeable; native SOL matches only by name.
+                let offered = resolve_stablecoin_mint(offer.currency, offer.cluster)
+                let accepted = resolve_stablecoin_mint(currency, offer.cluster)
+                if offered == accepted && (offered.is_some() || offer.currency == currency) { return .Some(offer.clone()) }
+            }
+        }
+        return .None
+    }
+    let cheapest = cheapest_offer(on_network)
+    if cheapest.is_some() || selection.network.is_some() { return cheapest }
+    cheapest_offer(solana)
+}
+
+priv fn cheapest_offer(offers: Vec<PaymentRequirements>) -> Option<PaymentRequirements> {
+    let best: Option<PaymentRequirements> = .None
+    let best_amount: u64 = std.u64.MAX
+    for offer in offers {
+        let amount = std.num.parse_u64(offer.amount) ?? std.u64.MAX
+        if best.is_none() || amount < best_amount {
+            best = .Some(offer.clone())
+            best_amount = amount
+        }
+    }
+    best
+}
+
+/// Reads one offer as a client: an offer without a network is refused, never signed for a
+/// guessed one, and a malformed `extra.transactionVersions` fails closed (§1.5).
+pub fn read_offer(value: std.json.Value) -> PaymentRequirements fails { Error } {
+    PaymentRequirements.from_json(value) catch {
+        RequirementsError.TransactionVersions { detail } => fail .UnsupportedVersion { detail: detail.clone() },
+        RequirementsError.NotObject => fail .InvalidChallenge { detail: "payment requirement must be an object" },
+        RequirementsError.MissingNetwork => fail .InvalidChallenge { detail: "payment requirement is missing network" },
+    }
+}

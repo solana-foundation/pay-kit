@@ -1,0 +1,26 @@
+/// Paying a 402: pick an offer, build and sign the transfer, return the `PAYMENT-SIGNATURE`
+/// header for the retry.
+namespace examples
+
+/// Picks a USDC offer on devnet from a 402 response and builds the header that pays it.
+/// `.None` when the 402 offers nothing this client takes.
+pub fn pay(headers: Vec<(str, str)>, body: str) -> Option<str>
+    needs { paykit.core.Signer, paykit.core.Rpc, std.sys.Random }
+    fails { paykit.x402.Error }
+{
+    let selection = paykit.x402.ChallengeSelection { network: .Some("devnet"), currencies: .Some(["USDC"]) }
+    let .Some(offer) = paykit.x402.select_offer(headers, .Some(body.clone()), selection) else { return .None }
+    .Some(paykit.x402.build_payment_header(offer, .None, .None)?)
+}
+
+/// The same, over a real RPC endpoint, signing with a local key: the 64 bytes of a Solana
+/// keypair file.
+pub fn pay_live(headers: Vec<(str, str)>, body: str, rpc_url: str, keypair: [u8]) -> Option<str>
+    needs { paykit.core.Ed25519, paykit.core.Network }
+    fails { paykit.x402.Error }
+{
+    let .Some(seed) = paykit.core.seed_of_keypair(keypair) else { fail .Config { detail: "a keypair is 64 bytes" } }
+    provide { http.ClientFetch(paykit.core.fetch_config(rpc_url)), paykit.core.Rpc.Http(rpc_url.clone()), paykit.core.Signer.Sodium(seed) } {
+        pay(headers, body)?
+    }
+}

@@ -1,0 +1,28 @@
+namespace paykit.core.base58
+
+test "known Solana addresses round trip" {
+    let system: [u8; 32] = [0; 32]
+    assert encode(system) == "11111111111111111111111111111111"
+    let token = decode_32("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")?
+    assert token[0] == 6 && token[31] == 169
+    assert encode(token) == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+}
+
+test "leading zeros and small values" {
+    assert encode([0, 0, 1]) == "112"
+    assert decode("112")? == [0, 0, 1]
+    assert encode([]) == ""
+    assert decode("")? == []
+}
+
+test "malformed input is refused, not trapped" {
+    assert (try decode("0OIl")) is .Err(.InvalidCharacter { at: 0 })
+    let long = ""
+    for _ in 0..(MAX_ENCODED_CHARS + 1) { long.push("z") }
+    assert (try decode(long)) is .Err(.TooLong { .. })
+    assert (try decode_32("2")) is .Err(.WrongLength { want: 32, got: 1 })
+    // 88 'z' characters overflow 64 bytes.
+    let big = ""
+    for _ in 0..MAX_ENCODED_CHARS { big.push("z") }
+    assert (try decode(big)) is .Err(.TooLong { .. })
+}

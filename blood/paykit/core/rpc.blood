@@ -1,0 +1,182 @@
+/// The Solana JSON-RPC calls this SDK makes, as a service: the client reads blockhashes, mints
+/// and token accounts; the server sends and confirms. `Rpc.Http` is the real one; tests provide
+/// their own with only the ops they need.
+namespace paykit.core
+
+/// The largest JSON-RPC response read: a page of accounts is far smaller.
+pub const MAX_RESPONSE_BYTES: u64 = 1_048_576
+/// Per-request time limits.
+pub const CONNECT_TIMEOUT_MS: u64 = 5_000
+pub const TOTAL_TIMEOUT_MS: u64 = 30_000
+/// The most accounts read in one `getMultipleAccounts` call (the RPC's own page limit).
+pub const MAX_ACCOUNTS_PER_CALL: u64 = 100
+/// The largest account data accepted (Solana's 10 MiB account limit).
+pub const MAX_ACCOUNT_DATA_BYTES: u64 = 10_485_760
+
+@derive(Eq, Show)
+pub enum RpcError {
+    /// The request did not complete: connection, timeout, HTTP status.
+    Transport { detail: str }
+    /// The node answered with a JSON-RPC error object.
+    Node { code: i64, message: str }
+    /// The answer was not the JSON-RPC shape this call expects.
+    Malformed { detail: str }
+}
+
+@derive(Eq, Show)
+pub struct Account {
+    pub owner: Pubkey
+    pub lamports: u64
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct LatestBlockhash {
+    pub blockhash: Blockhash
+    pub last_valid_block_height: u64
+}
+
+/// Where a sent transaction is.
+@derive(Eq, Show)
+pub enum SignatureStatus {
+    /// The node has not seen it (yet).
+    Unknown
+    /// Seen but below the confirmed commitment.
+    Processed
+    Confirmed
+    /// Landed and failed; the transaction moved nothing.
+    Failed { error: str }
+}
+
+pub service Rpc {
+    fn latest_blockhash() -> LatestBlockhash fails { RpcError };
+    fn account(key: Pubkey) -> Option<Account> fails { RpcError };
+    fn accounts(keys: Vec<Pubkey>) -> Vec<Option<Account>> fails { RpcError };
+    fn is_blockhash_valid(blockhash: Blockhash) -> bool fails { RpcError };
+    fn send_transaction(wire_base64: str) -> Signature fails { RpcError };
+    fn signature_status(signature: Signature) -> SignatureStatus fails { RpcError };
+}
+
+/// The network a program needs for `Rpc.Http`.
+pub bundle Network = {
+    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+    http.DnsLookup, std.sys.Clock.Live, std.tasks.PoolTasks,
+}
+
+/// Plain `http://` and private addresses only for a loopback RPC (a local validator or a test
+/// fixture); every other endpoint must be `https://`.
+pub fn fetch_config(url: str) -> http.ClientFetchConfig {
+    let local = is_loopback_url(url)
+    http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+}
+
+pub fn is_loopback_url(url: str) -> bool {
+    let skip: u64 = if url.starts_with("http://") { 7 } else if url.starts_with("https://") { 8 } else { 0 }
+    let rest: str = url[skip..].clone()
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        if rest == host || rest.starts_with("$host:") || rest.starts_with("$host/") { return true }
+    }
+    false
+}
+
+/// JSON-RPC over HTTP to `url`.
+pub layer Rpc.Http(move url: str): Rpc needs { http.Client } {
+    fn latest_blockhash() -> LatestBlockhash fails { RpcError } {
+        let result = call(url, "getLatestBlockhash", "[{\"commitment\":\"confirmed\"}]")?
+        parse_latest_blockhash(result)?
+    }
+    fn account(key: Pubkey) -> Option<Account> fails { RpcError } {
+        let params = "[\"${key.to_base58()}\",{\"encoding\":\"base64\",\"commitment\":\"confirmed\"}]"
+        let result = call(url, "getAccountInfo", params)?
+        let value = field(result, "value")?
+        parse_account(value)?
+    }
+    fn accounts(keys: Vec<Pubkey>) -> Vec<Option<Account>> fails { RpcError } {
+        if keys.len() > MAX_ACCOUNTS_PER_CALL { fail .Malformed { detail: "${keys.len()} accounts exceed the $MAX_ACCOUNTS_PER_CALL per call" } }
+        let names: Vec<str> = []
+        for key in keys { names.push("\"${key.to_base58()}\"") }
+        let params = "[[${std.text.join(names, ",")}],{\"encoding\":\"base64\",\"commitment\":\"confirmed\"}]"
+        let result = call(url, "getMultipleAccounts", params)?
+        parse_accounts(field(result, "value")?, keys.len())?
+    }
+    fn is_blockhash_valid(blockhash: Blockhash) -> bool fails { RpcError } {
+        let params = "[\"${blockhash.to_base58()}\",{\"commitment\":\"confirmed\"}]"
+        let result = call(url, "isBlockhashValid", params)?
+        field(result, "value")?.as_bool() ?? false
+    }
+    fn send_transaction(wire_base64: str) -> Signature fails { RpcError } {
+        let params = "[\"$wire_base64\",{\"encoding\":\"base64\",\"preflightCommitment\":\"confirmed\"}]"
+        let result = call(url, "sendTransaction", params)?
+        let text = result.as_str() ?? ""
+        let bytes = paykit.core.base58.decode(text) catch { _ => fail .Malformed { detail: "sendTransaction returned no signature" } }
+        if bytes.len() != 64 { fail .Malformed { detail: "sendTransaction returned no signature" } }
+        Signature.from_slice(bytes)
+    }
+    fn signature_status(signature: Signature) -> SignatureStatus fails { RpcError } {
+        let params = "[[\"${signature.to_base58()}\"],{\"searchTransactionHistory\":true}]"
+        let result = call(url, "getSignatureStatuses", params)?
+        let values = field(result, "value")?
+        let .Some(first) = values.at_view(0) else { fail .Malformed { detail: "getSignatureStatuses returned no entry" } }
+        parse_status(first)
+    }
+}
+
+priv fn call(url: str, method: str, params: str) -> std.json.Value needs { http.Client } fails { RpcError } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+    let timeout = http.ClientTimeout { connect_ms: CONNECT_TIMEOUT_MS, headers_ms: TOTAL_TIMEOUT_MS, total_ms: TOTAL_TIMEOUT_MS, idle_ms: TOTAL_TIMEOUT_MS }
+    let request = http.ClientRequest.post(url).with_json_body(body).with_timeout(timeout).with_max_response_bytes(MAX_RESPONSE_BYTES)
+    let response = http.Client.execute(request) catch { error => fail .Transport { detail: "$method: ${error.describe()}" } }
+    if !response.is_ok() { fail .Transport { detail: "$method: HTTP ${response.status}" } }
+    let reply = std.json.Value.parse_bytes(response.bytes()) catch { _ => fail .Malformed { detail: "$method: the reply is not JSON" } }
+    if reply.get_view("error") is .Some(error) {
+        let code: i64 = if error.get_view("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+        let message: str = if error.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+        fail .Node { code, message }
+    }
+    let .Some(result) = reply.get_view("result") else { fail .Malformed { detail: "$method: the reply has no result" } }
+    result.to_owned()
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value fails { RpcError } {
+    let .Some(found) = value.get_view(key) else { fail .Malformed { detail: "missing $key" } }
+    found.to_owned()
+}
+
+priv fn parse_latest_blockhash(result: std.json.Value) -> LatestBlockhash fails { RpcError } {
+    let value = field(result, "value")?
+    let text = field(value, "blockhash")?.as_str() ?? ""
+    let blockhash = Blockhash.parse(text) catch { _ => fail .Malformed { detail: "blockhash $text" } }
+    let height = field(value, "lastValidBlockHeight")?.as_u64() ?? 0
+    LatestBlockhash { blockhash, last_valid_block_height: height }
+}
+
+/// One account in `base64` encoding, or `.None` for JSON null.
+pub fn parse_account(value: std.json.Value) -> Option<Account> fails { RpcError } {
+    if value.is_null() { return .None }
+    let owner_text = field(value, "owner")?.as_str() ?? ""
+    let owner = Pubkey.parse(owner_text) catch { _ => fail .Malformed { detail: "account owner $owner_text" } }
+    let lamports = field(value, "lamports")?.as_u64() ?? 0
+    let data_field = field(value, "data")?
+    let .Some(encoded) = data_field.at_view(0) else { fail .Malformed { detail: "account data is not [data, encoding]" } }
+    let text = encoded.as_str() ?? ""
+    if text.len() > std.enc.base64_encoded_len(MAX_ACCOUNT_DATA_BYTES, std.enc.Base64.Standard) { fail .Malformed { detail: "account data over $MAX_ACCOUNT_DATA_BYTES bytes" } }
+    let data = std.enc.base64_decode_vec(text, std.enc.Base64.Standard) catch { _ => fail .Malformed { detail: "account data is not base64" } }
+    .Some(Account { owner, lamports, data })
+}
+
+priv fn parse_accounts(values: std.json.Value, expected: u64) -> Vec<Option<Account>> fails { RpcError } {
+    if values.len() != expected { fail .Malformed { detail: "getMultipleAccounts returned ${values.len()} of $expected accounts" } }
+    let out: Vec<Option<Account>> = []
+    for i in 0..expected {
+        let .Some(value) = values.at_view(i) else { fail .Malformed { detail: "missing account $i" } }
+        out.push(parse_account(value)?)
+    }
+    out
+}
+
+priv fn parse_status(value: std.json.Value) -> SignatureStatus {
+    if value.is_null() { return .Unknown }
+    if value.get_view("err") is .Some(error) && !error.is_null() { return .Failed { error: error.encode() } }
+    let level = if value.get_view("confirmationStatus") is .Some(s) { s.as_str() ?? "" } else { "" }
+    if level == "confirmed" || level == "finalized" { .Confirmed } else { .Processed }
+}

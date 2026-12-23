@@ -1,0 +1,370 @@
+/// The resource server and sponsor side of x402 `exact`: build the 402 for a route, verify a
+/// PAYMENT-SIGNATURE against that route before anything is signed, co-sign as fee payer and
+/// settle. Mirrors the Rust kit's `x402::server::exact::X402`.
+namespace paykit.x402
+
+/// One currency a server offers and accepts.
+@derive(Eq, Show)
+pub struct CurrencyConfig {
+    /// A mint address or a stablecoin symbol (advertised as its mint).
+    pub currency: str
+    pub decimals: u8
+    pub token_program: Option<str> = .None
+}
+
+/// How a route uses the `payment-identifier` extension.
+@derive(Copy, Eq, Show)
+pub enum PaymentIdentifierPolicy {
+    /// Not advertised; an id sent anyway is ignored.
+    NotAdvertised
+    /// Advertised with `required: false`; an id that is sent must be well formed.
+    Optional
+    /// Advertised with `required: true`; a payment without a valid id is refused (HTTP 400).
+    Required
+}
+
+pub struct ExactConfig {
+    pub recipient: str
+    /// Non-empty; `[0]` is the default currency.
+    pub currencies: Vec<CurrencyConfig>
+    /// A cluster slug or CAIP-2 id.
+    pub network: str
+    /// The RPC the server settles through; a loopback URL turns off the wrong-cluster check.
+    pub rpc_url: str
+    pub resource: str = ""
+    pub description: Option<str> = .None
+    pub max_age: Option<u64> = .None
+    /// The sponsor that co-signs as fee payer; every offer names it in `extra.feePayer`.
+    pub fee_payer_key: Option<str> = .None
+    pub payment_identifier: PaymentIdentifierPolicy = .NotAdvertised
+}
+
+/// A configured server. Build it once; every method is pure except `settle`.
+pub struct Exact {
+    pub config: ExactConfig
+    pub split_policy: SplitPolicy = SplitPolicy {}
+    /// The message versions accepted. Version 0 until the operator says otherwise.
+    pub accepted_versions: Vec<paykit.core.TxVersion> = [.V0]
+    /// The facilitator's `transactionVersions`, copied verbatim into every offer (§1.5).
+    pub advertised_versions: Option<Vec<paykit.core.TxVersion>> = .None
+}
+
+/// What one route charges: base units of the currency, and its payment terms.
+pub struct RouteTerms {
+    pub amount: str
+    /// `.None` is the server's default currency.
+    pub currency: Option<CurrencyConfig> = .None
+    pub memo: Option<str> = .None
+    /// `extra.splits`, as written in the offer.
+    pub splits: Option<std.json.Value> = .None
+    pub ata_creation_required: Option<bool> = .None
+    pub resource: Option<str> = .None
+    pub description: Option<str> = .None
+    pub max_age: Option<u64> = .None
+}
+
+/// A payment that passed every pre-broadcast check.
+pub enum VerifiedExactPayment {
+    Transaction { tx: paykit.core.Transaction }
+}
+
+pub fn Exact.new(move config: ExactConfig) -> Exact fails { Error } {
+    if config.recipient.is_empty() { fail .Config { detail: "recipient is required" } }
+    if config.currencies.is_empty() { fail .Config { detail: "at least one currency is required" } }
+    paykit.core.Pubkey.parse(config.recipient) catch { _ => fail .Config { detail: "Invalid recipient pubkey: ${config.recipient}" } }
+    if config.fee_payer_key is .Some(key) {
+        paykit.core.Pubkey.parse(key) catch { _ => fail .Config { detail: "Invalid fee payer: $key" } }
+    }
+    for currency in config.currencies { try_resolve_stablecoin_mint(currency.currency, .Some(config.network.clone()))? }
+    Exact { config }
+}
+
+/// The sponsor's split and ATA-rent commitments (its `/supported` advertisement).
+pub fn Exact.with_split_policy(server: Exact, policy: SplitPolicy) -> Exact fails { Error } {
+    policy.validate()?
+    Exact { split_policy: policy, ..server.clone() }
+}
+
+/// Accept exactly the facilitator's `transactionVersions` and advertise them unchanged (§1.5).
+pub fn Exact.with_transaction_versions(server: Exact, versions: Vec<paykit.core.TxVersion>) -> Exact fails { Error } {
+    if versions.is_empty() { fail .Config { detail: "transactionVersions must name at least one version" } }
+    let accepted: Vec<paykit.core.TxVersion> = []
+    for v in [paykit.core.TxVersion.V0, paykit.core.TxVersion.V1] { if versions.contains(v) { accepted.push(v) } }
+    Exact { accepted_versions: accepted, advertised_versions: .Some(versions.clone()), ..server.clone() }
+}
+
+priv fn Exact.cluster(server: Exact) -> str { server.config.network.clone() }
+
+/// The offer a route publishes, and the one its payments are verified against.
+pub fn Exact.requirements(server: Exact, terms: RouteTerms) -> PaymentRequirements fails { Error } {
+    let currency = terms.currency.clone() ?? server.config.currencies[0].clone()
+    let cluster = server.cluster()
+    let asset = try_resolve_stablecoin_mint(currency.currency, .Some(cluster.clone()))? ?? currency.currency.clone()
+    let token_program: Option<str> = if currency.token_program is .Some(p) { .Some(p.clone()) } else {
+        let default = default_token_program_for_currency(currency.currency, .Some(cluster.clone()))
+        if default == paykit.core.TOKEN_PROGRAM { .None } else { .Some(default) }
+    }
+    let extra: Vec<(str, std.json.Value)> = []
+    if terms.memo is .Some(memo) { extra.push(("memo", json_str(memo))) }
+    if terms.splits is .Some(splits) { extra.push(("splits", splits.clone())) }
+    if terms.ata_creation_required is .Some(flag) { extra.push(("ataCreationRequired", json_bool(flag))) }
+    let resource = terms.resource.clone() ?? server.config.resource.clone()
+    let description: Option<str> = if terms.description is .Some(d) { .Some(d.clone()) } else { server.config.description.clone() }
+    let requirements = PaymentRequirements {
+        network: caip2_network_for_cluster(cluster)
+        cluster: .Some(cluster.clone())
+        recipient: server.config.recipient.clone()
+        amount: terms.amount.clone()
+        currency: asset
+        decimals: .Some(currency.decimals)
+        token_program
+        resource: resource.clone()
+        description: description.clone()
+        max_age: if terms.max_age is .Some(m) { .Some(m) } else { server.config.max_age }
+        fee_payer: if server.config.fee_payer_key.is_some() { .Some(true) } else { .None }
+        fee_payer_key: server.config.fee_payer_key.clone()
+        transaction_versions: if server.advertised_versions is .Some(v) { .Some(v.clone()) } else { paykit.core.advertised(server.accepted_versions) }
+        extra: if extra.is_empty() { .None } else { .Some(json_object(extra)) }
+        resource_info: if resource.is_empty() { .None } else { .Some(ResourceInfo { url: resource, description }) }
+    }
+    if uses_split_terms(requirements) {
+        validate_split_policy(requirements, server.split_policy)?
+        if is_native_sol(requirements.currency) { fail Error.refused_with(.SplitsInvalid, "SPL asset required") }
+        if requirements.fee_payer_key.is_none() { fail Error.refused_with(.SplitAtaCreationNotAuthorized, "missing fee payer") }
+    }
+    requirements
+}
+
+/// The `extensions` a 402 carries, per the payment-identifier policy.
+pub fn Exact.advertised_extensions(server: Exact) -> Option<std.json.Value> {
+    match server.config.payment_identifier {
+        .NotAdvertised => .None,
+        .Optional => .Some(json_object([(PAYMENT_IDENTIFIER_EXTENSION, payment_identifier_advertisement(false))])),
+        .Required => .Some(json_object([(PAYMENT_IDENTIFIER_EXTENSION, payment_identifier_advertisement(true))])),
+    }
+}
+
+/// The 402 for a route: one offer, the route's resource, the advertised extensions.
+pub fn Exact.payment_required(server: Exact, terms: RouteTerms) -> PaymentRequiredEnvelope fails { Error } {
+    let offer = server.requirements(terms)?
+    PaymentRequiredEnvelope { x402_version: X402_VERSION_V2, resource: offer.resource_info_or_default(), accepts: [offer], extensions: server.advertised_extensions() }
+}
+
+/// Decodes a payment header and checks its version and network against the server.
+pub fn Exact.parse_payment_signature(server: Exact, header: str) -> PaymentSignatureEnvelope fails { Error } {
+    let envelope = PaymentSignatureEnvelope.decode(header)?
+    let expected = caip2_network_for_cluster(server.config.network)
+    if envelope.x402_version == X402_VERSION_V1 {
+        let scheme = envelope.scheme.clone() ?? ""
+        if scheme != EXACT_SCHEME { fail .InvalidPayloadType { detail: scheme } }
+        let network = envelope.network.clone() ?? ""
+        if caip2_network_for_cluster(network) != expected { fail .WrongNetwork { expected, got: network } }
+    } else if envelope.x402_version == X402_VERSION_V2 {
+        let .Some(accepted) = envelope.accepted else { fail .InvalidPaymentRequired { detail: "missing accepted" } }
+        let offered = PaymentRequirements.from_json(accepted) catch { error => fail requirements_failure(error) }
+        if offered.network != expected { fail .AcceptedNetworkMismatch { expected, got: offered.network.clone() } }
+    } else {
+        fail .UnsupportedX402Version { version: envelope.x402_version }
+    }
+    envelope
+}
+
+/// An offer echoed in a credential that does not read is a malformed payment, except a bad
+/// `transactionVersions`, which keeps its §1.5 reason.
+priv fn requirements_failure(error: RequirementsError) -> Error {
+    match error {
+        .TransactionVersions { detail } => .UnsupportedVersion { detail: detail.clone() },
+        other => .InvalidPaymentRequired { detail: other.message() },
+    }
+}
+
+/// Verifies a payment header against the route's own requirements (never the credential's
+/// `accepted`, which the payer controls). Nothing is signed or sent.
+pub fn Exact.verify(server: Exact, header: str, requirements: PaymentRequirements) -> VerifiedExactPayment needs { paykit.core.Verifier } fails { Error } {
+    let envelope = server.parse_payment_signature(header)?
+    server.verify_pinned_fields(requirements)?
+    if uses_split_terms(requirements) { validate_split_policy(requirements, server.split_policy)? }
+    server.check_payment_identifier(envelope)?
+    if envelope.accepted is .Some(accepted) { verify_accepted(accepted, requirements)? }
+    verify_resource_binding(envelope, requirements)?
+    let .Transaction { transaction } = envelope.payload else {
+        fail .InvalidPayloadType { detail: "signature proofs (client-broadcast payments) are not supported by this SDK" }
+    }
+    let tx = paykit.core.Transaction.decode_base64(transaction) catch { error => fail .InvalidTransactionPayload { error } }
+    paykit.core.check_envelope(tx, server.accepted_versions) catch { error => fail .InvalidTransactionPayload { error } }
+    if !paykit.core.is_loopback_url(server.config.rpc_url) { check_network_blockhash(server.config.network, tx.message.recent_blockhash.to_base58())? }
+    let managed = managed_signers(requirements)?
+    verify_exact_transaction(tx, requirements, managed, server.split_policy)?
+    // The client's signatures verify before the sponsor co-signs, claims or sends (RULINGS SIG1).
+    paykit.core.require_presigned(tx, managed.get_cloned(0)) catch { error => fail .InvalidTransactionPayload { error } }
+    .Transaction { tx }
+}
+
+/// Targeted field checks first, for actionable errors, then a structural comparison of the whole
+/// object, so drift on any field is caught.
+priv fn verify_accepted(accepted: std.json.Value, route: PaymentRequirements) fails { Error } {
+    let offered = PaymentRequirements.from_json(accepted) catch { error => fail requirements_failure(error) }
+    if offered.network != route.network { fail .AcceptedNetworkMismatch { expected: route.network.clone(), got: offered.network.clone() } }
+    if offered.amount != route.amount { fail .AcceptedAmountMismatch { expected: route.amount.clone(), got: offered.amount.clone() } }
+    if offered.recipient != route.recipient { fail .AcceptedRecipientMismatch }
+    if offered.currency != route.currency { fail .AcceptedCurrencyMismatch { expected: route.currency.clone(), got: offered.currency.clone() } }
+    let accepted_json = strip_blockhash_hints(offered.to_accepted_value())
+    let route_json = drop_hints_not_echoed(strip_blockhash_hints(route.to_accepted_value()), accepted_json)
+    if !json_equal(accepted_json, route_json) { fail .AcceptedStructuralMismatch }
+}
+
+/// `recentBlockhash` / `lastValidBlockHeight` are build hints, not payment terms.
+priv fn strip_blockhash_hints(value: std.json.Value) -> std.json.Value {
+    let out = json_without(value, "recentBlockhash")
+    if json_get(out, "extra") is .Some(extra) && extra.is_object() {
+        out = json_with(out, "extra", json_without(json_without(extra, "recentBlockhash"), "lastValidBlockHeight"))
+    }
+    out
+}
+
+/// Non-spec `extra` hints the server adds; a spec-shaped `accepted` may leave them out, and one it
+/// does echo must still equal the route's.
+priv fn drop_hints_not_echoed(route: std.json.Value, accepted: std.json.Value) -> std.json.Value {
+    let .Some(extra) = json_get(route, "extra") else { return route.clone() }
+    if !extra.is_object() { return route.clone() }
+    let echoed: std.json.Value = json_get(accepted, "extra") ?? std.json.Value.Null
+    let kept = extra
+    for key in ["decimals", "tokenProgram", "transactionVersions"] {
+        if json_get(echoed, key).is_none() { kept = json_without(kept, key) }
+    }
+    json_with(route, "extra", kept)
+}
+
+/// The route's requirements must match the server's own configuration.
+priv fn Exact.verify_pinned_fields(server: Exact, r: PaymentRequirements) fails { Error } {
+    let expected = caip2_network_for_cluster(server.config.network)
+    if r.network != expected { fail .Config { detail: "Requirements network ${r.network} does not match server-configured network $expected" } }
+    if r.recipient != server.config.recipient { fail .Config { detail: "Requirements recipient does not match server-configured recipient" } }
+    let accepted = false
+    for c in server.config.currencies {
+        if c.currency == r.currency || resolve_stablecoin_mint(c.currency, .Some(server.config.network.clone())) == .Some(r.currency.clone()) { accepted = true }
+    }
+    if !accepted { fail .Config { detail: "Requirements currency ${r.currency} is not in this server's accepted-currency list" } }
+    if server.config.currencies.len() == 1 && server.config.currencies[0].token_program is .Some(pinned) && r.token_program is .Some(asked) && pinned != asked {
+        fail .Config { detail: "Requirements token program does not match server-configured token program" }
+    }
+}
+
+priv fn Exact.check_payment_identifier(server: Exact, envelope: PaymentSignatureEnvelope) fails { Error } {
+    let id = envelope.payment_identifier_id()
+    match server.config.payment_identifier {
+        .NotAdvertised => return,
+        .Required => if id.is_none() { fail .PaymentIdentifierRequired { detail: "this route requires extensions[\"payment-identifier\"].info.id" } },
+        .Optional => {},
+    }
+    if id is .Some(value) { check_payment_identifier_id(value)? }
+}
+
+/// A v2 credential names its route through `resource`; a v1 credential has none, so a
+/// resource-bound route only takes it when the memo (signed) binds it.
+priv fn verify_resource_binding(envelope: PaymentSignatureEnvelope, r: PaymentRequirements) fails { Error } {
+    let .Some(expected) = r.resource_info_or_default() else { return }
+    if expected.url.is_empty() { return }
+    if envelope.x402_version != X402_VERSION_V2 {
+        if r.expected_memo() is .Some(memo) && !memo.is_empty() { return }
+        fail .ResourceMismatch { detail: "Resource binding missing: a v1 credential cannot name ${expected.url}, and the route sets no memo" }
+    }
+    let .Some(presented) = envelope.resource else { fail .ResourceMismatch { detail: "Resource binding missing: expected ${expected.url}" } }
+    if presented.url != expected.url { fail .ResourceMismatch { detail: "Resource mismatch: expected ${expected.url}, got ${presented.url}" } }
+}
+
+priv fn managed_signers(r: PaymentRequirements) -> Vec<paykit.core.Pubkey> fails { Error } {
+    let .Some(key) = r.fee_payer_key else { return [] }
+    let parsed = paykit.core.Pubkey.parse(key) catch { _ => fail .InvalidField { field: "fee payer", text: key.clone() } }
+    [parsed]
+}
+
+/// Surfpool stamps localnet blockhashes with this prefix; a server on any other network refuses
+/// them as signed for the wrong cluster.
+pub const SURFPOOL_BLOCKHASH_PREFIX: str = "SURFNETxSAFEHASH"
+
+pub fn check_network_blockhash(network: str, blockhash: str) fails { Error } {
+    if !blockhash.starts_with(SURFPOOL_BLOCKHASH_PREFIX) || network == "localnet" { return }
+    fail .WrongNetwork { expected: network.clone(), got: "localnet" }
+}
+
+/// A currency configured from its mint account: decimals read on-chain, never assumed.
+pub fn CurrencyConfig.from_chain(mint: str) -> CurrencyConfig needs { paykit.core.Rpc } fails { Error } {
+    let key = paykit.core.Pubkey.parse(mint) catch { _ => fail .Config { detail: "Invalid mint: $mint" } }
+    let found = paykit.core.Rpc.account(key) catch { error => fail .Rpc { error } }
+    let .Some(account) = found else { fail .Config { detail: "mint $mint does not exist" } }
+    if !account.owner.is(paykit.core.TOKEN_PROGRAM) && !account.owner.is(paykit.core.TOKEN_2022_PROGRAM) { fail .Config { detail: "$mint is not an SPL token mint" } }
+    let .Some(decimals) = account.data.get_cloned(MINT_DECIMALS_OFFSET) else { fail .Config { detail: "$mint is not an SPL token mint" } }
+    CurrencyConfig { currency: mint.clone(), decimals }
+}
+
+/// Reads a facilitator's `transactionVersions` (route configuration).
+pub fn read_transaction_versions(value: std.json.Value) -> Vec<paykit.core.TxVersion> fails { Error } {
+    parse_transaction_versions(value) catch { error => fail .Config { detail: error.message() } }
+}
+
+// Settlement: the sponsor co-signs the verified transaction, claims its signature so one payment
+// serves one request, sends it and waits for confirmation. Mirrors the Rust kit's
+// `X402::settle_exact` with a simpler broadcast: every wait is bounded by a named constant.
+
+/// How many times a sent transaction's status is read before settlement is reported pending.
+pub const MAX_CONFIRM_POLLS: u64 = 30
+/// The wait between two status reads.
+pub const CONFIRM_POLL_INTERVAL_MS: i64 = 1_000
+/// Settles a verified payment and returns its signature (base58). `Signer` must be the configured
+/// fee payer. Errors: `SignatureConsumed` (settled before), `SettlementFailed` (did not land; the
+/// payer may retry), `SettlementPending` (may still land; retry the same payment, do not pay again).
+pub fn Exact.settle(server: Exact, verified: VerifiedExactPayment) -> str
+    needs { paykit.core.Signer, paykit.core.Rpc, paykit.core.ReplayStore, std.sys.Clock }
+    fails { Error }
+{
+    let .Transaction { tx } = verified
+    let .Some(configured) = server.config.fee_payer_key else { fail .Config { detail: "fee_payer_key must be configured before exact settlement" } }
+    let sponsor = paykit.core.Signer.public_key() catch { error => fail .Sign { error } }
+    if sponsor.to_base58() != configured { fail .Config { detail: "the signer is not the configured fee payer $configured" } }
+    if tx.message.keys.get_cloned(0) != .Some(sponsor) { fail .Config { detail: "the transaction's fee payer is not the configured sponsor" } }
+    let signed = tx.clone()
+    paykit.core.sign_slot(mut signed) catch {
+        paykit.core.TxError { kind, detail } => fail .BuildFailed { error: paykit.core.TxError.new(kind, detail) },
+        paykit.core.SignError { status } => fail .Sign { error: paykit.core.SignError { status } },
+    }
+    let signature = signed.signatures[0]
+    let key = signature.to_base58()
+    match paykit.core.ReplayStore.claim_pending(key) {
+        .Consumed => fail .SignatureConsumed,
+        .Full => fail .SettlementFailed { detail: "the replay store is full" },
+        .Fresh | .ResumePending => {},
+    }
+    let sent = try paykit.core.Rpc.send_transaction(signed.to_base64())
+    // A node that refused the transaction in preflight never forwarded it; any other failure may
+    // have reached the network, so the status decides.
+    if sent is .Err(.Node { message, .. }) && status_of(signature) != .Confirmed {
+        paykit.core.ReplayStore.release_pending(key)
+        fail .SettlementFailed { detail: message.clone() }
+    }
+    await_confirmation(signature, key)?
+    key
+}
+
+priv fn status_of(signature: paykit.core.Signature) -> paykit.core.SignatureStatus needs { paykit.core.Rpc } {
+    (try paykit.core.Rpc.signature_status(signature)).ok() ?? .Unknown
+}
+
+priv fn await_confirmation(signature: paykit.core.Signature, key: str) needs { paykit.core.Rpc, paykit.core.ReplayStore, std.sys.Clock } fails { Error } {
+    for poll in 0..MAX_CONFIRM_POLLS {
+        match status_of(signature) {
+            .Confirmed => {
+                if paykit.core.ReplayStore.confirm(key) { return }
+                fail .SignatureConsumed
+            },
+            .Failed { error } => {
+                paykit.core.ReplayStore.release_pending(key)
+                fail .SettlementFailed { detail: "transaction failed on-chain: $error" }
+            },
+            .Unknown | .Processed => {
+                if poll + 1 < MAX_CONFIRM_POLLS { std.time.sleep(std.time.millis(CONFIRM_POLL_INTERVAL_MS)) }
+            },
+        }
+    }
+    fail .SettlementPending { detail: "transaction $key is not confirmed after $MAX_CONFIRM_POLLS checks; retry the same payment, do not pay again" }
+}

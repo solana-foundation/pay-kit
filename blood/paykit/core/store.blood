@@ -1,0 +1,56 @@
+/// Replay protection: the settled payment signatures a server remembers, so one payment serves
+/// one request. Mirrors the Rust kit's `core/store.rs` (`ConsumedSignatures`, `PendingClaim`).
+namespace paykit.core
+
+/// The most signatures a `ReplayStore.Memory` remembers. Past it, new payments are refused
+/// rather than forgetting a consumed one.
+pub const MAX_REPLAY_ENTRIES: u64 = 1_000_000
+
+/// What claiming a payment's signature found.
+@derive(Copy, Eq, Show)
+pub enum Claim {
+    /// Never seen: this server may send it.
+    Fresh
+    /// Claimed earlier with an unknown outcome: sending the same bytes again is safe.
+    ResumePending
+    /// Already settled: it served its request.
+    Consumed
+    /// The store cannot remember another signature.
+    Full
+}
+
+/// Settled payment signatures, shared by every replica that serves the same routes.
+pub service ReplayStore {
+    fn claim_pending(signature: str) -> Claim;
+    /// Marks a pending claim consumed; false when it already was.
+    fn confirm(signature: str) -> bool;
+    /// Forgets a pending claim whose transaction definitively did not land.
+    fn release_pending(signature: str);
+}
+
+/// One process's memory. Replicas need a shared store instead, or a payment settled on one can
+/// be presented on another.
+pub layer ReplayStore.Memory: ReplayStore {
+    let entries: std.sync.Shared<std.sync.Mutex<Map<str, bool>>> = std.sync.Shared.new_mutex<Map<str, bool>>(Map.new<str, bool>())
+
+    fn claim_pending(signature: str) -> Claim {
+        entries.with_mutex(|mut all: Map<str, bool>| -> Claim {
+            if all.get_cloned(signature) is .Some(consumed) { return if consumed { .Consumed } else { .ResumePending } }
+            if all.len() >= MAX_REPLAY_ENTRIES { return .Full }
+            all.insert(signature.clone(), false)
+            .Fresh
+        })
+    }
+    fn confirm(signature: str) -> bool {
+        entries.with_mutex(|mut all: Map<str, bool>| -> bool {
+            let was_consumed = all.get_cloned(signature) == .Some(true)
+            all.insert(signature.clone(), true)
+            !was_consumed
+        })
+    }
+    fn release_pending(signature: str) {
+        entries.with_mutex({ mut all: Map<str, bool> =>
+            if all.get_cloned(signature) == .Some(false) { let _ = all.remove(signature) }
+        })
+    }
+}

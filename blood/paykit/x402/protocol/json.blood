@@ -1,0 +1,174 @@
+/// JSON values the way the Rust kit's serde_json sees them: objects as unordered maps, a key
+/// read as its last occurrence, integers compared by value. x402 offers are echoed and compared as
+/// JSON, so these few helpers carry that meaning in one place.
+namespace paykit.x402
+
+/// Deeper JSON than this is refused while comparing or canonicalizing.
+pub const MAX_JSON_DEPTH: u64 = 64
+
+pub fn json_str(text: str) -> std.json.Value { std.json.Value.Str(text.clone()) }
+
+pub fn json_bool(value: bool) -> std.json.Value { std.json.Value.Bool(value) }
+
+pub fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let Vec { items: storage, .. } = move items
+    std.json.Value.List { items: storage }
+}
+
+/// The members of an object, last occurrence of each key only, in first-seen order.
+pub fn json_fields(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Object { keys, values } = value else { return out }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let replaced = false
+        for j in 0..out.len() {
+            if out[j].0 == key {
+                out.items.set(j, (key.clone(), values.get(i).clone()))
+                replaced = true
+            }
+        }
+        if !replaced { out.push((key.clone(), values.get(i).clone())) }
+    }
+    out
+}
+
+pub fn json_object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let builder = std.json.object()
+    for field in fields { builder.push(field.0, field.1) }
+    std.json.ObjectBuilder.finish(move builder)
+}
+
+/// `value[key]` (its last occurrence), or `.None` when absent or `value` is not an object.
+pub fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = value else { return .None }
+    let found: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        if keys.get(i) == key { found = .Some(values.get(i).clone()) }
+    }
+    found
+}
+
+/// `value` with `key` set to `field` (replacing every occurrence); `value` must be an object.
+pub fn json_with(value: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let fields = json_fields(value)
+    let out: Vec<(str, std.json.Value)> = []
+    let placed = false
+    for entry in fields {
+        if entry.0 == key {
+            out.push((key.clone(), field.clone()))
+            placed = true
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !placed { out.push((key.clone(), field.clone())) }
+    json_object(out)
+}
+
+pub fn json_without(value: std.json.Value, key: str) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for entry in json_fields(value) {
+        if entry.0 != key { out.push(entry.clone()) }
+    }
+    json_object(out)
+}
+
+/// The string at `key`, when it is a string.
+pub fn json_get_str(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = json_get(value, key) else { return .None }
+    found.as_str()
+}
+
+/// A JSON integer literal as u64: digits only, no sign, fraction or exponent.
+pub fn json_as_u64(value: std.json.Value) -> Option<u64> {
+    let .Number(number) = value else { return .None }
+    let text = number.text
+    if text.is_empty() { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// Two numbers are equal when both are the same integer, else when their text is the same.
+priv fn numbers_equal(a: std.json.Number, b: std.json.Number) -> bool {
+    let left = json_as_u64(std.json.Value.Number(a.clone()))
+    let right = json_as_u64(std.json.Value.Number(b.clone()))
+    if left is .Some(x) && right is .Some(y) { return x == y }
+    a.text == b.text
+}
+
+/// Structural equality: object member order does not matter.
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool { json_equal_at(a, b, 0) }
+
+priv fn json_equal_at(a: std.json.Value, b: std.json.Value, depth: u64) -> bool {
+    if depth > MAX_JSON_DEPTH { return false }
+    match a {
+        .Null => b.is_null(),
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Str(x) => b is .Str(y) && x == y,
+        .Number(x) => b is .Number(y) && numbers_equal(x, y),
+        .List { items } => {
+            let .List { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() {
+                if !json_equal_at(items.get(i), others.get(i), depth + 1) { return false }
+            }
+            true
+        },
+        .Object { .. } => {
+            if !b.is_object() { return false }
+            let left = json_fields(a)
+            let right = json_fields(b)
+            if left.len() != right.len() { return false }
+            for entry in left {
+                let .Some(other) = json_get(b, entry.0) else { return false }
+                if !json_equal_at(entry.1, other, depth + 1) { return false }
+            }
+            true
+        },
+    }
+}
+
+/// RFC 8785 (JCS) text: members sorted by key, no whitespace, numbers as written.
+pub fn json_canonical(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_canonical(mut out, value, 0)
+    out.to_str() ?? ""
+}
+
+priv fn push_canonical(mut out: std.bytes.Bytes, value: std.json.Value, depth: u64) {
+    if depth > MAX_JSON_DEPTH {
+        out.push_str("null")
+        return
+    }
+    match value {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Number(n) => out.push_str(n.text),
+        .Str(s) => std.json.push_str(mut out, s),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_canonical(mut out, items.get(i), depth + 1)
+            }
+            out.push_byte(']')
+        },
+        .Object { .. } => {
+            let fields = json_fields(value)
+            // Keys here are ASCII, where UTF-16 order (JCS) is byte order.
+            fields.sort_by { a, b => a.0.cmp(b.0) }
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, fields[i].0)
+                out.push_byte(':')
+                push_canonical(mut out, fields[i].1, depth + 1)
+            }
+            out.push_byte('}')
+        },
+    }
+}

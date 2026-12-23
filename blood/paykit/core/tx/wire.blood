@@ -1,0 +1,275 @@
+/// The wire codec: messages and transactions to bytes and back. Decoding is canonical, as the
+/// Rust kit's `decode_bytes`: the result must re-encode to exactly the input, so trailing bytes and
+/// non-canonical lengths are refused.
+namespace paykit.core
+
+// --- Encoding ---
+
+/// Solana's short-vec length (compact-u16).
+priv fn push_compact_u16(mut out: std.bytes.Bytes, n: u64) requires n < 65536 {
+    let value = n
+    loop (left: u64 = value) {
+        let low = (left & 0x7f).to_u8()
+        let rest = left >> 7
+        if rest == 0 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80)
+        continue(rest)
+    }
+}
+
+priv fn push_body(mut out: std.bytes.Bytes, message: Message) {
+    out.push_byte(message.header.required_signatures)
+    out.push_byte(message.header.readonly_signed)
+    out.push_byte(message.header.readonly_unsigned)
+    push_compact_u16(mut out, message.keys.len())
+    for key in message.keys { out.push_bytes(key.bytes) }
+    out.push_bytes(message.recent_blockhash.bytes)
+    push_compact_u16(mut out, message.instructions.len())
+    for ix in message.instructions {
+        out.push_byte(ix.program_index)
+        push_compact_u16(mut out, ix.accounts.len())
+        out.push_bytes(ix.accounts)
+        push_compact_u16(mut out, ix.data.len())
+        out.push_bytes(ix.data)
+    }
+}
+
+priv fn push_v1(mut out: std.bytes.Bytes, message: Message) {
+    out.push_byte(V1_PREFIX)
+    out.push_byte(message.header.required_signatures)
+    out.push_byte(message.header.readonly_signed)
+    out.push_byte(message.header.readonly_unsigned)
+    out.push_u32_le(message.config.mask())
+    out.push_bytes(message.recent_blockhash.bytes)
+    out.push_byte(message.instructions.len().to_u8())
+    out.push_byte(message.keys.len().to_u8())
+    for key in message.keys { out.push_bytes(key.bytes) }
+    if message.config.priority_fee_lamports is .Some(fee) { out.push_u64_le(fee) }
+    if message.config.compute_unit_limit is .Some(limit) { out.push_u32_le(limit) }
+    if message.config.loaded_accounts_data_size_limit is .Some(bytes) { out.push_u32_le(bytes) }
+    if message.config.heap_size is .Some(heap) { out.push_u32_le(heap) }
+    for ix in message.instructions {
+        out.push_byte(ix.program_index)
+        out.push_byte(ix.accounts.len().to_u8())
+        out.push_u16_le(ix.data.len().to_u16())
+    }
+    for ix in message.instructions {
+        out.push_bytes(ix.accounts)
+        out.push_bytes(ix.data)
+    }
+}
+
+/// The bytes every signature covers. A version-1 message cannot carry more than 255 keys or
+/// instructions, or 65535 data bytes per instruction; `check_limits` refuses those first.
+pub fn Message.serialize(message: Message) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(PACKET_DATA_BYTES)
+    match message.format {
+        .Legacy => push_body(mut out, message),
+        .V0 => {
+            out.push_byte(V0_PREFIX)
+            push_body(mut out, message)
+            push_compact_u16(mut out, message.lookup_tables.len())
+            for table in message.lookup_tables {
+                out.push_bytes(table.key.bytes)
+                push_compact_u16(mut out, table.writable.len())
+                out.push_bytes(table.writable)
+                push_compact_u16(mut out, table.readonly.len())
+                out.push_bytes(table.readonly)
+            }
+        },
+        .V1 => push_v1(mut out, message),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The wire bytes: signatures then the message, or for version 1 the message then exactly
+/// `required_signatures` signatures with no count.
+pub fn Transaction.serialize(tx: Transaction) -> Vec<u8> {
+    let message = tx.message.serialize()
+    let out = std.bytes.Bytes.with_capacity(message.len() + 1 + tx.signatures.len() * SIGNATURE_BYTES)
+    if tx.message.format == .V1 {
+        out.push_bytes(message)
+        for signature in tx.signatures { out.push_bytes(signature.bytes) }
+    } else {
+        push_compact_u16(mut out, tx.signatures.len())
+        for signature in tx.signatures { out.push_bytes(signature.bytes) }
+        out.push_bytes(message)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Transaction.to_base64(tx: Transaction) -> str {
+    std.enc.base64_str(tx.serialize(), std.enc.Base64.Standard)
+}
+
+// --- Decoding ---
+
+priv fn malformed(detail: str) -> TxError { TxError.new(.Malformed, "invalid transaction: $detail") }
+
+priv fn take(raw: [u8], mut at: u64, n: u64) -> [u8] from { raw } fails { TxError } {
+    if n > raw.len() || at > raw.len() - n { fail malformed("truncated input") }
+    let start = at
+    at += n
+    raw[start..start + n]
+}
+
+priv fn read_u8(raw: [u8], mut at: u64) -> u8 fails { TxError } { take(raw, mut at, 1)?[0] }
+
+priv fn read_le(raw: [u8], mut at: u64, width: u64) -> u64 fails { TxError } {
+    let bytes = take(raw, mut at, width)?
+    let value: u64 = 0
+    for i in 0..width { value = value | (bytes[i].to_u64() << (8 * i)) }
+    value
+}
+
+priv fn read_compact_u16(raw: [u8], mut at: u64) -> u64 fails { TxError } {
+    loop (shift: u64 = 0, value: u64 = 0) {
+        if shift > 14 { fail malformed("short-vec length longer than three bytes") }
+        let byte = read_u8(raw, mut at)?
+        let next = value | ((byte & 0x7f).to_u64() << shift)
+        if byte & 0x80 == 0 {
+            if next > 0xffff { fail malformed("short-vec length over 65535") }
+            break next
+        }
+        continue(shift + 7, next)
+    }
+}
+
+/// A length the remaining bytes cannot hold is refused before it sizes anything.
+priv fn read_count(raw: [u8], mut at: u64, item_bytes: u64) -> u64 fails { TxError } {
+    let count = read_compact_u16(raw, mut at)?
+    if count > (raw.len() - at) / item_bytes { fail malformed("length $count exceeds the remaining input") }
+    count
+}
+
+/// A short-vec length, then that many bytes.
+priv fn read_prefixed(raw: [u8], mut at: u64) -> Vec<u8> fails { TxError } {
+    let n = read_count(raw, mut at, 1)?
+    take(raw, mut at, n)?.to_vec()
+}
+
+priv fn read_key(raw: [u8], mut at: u64) -> [u8; 32] fails { TxError } {
+    let bytes = take(raw, mut at, KEY_BYTES)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..KEY_BYTES { out[i] = bytes[i] }
+    out
+}
+
+priv fn read_body(raw: [u8], mut at: u64, format: MessageFormat) -> Message fails { TxError } {
+    let header = MessageHeader { required_signatures: read_u8(raw, mut at)?, readonly_signed: read_u8(raw, mut at)?, readonly_unsigned: read_u8(raw, mut at)? }
+    let key_count = read_count(raw, mut at, KEY_BYTES)?
+    let keys: Vec<Pubkey> = []
+    for _ in 0..key_count { keys.push(Pubkey { bytes: read_key(raw, mut at)? }) }
+    let recent_blockhash = Blockhash { bytes: read_key(raw, mut at)? }
+    let ix_count = read_count(raw, mut at, 3)?
+    let instructions: Vec<CompiledInstruction> = []
+    for _ in 0..ix_count {
+        let program_index = read_u8(raw, mut at)?
+        let accounts = read_prefixed(raw, mut at)?
+        let data = read_prefixed(raw, mut at)?
+        instructions.push(CompiledInstruction { program_index, accounts, data })
+    }
+    Message { format, header, keys, recent_blockhash, instructions }
+}
+
+priv fn read_lookup_tables(raw: [u8], mut at: u64) -> Vec<LookupTable> fails { TxError } {
+    let count = read_count(raw, mut at, KEY_BYTES + 2)?
+    let tables: Vec<LookupTable> = []
+    for _ in 0..count {
+        let key = Pubkey { bytes: read_key(raw, mut at)? }
+        let writable = read_prefixed(raw, mut at)?
+        let readonly = read_prefixed(raw, mut at)?
+        tables.push(LookupTable { key, writable, readonly })
+    }
+    tables
+}
+
+/// Reads a legacy or version-0 transaction: signatures, then the message.
+priv fn read_signed_first(raw: [u8]) -> Transaction fails { TxError } {
+    let at: u64 = 0
+    let count = read_count(raw, mut at, SIGNATURE_BYTES)?
+    let signatures: Vec<Signature> = []
+    for _ in 0..count { signatures.push(Signature.from_slice(take(raw, mut at, SIGNATURE_BYTES)?)) }
+    let first = read_u8(raw, mut at)?
+    let message = if first & VERSION_PREFIX_BIT == 0 {
+        at -= 1
+        read_body(raw, mut at, .Legacy)?
+    } else {
+        if first != V0_PREFIX { fail malformed("unsupported message version prefix $first") }
+        let body = read_body(raw, mut at, .V0)?
+        Message { lookup_tables: read_lookup_tables(raw, mut at)?, ..body }
+    }
+    Transaction { signatures, message }
+}
+
+priv fn read_v1_config(raw: [u8], mut at: u64, mask: u32) -> TxConfig fails { TxError } {
+    let fee: Option<u64> = if mask & MASK_PRIORITY_FEE != 0 { .Some(read_le(raw, mut at, 8)?) } else { .None }
+    let limit: Option<u32> = if mask & MASK_COMPUTE_UNIT_LIMIT != 0 { .Some(read_le(raw, mut at, 4)?.to_u32()) } else { .None }
+    let loaded: Option<u32> = if mask & MASK_LOADED_ACCOUNTS != 0 { .Some(read_le(raw, mut at, 4)?.to_u32()) } else { .None }
+    let heap: Option<u32> = if mask & MASK_HEAP_SIZE != 0 { .Some(read_le(raw, mut at, 4)?.to_u32()) } else { .None }
+    TxConfig { priority_fee_lamports: fee, compute_unit_limit: limit, loaded_accounts_data_size_limit: loaded, heap_size: heap }
+}
+
+/// Reads a version-1 transaction: the message, then one signature per required signer.
+priv fn read_v1(raw: [u8]) -> Transaction fails { TxError } {
+    let at: u64 = 1
+    let header = MessageHeader { required_signatures: read_u8(raw, mut at)?, readonly_signed: read_u8(raw, mut at)?, readonly_unsigned: read_u8(raw, mut at)? }
+    let mask = read_le(raw, mut at, 4)?.to_u32()
+    let known = MASK_PRIORITY_FEE | MASK_COMPUTE_UNIT_LIMIT | MASK_LOADED_ACCOUNTS | MASK_HEAP_SIZE
+    let fee_bits = mask & MASK_PRIORITY_FEE
+    if mask & ~known != 0 || (fee_bits != 0 && fee_bits != MASK_PRIORITY_FEE) { fail malformed("invalid transaction config mask") }
+    let recent_blockhash = Blockhash { bytes: read_key(raw, mut at)? }
+    let ix_count = read_u8(raw, mut at)?.to_u64()
+    let key_count = read_u8(raw, mut at)?.to_u64()
+    let keys: Vec<Pubkey> = []
+    for _ in 0..key_count { keys.push(Pubkey { bytes: read_key(raw, mut at)? }) }
+    let config = read_v1_config(raw, mut at, mask)?
+    let heads: Vec<(u8, u64, u64)> = []
+    for _ in 0..ix_count { heads.push((read_u8(raw, mut at)?, read_u8(raw, mut at)?.to_u64(), read_le(raw, mut at, 2)?)) }
+    let instructions: Vec<CompiledInstruction> = []
+    for head in heads {
+        let accounts = take(raw, mut at, head.1)?.to_vec()
+        let data = take(raw, mut at, head.2)?.to_vec()
+        instructions.push(CompiledInstruction { program_index: head.0, accounts, data })
+    }
+    let count = header.required_signatures.to_u64()
+    if raw.len() - at != count * SIGNATURE_BYTES { fail malformed("version-1 signature section does not match its required signers") }
+    let signatures: Vec<Signature> = []
+    for _ in 0..count { signatures.push(Signature.from_slice(take(raw, mut at, SIGNATURE_BYTES)?)) }
+    let message = Message { format: .V1, header, keys, recent_blockhash, instructions, config }
+    Transaction { signatures, message }
+}
+
+/// The header's signer counts must fit the static keys, so `is_signer` and `is_writable` mean
+/// something on every decoded message.
+priv fn check_header(message: Message) fails { TxError } {
+    let signers = message.header.required_signatures.to_u64()
+    let keys = message.keys.len()
+    if signers > keys || message.header.readonly_signed.to_u64() > signers || message.header.readonly_unsigned.to_u64() > keys - signers {
+        fail malformed("signer counts exceed the account keys")
+    }
+}
+
+/// Decodes a legacy, version-0 or version-1 wire transaction in canonical encoding.
+pub fn Transaction.decode(raw: [u8]) -> Transaction fails { TxError } {
+    if raw.is_empty() { fail malformed("empty transaction") }
+    if raw.len() > MAX_WIRE_BYTES { fail malformed("${raw.len()} bytes exceeds the $MAX_WIRE_BYTES-byte maximum of any version") }
+    // Legacy and version-0 wires open with the signature count, always below 0x80.
+    let tx = if raw[0] == V1_PREFIX { read_v1(raw)? } else { read_signed_first(raw)? }
+    check_header(tx.message)?
+    if !std.bytes.eq(tx.serialize(), raw) { fail malformed("non-canonical encoding or trailing bytes") }
+    tx
+}
+
+/// Decodes standard base64, refusing text longer than the largest transaction before decoding.
+pub fn Transaction.decode_base64(text: str) -> Transaction fails { TxError } {
+    let limit = std.enc.base64_encoded_len(MAX_WIRE_BYTES, std.enc.Base64.Standard)
+    if text.len() > limit { fail TxError.new(.Malformed, "invalid base64 transaction: ${text.len()} characters exceeds $limit") }
+    let raw = std.enc.base64_decode_vec(text, std.enc.Base64.Standard) catch {
+        _ => fail TxError.new(.Malformed, "invalid base64 transaction"),
+    }
+    Transaction.decode(raw)?
+}

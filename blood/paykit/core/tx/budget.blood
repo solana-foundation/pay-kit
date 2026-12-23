@@ -1,0 +1,174 @@
+/// The compute budget: one value, two encodings. Version 0 carries it as two ComputeBudget
+/// instructions, version 1 in the message header. Mirrors `core/tx/budget.rs`.
+namespace paykit.core
+
+pub const SET_UNIT_LIMIT_TAG: u8 = 2
+pub const SET_UNIT_PRICE_TAG: u8 = 3
+pub const SET_LOADED_ACCOUNTS_DATA_SIZE_LIMIT_TAG: u8 = 4
+/// The runtime's ceiling on loaded account data (64 MiB).
+pub const MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES: u32 = 67_108_864
+priv const MICRO_LAMPORTS_PER_LAMPORT: u64 = 1_000_000
+priv const DEFAULT_UNITS_PER_INSTRUCTION: u64 = 200_000
+priv const MAX_DEFAULT_UNIT_LIMIT: u64 = 1_400_000
+
+@derive(Copy, Eq, Show)
+pub struct ComputeBudget {
+    pub unit_limit: u32
+    pub unit_price_micro_lamports: u64
+    pub loaded_accounts_data_size_limit: u32 = MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES
+}
+
+pub fn ComputeBudget.new(unit_limit: u32, unit_price_micro_lamports: u64) -> ComputeBudget {
+    ComputeBudget { unit_limit, unit_price_micro_lamports }
+}
+
+/// The runtime's implicit budget for a message with this many non-budget instructions.
+pub fn ComputeBudget.runtime_default(instructions: u64) -> ComputeBudget {
+    let limit = if instructions > MAX_DEFAULT_UNIT_LIMIT / DEFAULT_UNITS_PER_INSTRUCTION { MAX_DEFAULT_UNIT_LIMIT } else { DEFAULT_UNITS_PER_INSTRUCTION * instructions }
+    ComputeBudget.new(limit.to_u32(), 0)
+}
+
+/// ceil(unit_limit * unit_price / 10^6), saturated at u64::MAX.
+pub fn ComputeBudget.priority_fee_lamports(budget: ComputeBudget) -> u64 {
+    mul_div_ceil(budget.unit_limit.to_u64(), budget.unit_price_micro_lamports, MICRO_LAMPORTS_PER_LAMPORT)
+}
+
+pub fn ComputeBudget.instructions(budget: ComputeBudget) -> Vec<Instruction> {
+    [unit_limit_instruction(budget.unit_limit), unit_price_instruction(budget.unit_price_micro_lamports)]
+}
+
+pub fn ComputeBudget.v1_config(budget: ComputeBudget) -> TxConfig {
+    TxConfig {
+        priority_fee_lamports: .Some(budget.priority_fee_lamports())
+        compute_unit_limit: .Some(budget.unit_limit)
+        loaded_accounts_data_size_limit: .Some(budget.loaded_accounts_data_size_limit)
+    }
+}
+
+pub fn unit_limit_instruction(units: u32) -> Instruction {
+    let data = std.bytes.Bytes.with_capacity(5)
+    data.push_byte(SET_UNIT_LIMIT_TAG)
+    data.push_u32_le(units)
+    Instruction { program: Pubkey.of(COMPUTE_BUDGET_PROGRAM), accounts: [], data: std.bytes.Bytes.into_vec(move data) }
+}
+
+pub fn unit_price_instruction(micro_lamports: u64) -> Instruction {
+    let data = std.bytes.Bytes.with_capacity(9)
+    data.push_byte(SET_UNIT_PRICE_TAG)
+    data.push_u64_le(micro_lamports)
+    Instruction { program: Pubkey.of(COMPUTE_BUDGET_PROGRAM), accounts: [], data: std.bytes.Bytes.into_vec(move data) }
+}
+
+// --- 128-bit arithmetic: (a * b) / c without overflow ---
+
+/// a * b as (high, low) 64-bit halves, from 32-bit partial products.
+priv fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask: u64 = 0xffff_ffff
+    let a_lo = a & mask
+    let a_hi = a >> 32
+    let b_lo = b & mask
+    let b_hi = b >> 32
+    let lo_lo = a_lo * b_lo
+    let hi_lo = a_hi * b_lo
+    let lo_hi = a_lo * b_hi
+    let hi_hi = a_hi * b_hi
+    let middle = (lo_lo >> 32) + (hi_lo & mask) + (lo_hi & mask)
+    let low = (middle << 32) | (lo_lo & mask)
+    let high = hi_hi + (hi_lo >> 32) + (lo_hi >> 32) + (middle >> 32)
+    (high, low)
+}
+
+/// ceil(a * b / c), saturated at u64::MAX. Long division, one bit per step: 128 steps at most.
+pub fn mul_div_ceil(a: u64, b: u64, c: u64) -> u64 requires c > 0 {
+    let (high, low) = mul_wide(a, b)
+    if high >= c { return std.u64.MAX }
+    let quotient: u64 = 0
+    let remainder = high
+    for step in 0..64u64 {
+        let bit = (low >> (63 - step)) & 1
+        // remainder < c <= u64::MAX, so 2 * remainder + bit fits in 65 bits: track the carry.
+        let carry = remainder >> 63
+        remainder = (remainder << 1) | bit
+        quotient = quotient << 1
+        if carry == 1 || remainder >= c {
+            remainder = remainder.wrapping_sub(c)
+            quotient = quotient | 1
+        }
+    }
+    if remainder == 0 { quotient } else if quotient == std.u64.MAX { quotient } else { quotient + 1 }
+}
+
+/// Whether `left_a * left_b <= right_a * right_b`, exactly (the §1.5 version-1 fee check).
+pub fn mul_le(left_a: u64, left_b: u64, right_a: u64, right_b: u64) -> bool {
+    let (lh, ll) = mul_wide(left_a, left_b)
+    let (rh, rl) = mul_wide(right_a, right_b)
+    lh < rh || (lh == rh && ll <= rl)
+}
+
+// --- What a message declares ---
+
+/// The budget a message declares: the version-1 header, or the ComputeBudget instructions of a
+/// legacy or version-0 message.
+@derive(Eq, Show)
+pub struct DeclaredBudget {
+    pub unit_limit: Option<u32> = .None
+    pub unit_price_micro_lamports: Option<u64> = .None
+    pub loaded_accounts_data_size_limit: Option<u32> = .None
+    pub instruction_indexes: Vec<u64> = []
+}
+
+priv fn budget_error(detail: str) -> TxError { TxError.new(.Budget, detail) }
+
+priv fn read_u32_le(data: [u8]) -> u32 requires data.len() >= 5 {
+    data[1].to_u32() | (data[2].to_u32() << 8) | (data[3].to_u32() << 16) | (data[4].to_u32() << 24)
+}
+
+priv fn read_u64_le_at1(data: [u8]) -> u64 requires data.len() >= 9 {
+    let value: u64 = 0
+    for i in 0..8u64 { value = value | (data[i + 1].to_u64() << (8 * i)) }
+    value
+}
+
+priv fn add_budget_op(mut budget: DeclaredBudget, data: [u8]) fails { TxError } {
+    let tag: u8 = if data.is_empty() { 0 } else { data[0] }
+    if tag == SET_UNIT_LIMIT_TAG && data.len() == 5 {
+        if budget.unit_limit.is_some() { fail budget_error("duplicate SetComputeUnitLimit instruction") }
+        budget.unit_limit = .Some(read_u32_le(data))
+    } else if tag == SET_UNIT_PRICE_TAG && data.len() == 9 {
+        if budget.unit_price_micro_lamports.is_some() { fail budget_error("duplicate SetComputeUnitPrice instruction") }
+        budget.unit_price_micro_lamports = .Some(read_u64_le_at1(data))
+    } else if tag == SET_LOADED_ACCOUNTS_DATA_SIZE_LIMIT_TAG && data.len() == 5 {
+        if budget.loaded_accounts_data_size_limit.is_some() { fail budget_error("duplicate SetLoadedAccountsDataSizeLimit instruction") }
+        budget.loaded_accounts_data_size_limit = .Some(read_u32_le(data))
+    } else {
+        fail budget_error("unsupported ComputeBudget instruction")
+    }
+}
+
+pub fn Message.has_compute_budget_instruction(message: Message) -> bool {
+    let program = Pubkey.of(COMPUTE_BUDGET_PROGRAM)
+    for ix in message.instructions {
+        if message.program_of(ix) == .Some(program) { return true }
+    }
+    false
+}
+
+pub fn DeclaredBudget.of(message: Message) -> DeclaredBudget fails { TxError } {
+    if message.format == .V1 {
+        if message.has_compute_budget_instruction() { fail budget_error("version 1 transactions must not contain ComputeBudget instructions") }
+        let .Some(limit) = message.config.compute_unit_limit else { fail budget_error("version 1 transaction config must set computeUnitLimit") }
+        let price: Option<u64> = if message.config.priority_fee_lamports is .Some(fee) {
+            .Some(if limit == 0 { std.u64.MAX } else { mul_div_ceil(fee, MICRO_LAMPORTS_PER_LAMPORT, limit.to_u64()) })
+        } else { .None }
+        return DeclaredBudget { unit_limit: .Some(limit), unit_price_micro_lamports: price, loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit }
+    }
+    let program = Pubkey.of(COMPUTE_BUDGET_PROGRAM)
+    let budget = DeclaredBudget {}
+    for index in 0..message.instructions.len() {
+        let ix = message.instructions[index]
+        if message.program_of(ix) != .Some(program) { continue }
+        add_budget_op(mut budget, ix.data)?
+        budget.instruction_indexes.push(index)
+    }
+    budget
+}

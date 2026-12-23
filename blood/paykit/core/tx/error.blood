@@ -1,0 +1,31 @@
+namespace paykit.core
+
+/// Why a transaction was refused by the codec or the envelope policy. The kind says which rule;
+/// the detail is the Rust kit's wording so logs read the same across SDKs.
+@derive(Copy, Eq, Show)
+pub enum TxErrorKind {
+    /// Not a canonical legacy, version-0 or version-1 wire transaction.
+    Malformed
+    /// A message version outside the accepted set, or no version both sides can use.
+    UnsupportedVersion
+    /// Over the version's size, account, instruction or signature limit.
+    OverLimit
+    /// Address lookup tables, which hide accounts from verification.
+    LookupTables
+    /// A ComputeBudget instruction or header budget the policy does not admit.
+    Budget
+    /// A required signature missing, invalid, or a sponsor slot already filled.
+    Signature
+    /// Instructions that cannot be compiled into one message.
+    Compile
+}
+
+@derive(Eq, Show)
+pub struct TxError {
+    pub kind: TxErrorKind
+    pub detail: str
+}
+
+pub fn TxError.new(kind: TxErrorKind, detail: str) -> TxError {
+    TxError { kind, detail: detail.clone() }
+}

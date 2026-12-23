@@ -1,0 +1,46 @@
+name: Set up Blood
+description: >-
+  Install the pinned Blood toolchain (pre-alpha, no compatibility promise),
+  libsodium (the Blood SDK's Ed25519 backend) and Clang, and put `blood` on
+  PATH. The installer comes from the release tag, checked by hash; it
+  verifies the release archive against the release's SHA256SUMS.txt.
+
+inputs:
+  version:
+    description: Blood release to install.
+    required: false
+    default: "0.0.20"
+  installer-sha256:
+    description: SHA-256 of tools/install/install.sh at the release tag.
+    required: false
+    default: 2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
+
+runs:
+  using: composite
+  steps:
+    - name: Install libsodium and Clang
+      shell: bash
+      run: |
+        # The hosted runner's unrelated Chrome apt index can briefly serve a
+        # stale hash and block installation of Ubuntu packages.
+        sudo rm -f /etc/apt/sources.list.d/google-chrome.list
+        sudo apt-get update
+        sudo apt-get install -y libsodium-dev clang
+        clang --version
+    - name: Install the Blood toolchain
+      shell: bash
+      env:
+        BLOOD_VERSION: ${{ inputs.version }}
+        INSTALLER_SHA256: ${{ inputs.installer-sha256 }}
+      run: |
+        curl -fsSL --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/blood-install.sh" \
+          "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+        echo "${INSTALLER_SHA256}  $RUNNER_TEMP/blood-install.sh" | sha256sum -c -
+        sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+    - name: Fetch the Blood SDK's dependencies
+      shell: bash
+      working-directory: blood
+      run: |
+        "$HOME/.blood/bin/blood" pkg fetch

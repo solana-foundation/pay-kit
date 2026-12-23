@@ -1,0 +1,132 @@
+/// Client build, server verify and settle against an in-memory chain: positive controls first,
+/// then the refusals that differ from them in one term.
+namespace paykit.x402
+
+priv const MINT: str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+priv const PAY_TO: str = "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
+priv const CLIENT_SEED: [u8; 32] = [7; 32]
+priv const SPONSOR_SEED: [u8; 32] = [9; 32]
+priv const SPONSOR: str = "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf"
+
+/// A chain with one six-decimal Token mint, every blockhash live, and every sent transaction
+/// confirmed at once.
+priv layer FakeChain: paykit.core.Rpc {
+    fn latest_blockhash() -> paykit.core.LatestBlockhash fails { paykit.core.RpcError } {
+        paykit.core.LatestBlockhash { blockhash: paykit.core.Blockhash { bytes: [3; 32] }, last_valid_block_height: 100 }
+    }
+    fn account(key: paykit.core.Pubkey) -> Option<paykit.core.Account> fails { paykit.core.RpcError } {
+        if !key.is(MINT) { return .None }
+        let data: Vec<u8> = []
+        for i in 0..82u64 { data.push(if i == MINT_DECIMALS_OFFSET { 6 } else { 0 }) }
+        .Some(paykit.core.Account { owner: paykit.core.Pubkey.of(paykit.core.TOKEN_PROGRAM), lamports: 1_000_000, data })
+    }
+    fn accounts(keys: Vec<paykit.core.Pubkey>) -> Vec<Option<paykit.core.Account>> fails { paykit.core.RpcError } {
+        let out: Vec<Option<paykit.core.Account>> = []
+        for _ in keys { out.push(.None) }
+        out
+    }
+    fn is_blockhash_valid(blockhash: paykit.core.Blockhash) -> bool fails { paykit.core.RpcError } { true }
+    fn send_transaction(wire_base64: str) -> paykit.core.Signature fails { paykit.core.RpcError } {
+        let tx = paykit.core.Transaction.decode_base64(wire_base64) catch { _ => fail .Malformed { detail: "bad wire" } }
+        tx.signatures[0]
+    }
+    fn signature_status(signature: paykit.core.Signature) -> paykit.core.SignatureStatus fails { paykit.core.RpcError } { .Confirmed }
+}
+
+priv fn offer(extra: str) -> PaymentRequirements fails { Error, std.json.Bad } {
+    let text = "{\"scheme\":\"exact\",\"network\":\"$SOLANA_DEVNET\",\"amount\":\"1000\",\"asset\":\"$MINT\",\"payTo\":\"$PAY_TO\",\"maxTimeoutSeconds\":300,\"extra\":$extra}"
+    read_offer(std.json.Value.parse(text)?)?
+}
+
+priv fn server() -> Exact fails { Error } {
+    Exact.new(ExactConfig {
+        recipient: PAY_TO
+        currencies: [CurrencyConfig { currency: MINT, decimals: 6 }]
+        network: "devnet"
+        rpc_url: "http://127.0.0.1:8899"
+        fee_payer_key: .Some(SPONSOR)
+    })?
+}
+
+priv fn client_header(r: PaymentRequirements) -> str needs { paykit.core.Ed25519, std.sys.Random } fails { Error } {
+    provide { FakeChain, paykit.core.Signer.Sodium(CLIENT_SEED) } {
+        build_payment_header(r, .None, .None)?
+    }
+}
+
+test "a client build verifies on the server, then settles exactly once" {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
+        let r = offer("{\"feePayer\":\"$SPONSOR\"}")?
+        let header = client_header(r)?
+        let route = server()?.requirements(RouteTerms { amount: "1000" })?
+        let verified = server()?.verify(header, route)?
+        let .Transaction { tx } = verified
+        assert tx.message.keys[0].is(SPONSOR)
+        assert tx.message.format == .V0 && tx.message.instructions.len() == 4
+        provide { FakeChain, paykit.core.Signer.Sodium(SPONSOR_SEED), paykit.core.ReplayStore.Memory, std.sys.Clock.Fixed } {
+            let first = server()?.settle(verified)?
+            assert !first.is_empty()
+            let again = server()?.verify(header, route)?
+            assert (try server()?.settle(again)) is .Err(.SignatureConsumed)
+        }
+    }
+}
+
+test "the server refuses a credential for another amount, recipient or version" {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
+        let header = client_header(offer("{\"feePayer\":\"$SPONSOR\"}")?)?
+        let pricier = server()?.requirements(RouteTerms { amount: "2000" })?
+        assert (try server()?.verify(header, pricier)) is .Err(.AcceptedAmountMismatch { .. })
+        let v1_only = server()?.with_transaction_versions([.V1])?
+        let route = v1_only.requirements(RouteTerms { amount: "1000" })?
+        // The credential echoes an offer without transactionVersions, the route's has [1]: the
+        // accepted object still matches once non-spec hints are dropped, and the version refuses.
+        assert (try v1_only.verify(header, route)) is .Err(.InvalidTransactionPayload { error }) && error.kind == .UnsupportedVersion
+        let memo_route = server()?.requirements(RouteTerms { amount: "1000", memo: .Some("invoice-1") })?
+        assert (try server()?.verify(header, memo_route)) is .Err(.AcceptedStructuralMismatch)
+    }
+}
+
+test "a version-1 offer is built in the header budget and verifies" {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
+        let header = client_header(offer("{\"feePayer\":\"$SPONSOR\",\"transactionVersions\":[0,1]}")?)?
+        let route = server()?.with_transaction_versions([.V0, .V1])?
+        let verified = route.verify(header, route.requirements(RouteTerms { amount: "1000" })?)?
+        let .Transaction { tx } = verified
+        assert tx.message.format == .V1
+        assert tx.message.config.compute_unit_limit == .Some(BASE_COMPUTE_UNITS)
+        assert tx.message.config.loaded_accounts_data_size_limit == .Some(X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT)
+    }
+}
+
+test "the client refuses offers it must not sign" {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
+        assert (try client_header(offer("{}")?)) is .Err(.InvalidChallenge { .. })
+        let own = "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB"
+        let funded = offer("{\"feePayer\":\"$own\",\"ataCreationRequired\":true}")?
+        assert (try client_header(funded)) is .Err(.Refused { reason: .SplitsInvalid, .. })
+        assert (try client_header(offer("{\"feePayer\":\"$SPONSOR\",\"transactionVersions\":[1]}")?)) is .Ok(_)
+        assert (try read_offer(std.json.Value.parse("{\"payTo\":\"$PAY_TO\"}")?)) is .Err(.InvalidChallenge { .. })
+        assert (try read_offer(std.json.Value.parse("{\"network\":\"devnet\",\"extra\":{\"transactionVersions\":[\"1\"]}}")?)) is .Err(.UnsupportedVersion { .. })
+    }
+}
+
+test "split terms are validated before anything is built" {
+    let r = offer("{\"feePayer\":\"$SPONSOR\",\"splits\":[{\"payTo\":\"Stake11111111111111111111111111111111111111\",\"amount\":\"250\"}]}")?
+    let legs = payment_legs(r)?
+    assert legs.len() == 2 && legs[0].amount == 750 && legs[1].amount == 250
+    let excess = offer("{\"feePayer\":\"$SPONSOR\",\"splits\":[{\"payTo\":\"Stake11111111111111111111111111111111111111\",\"amount\":\"1000\"}]}")?
+    assert (try payment_legs(excess)) is .Err(.Refused { reason: .SplitRemainderNotPositive, .. })
+    let leading_zero = offer("{\"feePayer\":\"$SPONSOR\",\"splits\":[{\"payTo\":\"Stake11111111111111111111111111111111111111\",\"amount\":\"0250\"}]}")?
+    assert (try payment_legs(leading_zero)) is .Err(.Refused { reason: .SplitsInvalid, .. })
+    assert (try validate_split_policy(r, SplitPolicy {})) is .Err(.Refused { reason: .SplitCountExceeded, .. })
+    assert (try validate_split_policy(r, SplitPolicy { max_splits: 8 })) is .Ok(_)
+}
+
+test "offers echo verbatim and canonicalize as JCS" {
+    let r = offer("{\"feePayer\":\"$SPONSOR\",\"transactionVersions\":[0,1]}")?
+    assert r.transaction_versions == .Some([.V0, .V1])
+    let canonical = json_canonical(r.to_accepted_value())
+    assert canonical.starts_with("{\"amount\":\"1000\",\"asset\":")
+    assert canonical.contains("\"extra\":{\"feePayer\":\"$SPONSOR\",\"transactionVersions\":[0,1]}")
+}

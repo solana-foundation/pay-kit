@@ -1,0 +1,61 @@
+name: Blood
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # Path filter: a PR that touches none of these skips the jobs below
+  # (skipped jobs satisfy required checks); pushes and calls run them all.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            code:
+              - 'blood/**'
+              - 'harness/**'
+              - 'rust/crates/conformance/**'
+              - 'rust/crates/kit/**'
+              - '.github/**'
+
+  test-blood:
+    name: test
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check
+        working-directory: blood
+        run: blood check
+
+      - name: Lint
+        working-directory: blood
+        run: blood lint paykit conformance examples
+
+      - name: Test
+        working-directory: blood
+        run: blood test
+
+      - uses: ./.github/actions/setup-pkc
+
+      - name: Offline vectors (pkc)
+        run: pkc run --sdk blood --tier offline --require
