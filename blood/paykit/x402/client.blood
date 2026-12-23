@@ -301,3 +301,13 @@ priv fn cheapest_offer(offers: Vec<PaymentRequirements>) -> Option<PaymentRequir
     }
     best
 }
+
+/// Reads one offer as a client: an offer without a network is refused, never signed for a
+/// guessed one, and a malformed `extra.transactionVersions` fails closed (§1.5).
+pub fn read_offer(value: std.json.Value) -> PaymentRequirements fails { Error } {
+    PaymentRequirements.from_json(value) catch {
+        RequirementsError.TransactionVersions { detail } => fail .UnsupportedVersion { detail: detail.clone() },
+        RequirementsError.NotObject => fail .InvalidChallenge { detail: "payment requirement must be an object" },
+        RequirementsError.MissingNetwork => fail .InvalidChallenge { detail: "payment requirement is missing network" },
+    }
+}

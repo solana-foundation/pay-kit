@@ -1,0 +1,51 @@
+/// The SDK's typed failures on the harness's shared reject vocabulary
+/// (rust/crates/conformance/src/classify.rs). Reporting only: which code a failure is, never
+/// whether to fail.
+namespace conformance
+
+priv fn reason_code(reason: paykit.x402.Reason) -> str {
+    match reason {
+        .SplitsInvalid => "invalid-challenge",
+        .SplitRemainderNotPositive => "splits-exceed-amount",
+        .SplitCountExceeded => "too-many-splits",
+        .SplitLegUnmatched => "no-matching-transfer",
+        .SplitUnexpectedTransfer | .SplitAtaCreationNotAuthorized => "unexpected-instruction",
+        .SplitAuthorityMismatch => "mixed-funding-authority",
+        .UnsupportedTransactionVersion => "unsupported-version",
+        .ComputePriceTooHigh => "compute-price-over-cap",
+        .ComputeLimitTooHigh => "compute-limit-over-cap",
+        .UnexpectedSigner => "unexpected-instruction",
+        .FeePayerTransferringFunds | .FeePayerIncludedInInstructionAccounts => "fee-payer-not-authority",
+        .AmountMismatch => "amount-mismatch",
+        .DecimalsMismatch => "decimals-mismatch",
+        .RecipientMismatch | .MintMismatch | .NoTransferInstruction => "no-matching-transfer",
+        .InvalidLighthouseInstruction | .InstructionsLength => "unexpected-instruction",
+        .UnknownFourthInstruction | .UnknownFifthInstruction | .UnknownSixthInstruction | .UnknownSeventhInstruction | .UnknownInstruction => "unexpected-instruction",
+        .Transaction | .ComputeLimitInstruction | .ComputePriceInstruction | .V1ComputeBudgetInstruction | .V1HeapSize => "invalid-payload",
+        .LoadedAccountsDataSizeLimitMissing | .DecimalsMissing | .MemoCount | .MemoMismatch => "invalid-payload",
+    }
+}
+
+priv fn tx_code(error: paykit.solana.TxError) -> str {
+    match error.kind {
+        .UnsupportedVersion => "unsupported-version",
+        _ => "invalid-payload",
+    }
+}
+
+pub fn reject_code(error: paykit.x402.Error) -> str {
+    match error {
+        .Refused { reason, .. } => reason_code(reason),
+        .InvalidTransactionPayload { error } => tx_code(error),
+        .BuildFailed { error } => tx_code(error),
+        .InvalidPaymentRequired { .. } | .InvalidPayloadType { .. } | .InvalidField { .. } | .MemoTooLong { .. } => "invalid-payload",
+        .UnsupportedX402Version { .. } | .UnsupportedVersion { .. } => "unsupported-version",
+        .WrongNetwork { .. } => "wrong-network",
+        .AcceptedNetworkMismatch { .. } | .AcceptedAmountMismatch { .. } | .AcceptedRecipientMismatch | .AcceptedCurrencyMismatch { .. } => "accepted-mismatch",
+        .AcceptedStructuralMismatch | .AcceptedMismatch => "accepted-mismatch",
+        .PaymentIdentifierRequired { .. } => "payment-identifier-required",
+        .InvalidChallenge { .. } | .Config { .. } => "invalid-challenge",
+        .ResourceMismatch { .. } | .Rpc { .. } | .Sign { .. } => "",
+        .SignatureConsumed | .SettlementPending { .. } | .SettlementFailed { .. } => "",
+    }
+}

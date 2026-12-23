@@ -1,3 +1,88 @@
+/// The pay-kit conformance testee for the Blood SDK (harness/README.md#testee-abi).
+///
+/// `--serve` speaks ABI v2: newline JSON `{id, op, input}` in, `{id, ok, result | error}` out, one
+/// long-lived process. Without it, one vector on stdin and one result line out (ABI v1). Each
+/// vector's input reaches the SDK unchanged, including `input.rpcUrl`; this package only maps JSON
+/// fields to SDK calls and reports what the SDK returned. It keeps no state across cases.
 namespace conformance
 
-pub fn main() -> u8 { 0 }
+/// The largest request line read: vectors are tens of kilobytes.
+priv const MAX_LINE_BYTES: u64 = 8_388_608
+priv const READ_CHUNK_BYTES: u64 = 65_536
+
+/// What every case runs on: Ed25519, the network, randomness.
+priv bundle Host = { paykit.crypto.Ed25519, paykit.rpc.Network }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let serve = std.sys.Env.arg(0) == .Some("--serve")
+    provide { Host } {
+        if serve { serve_loop() } else { run_once() }
+    }
+}
+
+priv fn write_line(line: str) -> bool needs { std.sys.Stdio } {
+    (try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))).is_ok()
+}
+
+/// Reads stdin until EOF, answering each complete line. A line over `MAX_LINE_BYTES` is answered
+/// with a bad-request error and skipped.
+priv fn serve_loop() -> u8 needs { std.sys.Stdio, paykit.crypto.Ed25519, paykit.rpc.Network } {
+    let pending = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    loop (open: bool = true) {
+        let newline = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
+        if newline < pending.len() {
+            let line = std.text.from_utf8_lossy(pending.view_of()[0..newline])
+            let rest = pending.view_of()[newline + 1..].to_vec()
+            pending = std.bytes.Bytes.from_vec(move rest)
+            if !line.trim().is_empty() && !write_line(answer(line.trim())) { break 1 }
+            continue(open)
+        }
+        if !open { break 0 }
+        if pending.len() > MAX_LINE_BYTES {
+            pending.clear()
+            if !write_line("{\"id\":null,\"ok\":false,\"error\":\"bad-request\",\"detail\":\"request line too long\"}") { break 1 }
+        }
+        let read = try std.sys.Stdio.read_in(mut pending)
+        continue(read is .Ok(n) && n > 0)
+    }
+}
+
+/// ABI v1: one vector on stdin, one result line out.
+priv fn run_once() -> u8 needs { std.sys.Stdio, paykit.crypto.Ed25519, paykit.rpc.Network } {
+    let all = try std.sys.Stdio.read_all_bytes(MAX_LINE_BYTES)
+    let .Ok(bytes) = all else { return 1 }
+    let .Ok(vector) = try std.json.Value.parse_bytes(bytes.view_of()) else { return 1 }
+    if write_line(run_vector(vector).encode()) { 0 } else { 1 }
+}
+
+/// One ABI v2 exchange.
+priv fn answer(line: str) -> str needs { paykit.crypto.Ed25519, paykit.rpc.Network } {
+    let .Ok(request) = try std.json.Value.parse(line) else {
+        return "{\"id\":null,\"ok\":false,\"error\":\"bad-request\",\"detail\":\"not JSON\"}"
+    }
+    let id: std.json.Value = paykit.x402.json_get(request, "id") ?? std.json.Value.Null
+    let op = paykit.x402.json_get_str(request, "op") ?? ""
+    let input: std.json.Value = paykit.x402.json_get(request, "input") ?? std.json.Value.Null
+    let reply: Vec<(str, std.json.Value)> = [("id", id)]
+    if op == "capabilities" {
+        reply.push(("ok", paykit.x402.json_bool(true)))
+        reply.push(("result", capabilities()))
+    } else if op == "build" || op == "verify" || op == "canonical-bytes" {
+        reply.push(("ok", paykit.x402.json_bool(true)))
+        reply.push(("result", run_vector(input)))
+    } else {
+        reply.push(("ok", paykit.x402.json_bool(false)))
+        reply.push(("error", paykit.x402.json_str("unknown-op")))
+        reply.push(("detail", paykit.x402.json_str(op)))
+    }
+    paykit.x402.json_object(reply).encode()
+}
+
+priv fn capabilities() -> std.json.Value {
+    paykit.x402.json_object([
+        ("abi", std.json.Value.from_u64(2)),
+        ("language", paykit.x402.json_str("blood")),
+        ("intents", paykit.x402.json_list([paykit.x402.json_str("x402-exact")])),
+        ("honoursClock", paykit.x402.json_bool(false)),
+    ])
+}

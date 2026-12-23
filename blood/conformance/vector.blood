@@ -1,0 +1,125 @@
+/// One vector through the SDK, by mode.
+namespace conformance
+
+priv fn str_of(input: std.json.Value, key: str) -> str { paykit.x402.json_get_str(input, key) ?? "" }
+
+priv fn present(input: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(value) = paykit.x402.json_get(input, key) else { return .None }
+    if value.is_null() { .None } else { .Some(value) }
+}
+
+priv fn accept(id: str, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("id", paykit.x402.json_str(id)), ("outcome", paykit.x402.json_str("accept"))]
+    for field in extra { fields.push(field.clone()) }
+    paykit.x402.json_object(fields)
+}
+
+priv fn reject(id: str, error: paykit.x402.Error) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", paykit.x402.json_str(id)),
+        ("outcome", paykit.x402.json_str("reject")),
+        ("error", paykit.x402.json_str(error.message())),
+    ]
+    let code = reject_code(error)
+    if !code.is_empty() { fields.push(("rejectCode", paykit.x402.json_str(code))) }
+    paykit.x402.json_object(fields)
+}
+
+priv fn unsupported(id: str, detail: str) -> std.json.Value {
+    paykit.x402.json_object([
+        ("id", paykit.x402.json_str(id)),
+        ("outcome", paykit.x402.json_str("reject")),
+        ("error", paykit.x402.json_str("unsupported-mode: $detail")),
+    ])
+}
+
+/// The result for one vector: an SDK refusal is an ordinary reject.
+pub fn run_vector(vector: std.json.Value) -> std.json.Value needs { paykit.crypto.Ed25519, paykit.rpc.Network } {
+    let id = str_of(vector, "id")
+    let intent = str_of(vector, "intent")
+    let mode = str_of(vector, "mode")
+    let input: std.json.Value = paykit.x402.json_get(vector, "input") ?? std.json.Value.Null
+    if intent != "x402-exact" { return unsupported(id, "the Blood SDK implements x402 exact only, not $intent") }
+    let outcome = if mode == "build-transaction" { try build(input) } else if mode == "verify-transaction" { try verify(input) } else if mode == "canonical-bytes" { try canonical(input) } else {
+        return unsupported(id, "unknown mode $mode")
+    }
+    match move outcome {
+        .Ok(fields) => accept(id, fields),
+        .Err(error) => reject(id, error),
+    }
+}
+
+priv fn shape_fields(header: str) -> Vec<(str, std.json.Value)> {
+    let fields: Vec<(str, std.json.Value)> = []
+    if envelope_shape(header) is .Some(shape) { fields.push(("x402EnvelopeShape", shape)) }
+    fields
+}
+
+/// The client: the vector names the offer, the SDK reads the mint and blockhash over the fixture
+/// RPC, builds and signs.
+priv fn build(input: std.json.Value) -> Vec<(str, std.json.Value)> needs { paykit.crypto.Ed25519, paykit.rpc.Network } fails { paykit.x402.Error } {
+    let offer = paykit.x402.read_offer(paykit.x402.json_get(input, "x402Offer") ?? std.json.Value.Null)?
+    let keypair: Vec<u8> = []
+    if present(input, "signerSecretKey") is .Some(.List { items }) {
+        for i in 0..items.len() { keypair.push((paykit.x402.json_as_u64(items.get(i)) ?? 256).to_u8()) }
+    }
+    let .Some(seed) = paykit.crypto.seed_of_keypair(keypair) else { fail .Config { detail: "signerSecretKey must be 64 bytes" } }
+    let max_version: Option<paykit.solana.TxVersion> = if present(input, "signerMaxTransactionVersion") is .Some(v) && paykit.x402.json_as_u64(v) is .Some(n) { paykit.solana.TxVersion.from_number(n) } else { .None }
+    let url = str_of(input, "rpcUrl")
+    let legacy = present(input, "x402Version") is .Some(v) && paykit.x402.json_as_u64(v) == .Some(1)
+    let header = provide { http.ClientFetch(paykit.rpc.fetch_config(url)), paykit.rpc.Rpc.Http(url.clone()), paykit.crypto.Signer.Sodium(seed) } {
+        if legacy {
+            paykit.x402.build_payment_header_v1(offer, max_version)?
+        } else {
+            let extensions = paykit.x402.echo_extensions(present(input, "x402AdvertisedExtensions"), paykit.x402.json_get_str(input, "x402PaymentIdentifierId"))?
+            paykit.x402.build_payment_header(offer, extensions, max_version)?
+        }
+    }
+    let fields = shape_fields(header)
+    fields.push(("x402PaymentHeader", paykit.x402.json_str(header)))
+    fields
+}
+
+/// The server: a route configured as an operator would (decimals read from the mint), then the
+/// pre-broadcast verification of the vector's payment header. Nothing is signed or sent.
+priv fn verify(input: std.json.Value) -> Vec<(str, std.json.Value)> needs { paykit.crypto.Ed25519, paykit.rpc.Network } fails { paykit.x402.Error } {
+    let url = str_of(input, "rpcUrl")
+    let header = str_of(input, "x402PaymentHeader")
+    provide { http.ClientFetch(paykit.rpc.fetch_config(url)), paykit.rpc.Rpc.Http(url.clone()) } {
+        let currency = paykit.x402.CurrencyConfig.from_chain(str_of(input, "x402ServerCurrency"))?
+        let requires_id = present(input, "x402ServerRequiresPaymentIdentifier") is .Some(.Bool(true))
+        let server = paykit.x402.Exact.new(paykit.x402.ExactConfig {
+            recipient: str_of(input, "x402ServerRecipient")
+            currencies: [currency]
+            network: str_of(input, "x402ServerNetwork")
+            rpc_url: url.clone()
+            fee_payer_key: paykit.x402.json_get_str(input, "x402ServerFeePayer")
+            payment_identifier: if requires_id { .Required } else { .NotAdvertised }
+        })?
+        if present(input, "x402ServerTransactionVersions") is .Some(versions) {
+            server = server.with_transaction_versions(paykit.x402.read_transaction_versions(versions)?)?
+        }
+        let max_splits = if present(input, "x402ServerMaxSplits") is .Some(v) { paykit.x402.json_as_u64(v) ?? 0 } else { 0 }
+        let sponsored = present(input, "x402ServerAtaCreationSponsored") is .Some(.Bool(true))
+        server = server.with_split_policy(paykit.x402.SplitPolicy { max_splits: std.num.min(max_splits, 255).to_u8(), ata_creation_sponsored: sponsored })?
+        let creation: Option<bool> = if present(input, "x402ServerAtaCreationRequired") is .Some(v) { v.as_bool() } else { .None }
+        let terms = paykit.x402.RouteTerms {
+            amount: str_of(input, "x402ServerAmount")
+            memo: paykit.x402.json_get_str(input, "x402ServerMemo")
+            splits: present(input, "x402ServerSplits")
+            ata_creation_required: creation
+        }
+        let requirements = server.requirements(terms)?
+        let _ = server.verify(header, requirements)?
+    }
+    shape_fields(header)
+}
+
+/// An offer round-tripped through the SDK's requirements type, as JCS and unpadded base64url.
+priv fn canonical(input: std.json.Value) -> Vec<(str, std.json.Value)> fails { paykit.x402.Error } {
+    let wire: std.json.Value = paykit.x402.json_get(input, "x402Wire") ?? std.json.Value.Null
+    let offer = paykit.x402.read_offer(paykit.x402.json_get(wire, "value") ?? std.json.Value.Null)?
+    let text = paykit.x402.json_canonical(offer.to_accepted_value())
+    let encoded = std.enc.base64_str(std.bytes.of_str(text), std.enc.Base64.UrlNoPad)
+    [("exactBytes", paykit.x402.json_object([("canonicalJson", paykit.x402.json_str(text)), ("base64Url", paykit.x402.json_str(encoded))]))]
+}

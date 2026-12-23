@@ -287,3 +287,18 @@ pub fn check_network_blockhash(network: str, blockhash: str) fails { Error } {
     if !blockhash.starts_with(SURFPOOL_BLOCKHASH_PREFIX) || network == "localnet" { return }
     fail .WrongNetwork { expected: network.clone(), got: "localnet" }
 }
+
+/// A currency configured from its mint account: decimals read on-chain, never assumed.
+pub fn CurrencyConfig.from_chain(mint: str) -> CurrencyConfig needs { paykit.rpc.Rpc } fails { Error } {
+    let key = paykit.solana.Pubkey.parse(mint) catch { _ => fail .Config { detail: "Invalid mint: $mint" } }
+    let found = paykit.rpc.Rpc.account(key) catch { error => fail .Rpc { error } }
+    let .Some(account) = found else { fail .Config { detail: "mint $mint does not exist" } }
+    if !account.owner.is(paykit.solana.TOKEN_PROGRAM) && !account.owner.is(paykit.solana.TOKEN_2022_PROGRAM) { fail .Config { detail: "$mint is not an SPL token mint" } }
+    let .Some(decimals) = account.data.get_cloned(MINT_DECIMALS_OFFSET) else { fail .Config { detail: "$mint is not an SPL token mint" } }
+    CurrencyConfig { currency: mint.clone(), decimals }
+}
+
+/// Reads a facilitator's `transactionVersions` (route configuration).
+pub fn read_transaction_versions(value: std.json.Value) -> Vec<paykit.solana.TxVersion> fails { Error } {
+    parse_transaction_versions(value) catch { error => fail .Config { detail: error.message() } }
+}
