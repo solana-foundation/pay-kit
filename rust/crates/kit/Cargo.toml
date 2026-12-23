@@ -28,7 +28,7 @@ server = []
 client = []
 # The unified axum gate dispatches both protocols, so it needs both modules
 # plus the server side.
-axum = ["mpp", "x402", "server", "dep:axum"]
+axum = ["mpp", "x402", "server", "dep:axum", "dep:futures-core"]
 # Ergonomic adapters for the official Rust MCP SDK. The core JSON-RPC codec
 # remains available through `mpp::mcp` without pulling rmcp into applications
 # that use another MCP implementation.
@@ -162,6 +162,9 @@ reqwest = { version = "0.12.28", features = ["json", "stream"] }
 # `json` renders the 402 hint body; `original-uri` keeps nested routes' public path.
 axum = { version = "0.8", optional = true, default-features = false, features = ["json", "original-uri"] }
 rmcp = { version = "3.5", optional = true, default-features = false }
+# The `Stream` trait an SSE response body is built from (already in the tree
+# through axum and reqwest).
+futures-core = { version = "0.3", optional = true }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -263,3 +266,11 @@ required-features = ["x402"]
 [[test]]
 name = "gate_paid_requests"
 required-features = ["axum", "client"]
+
+[[example]]
+name = "axum_stream_song"
+required-features = ["axum"]
+
+[[example]]
+name = "stream_client"
+required-features = ["x402", "client"]

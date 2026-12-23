@@ -1590,7 +1590,7 @@ fn batch_challenge_response<'a>(
 /// authorizes is bound to the channel and the price, never to this string.
 /// The browser hint also echoes this untrusted context. Proxies must sanitize
 /// `Host` and `x-forwarded-proto` if deployment-canonical URLs are required.
-fn resource_url(req: &Request) -> Option<String> {
+pub(crate) fn resource_url(req: &Request) -> Option<String> {
     let uri = external_uri(req);
     if uri.authority().is_some() {
         return Some(uri.to_string());
@@ -1973,7 +1973,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::{Body, HttpBody};
     use axum::Router;
@@ -2512,7 +2512,7 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
     }
 
-    fn test_signer() -> Arc<dyn TransactionSigner> {
+    pub(crate) fn test_signer() -> Arc<dyn TransactionSigner> {
         let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let mut kp = [0u8; 64];
         kp[..32].copy_from_slice(sk.as_bytes());
@@ -3042,7 +3042,10 @@ mod tests {
         assert!(!upto.is_in_flight(&channel));
     }
 
-    fn batch_channel_state(channel_id: &str, payer: &str) -> crate::core::store::ChannelState {
+    pub(crate) fn batch_channel_state(
+        channel_id: &str,
+        payer: &str,
+    ) -> crate::core::store::ChannelState {
         crate::core::store::ChannelState {
             channel_id: channel_id.to_string(),
             authorized_signer: payer.to_string(),
@@ -4040,7 +4043,9 @@ mod tests {
     }
 
     /// Minimal JSON-RPC node: confirms every broadcast unless `reject_sends`.
-    async fn mock_rpc(reject_sends: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    pub(crate) async fn mock_rpc(
+        reject_sends: bool,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let sends = Arc::new(AtomicUsize::new(0));
         let counter = sends.clone();
@@ -4112,7 +4117,10 @@ mod tests {
         Arc::new(crate::mpp::solana_keychain::MemorySigner::from_bytes(&keypair).unwrap())
     }
 
-    fn exact_paykit(rpc_url: String, fee_payer: Option<Arc<dyn TransactionSigner>>) -> PayKit {
+    pub(crate) fn exact_paykit(
+        rpc_url: String,
+        fee_payer: Option<Arc<dyn TransactionSigner>>,
+    ) -> PayKit {
         PayKit::new(PayKitConfig {
             recipient: TEST_RECIPIENT.to_string(),
             challenge_binding_secret: Some(TEST_SECRET.to_string()),

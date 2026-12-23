@@ -401,7 +401,10 @@ async fn refill_validation_order_gives_gone_rejected_conflict() {
     h.expect_data().await;
     h.expect_receipt(2).await;
     let next = h.expect_offer().await;
-    assert_eq!(h.refill(header(&next, PAYER, true)).await, Some(RefillOutcome::Granted));
+    assert_eq!(
+        h.refill(header(&next, PAYER, true)).await,
+        Some(RefillOutcome::Granted)
+    );
     h.expect_data().await;
     h.expect_receipt(3).await;
     assert_eq!(h.expect_end().await.reason, EndReason::Complete);
