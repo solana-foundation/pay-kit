@@ -170,6 +170,22 @@ impl ChunkScheme for BatchChunkScheme {
         }
     }
 
+    async fn prepare(&self, grant: &mut BatchOutcome) -> Result<(), Value> {
+        let mut last_error = None;
+        for attempt in 1..=COMMIT_ATTEMPTS {
+            match self.batch.confirm_deposit(grant).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(channel = %grant.channel_id, attempt, error = %error, "stream deposit not confirmed");
+                    last_error = Some(error);
+                    tokio::time::sleep(COMMIT_RETRY_DELAY * attempt).await;
+                }
+            }
+        }
+        let error = last_error.expect("COMMIT_ATTEMPTS is at least one");
+        Err(self.failure_response(&error))
+    }
+
     async fn settle(&self, grant: BatchOutcome) -> ChunkSettlement {
         if let Err(error) = self.batch.mark_handler_succeeded(&grant).await {
             // The marker only makes the delivery durable across a crash; the

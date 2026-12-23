@@ -35,7 +35,7 @@ use crate::x402::protocol::stream::{
 };
 use crate::x402::server::stream::{
     handle_refill, BatchChunkScheme, ChunkScheme, InMemoryStreamRegistry, MeteredStream,
-    RefillRequest, StreamConfig, StreamOpen, StreamRegistry,
+    RefillRequest, SendStatus, StreamConfig, StreamOpen, StreamRegistry,
 };
 use crate::x402::server::BatchOutcome;
 use crate::x402::{Error, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER};
@@ -77,7 +77,7 @@ where
         registry: Arc::new(InMemoryStreamRegistry::new()),
         open_offer: config.open_offer()?,
         config,
-        producer,
+        producer: Arc::new(producer),
     });
     let handler = move |request: Request| {
         let route = route.clone();
@@ -91,7 +91,7 @@ struct StreamRoute<P> {
     registry: Arc<dyn StreamRegistry<BatchOutcome>>,
     config: StreamConfig,
     open_offer: StreamOffer,
-    producer: P,
+    producer: Arc<P>,
 }
 
 impl<P, Fut> StreamRoute<P>
@@ -163,7 +163,7 @@ where
             accepted,
             resource,
         };
-        let (stream, frames) = match MeteredStream::open(open).await {
+        let (mut stream, frames) = match MeteredStream::open(open).await {
             Ok(opened) => opened,
             Err(error) => {
                 tracing::error!(error = %error, "metered stream could not open");
@@ -177,7 +177,16 @@ where
             uri: parts.uri,
             headers: parts.headers,
         };
-        tokio::spawn((self.producer)(stream_request, stream));
+        let producer = self.producer.clone();
+        tokio::spawn(async move {
+            match stream.prepare().await {
+                Ok(SendStatus::Delivered) => producer(stream_request, stream).await,
+                Ok(SendStatus::Ended(end)) => {
+                    tracing::warn!(reason = ?end.reason, "metered stream ended before it started");
+                }
+                Err(error) => tracing::error!(error = %error, "metered stream not prepared"),
+            }
+        });
         sse_response(frames)
     }
 

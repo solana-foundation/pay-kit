@@ -95,6 +95,16 @@ pub trait ChunkScheme: Send + Sync + 'static {
     /// Verify a chunk payment and reserve it.
     async fn verify(&self, header: &str) -> Result<VerifiedChunk<Self::Grant>, ChunkRejection>;
 
+    /// Do the slow part of settling the stream's first chunk before anything
+    /// is delivered, so it cannot stall delivery later (a deposit to confirm
+    /// on chain). Charges nothing.
+    ///
+    /// `Err` carries the scheme's `SettlementResponse` with `success: false`;
+    /// funds may have moved, so the grant is neither settled nor cancelled.
+    async fn prepare(&self, _grant: &mut Self::Grant) -> Result<(), Value> {
+        Ok(())
+    }
+
     /// Settle a closed chunk in full. Partial settlement of a short final
     /// chunk (streaming.md, "Partial final chunk") needs a scheme that can
     /// bill less than it verified; none here can, so every chunk bills its

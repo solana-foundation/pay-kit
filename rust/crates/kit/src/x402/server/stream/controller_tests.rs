@@ -24,6 +24,8 @@ const PAYER: &str = "payer";
 struct FakeScheme {
     log: Mutex<Vec<String>>,
     verifies: Mutex<u32>,
+    /// Holds `prepare` until released; `Some(false)` makes it fail.
+    prepared: Mutex<Option<tokio::sync::oneshot::Receiver<bool>>>,
 }
 
 impl FakeScheme {
@@ -91,6 +93,17 @@ impl ChunkScheme for FakeScheme {
             grant: chunk,
             payer: value["payer"].as_str().unwrap().to_string(),
         })
+    }
+
+    async fn prepare(&self, grant: &mut u64) -> Result<(), serde_json::Value> {
+        let gate = self.prepared.lock().unwrap().take();
+        if let Some(gate) = gate {
+            if !gate.await.unwrap() {
+                return Err(json!({"success": false}));
+            }
+        }
+        self.record(format!("prepare {grant}"));
+        Ok(())
     }
 
     async fn settle(&self, grant: u64) -> ChunkSettlement {
@@ -492,4 +505,78 @@ async fn reserved_event_names_are_refused() {
 fn chunk_deadline_leaves_a_margin_inside_the_window() {
     assert_eq!(chunk_deadline(300), Duration::from_secs(285));
     assert_eq!(chunk_deadline(10), Duration::from_secs(8));
+}
+
+#[tokio::test]
+async fn preparing_keeps_the_client_alive_and_charges_nothing() {
+    let config = config(2, Some(1))
+        .with_keepalive_interval(Duration::from_millis(5))
+        .unwrap();
+    let (mut stream, mut harness) = open(config).await;
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *harness.scheme.prepared.lock().unwrap() = Some(gate);
+    let preparing = tokio::spawn(async move {
+        let status = stream.prepare().await.unwrap();
+        (stream, status)
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(5), harness.frames.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first, SSE_KEEPALIVE_FRAME,
+        "nothing else before the deposit"
+    );
+    assert!(harness.scheme.log().is_empty());
+
+    release.send(true).unwrap();
+    let (stream, status) = preparing.await.unwrap();
+    assert_eq!(status, SendStatus::Delivered);
+    assert_eq!(harness.scheme.log(), ["prepare 1"]);
+    let producing = produce(stream, 1);
+    harness.expect_data().await;
+    producing.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_client_leaving_while_preparing_still_gets_its_deposit_recorded() {
+    let (mut stream, harness) = open(config(2, Some(1))).await;
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *harness.scheme.prepared.lock().unwrap() = Some(gate);
+    let scheme = harness.scheme.clone();
+    drop(harness);
+    let preparing = tokio::spawn(async move { stream.prepare().await.unwrap() });
+    release.send(true).unwrap();
+
+    let SendStatus::Ended(end) = preparing.await.unwrap() else {
+        panic!("the client is gone");
+    };
+    assert_eq!(end.reason, EndReason::ClientClosed);
+    assert_eq!((end.chunks_purchased, end.units_delivered), (0, 0));
+    // Prepared to the end, then released at zero charge.
+    assert_eq!(scheme.log(), ["prepare 1", "cancel 1"]);
+}
+
+#[tokio::test]
+async fn a_deposit_that_does_not_confirm_ends_the_stream_unresolved() {
+    let (mut stream, mut harness) = open(config(2, Some(1))).await;
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *harness.scheme.prepared.lock().unwrap() = Some(gate);
+    release.send(false).unwrap();
+
+    let SendStatus::Ended(end) = stream.prepare().await.unwrap() else {
+        panic!("an unconfirmed deposit ends the stream");
+    };
+    assert_eq!(end.reason, EndReason::PaymentUnresolved);
+    match harness.next().await {
+        StreamFrame::PaymentResponse(receipt) => assert!(!receipt.is_success()),
+        other => panic!("expected a failed receipt, got {other:?}"),
+    }
+    assert_eq!(
+        harness.expect_end().await.reason,
+        EndReason::PaymentUnresolved
+    );
+    // The deposit may still land: neither charged nor released.
+    assert!(harness.scheme.log().is_empty());
 }

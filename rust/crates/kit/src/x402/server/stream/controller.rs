@@ -119,6 +119,26 @@ impl<S: ChunkScheme> MeteredStream<S> {
         &self.id
     }
 
+    /// Finish the slow part of the first payment (confirming its deposit)
+    /// before producing anything, sending keepalives meanwhile. The transport
+    /// calls this before the producer starts, so an audience waits once,
+    /// up front, instead of losing the stream a second into it.
+    ///
+    /// Optional for a caller driving the stream itself: without it the same
+    /// work happens when chunk 1 settles.
+    pub async fn prepare(&mut self) -> Result<SendStatus, Error> {
+        let Some(core) = self.core.as_mut() else {
+            return Err(Error::Other("prepare after the stream ended".into()));
+        };
+        match core.prepare().await {
+            Ok(()) => Ok(SendStatus::Delivered),
+            Err(reason) => {
+                let core = self.core.take().expect("core present while streaming");
+                Ok(SendStatus::Ended(core.terminate(reason).await))
+            }
+        }
+    }
+
     /// Deliver binary data worth `units`, base64-encoded in a `message` event
     /// (http.md, "SSE Framing").
     pub async fn send_bytes(&mut self, bytes: &[u8], units: u64) -> Result<SendStatus, Error> {
@@ -239,6 +259,50 @@ struct Core<S: ChunkScheme> {
 }
 
 impl<S: ChunkScheme> Core<S> {
+    /// Prepare chunk 1's payment. A client that leaves meanwhile does not
+    /// interrupt it: a deposit already broadcast must still be recorded.
+    async fn prepare(&mut self) -> Result<(), EndReason> {
+        assert_eq!(
+            (self.chunk, self.units_in_chunk),
+            (1, 0),
+            "a stream is prepared before it delivers"
+        );
+        let ChunkPayment::Reserved(grant) = &mut self.payment else {
+            return Ok(());
+        };
+        let mut keepalive = tokio::time::interval(self.config.keepalive_interval);
+        keepalive.tick().await;
+        let prepared = {
+            let mut preparing = self.scheme.prepare(grant);
+            loop {
+                tokio::select! {
+                    prepared = &mut preparing => break prepared,
+                    // Never waits: a full or closed sink must not hold up the
+                    // deposit, and `check_client` below sees a closed one.
+                    _ = keepalive.tick() => {
+                        let _skipped = self.sink.try_send(SSE_KEEPALIVE_FRAME.to_string());
+                    }
+                }
+            }
+        };
+        if let Err(response) = prepared {
+            // The deposit may still land, so its reservation is left as is:
+            // releasing it would forget an escrow that did.
+            self.payment = ChunkPayment::Settled;
+            let frame = PaymentResponseFrame {
+                chunk: self.chunk,
+                units_charged: 0,
+                settlement_response: response,
+            };
+            self.write_control(EVENT_PAYMENT_RESPONSE, &frame).await?;
+            return Err(EndReason::PaymentUnresolved);
+        }
+        // Delivery starts now; a slow confirmation must not eat into the
+        // window the first chunk has to be delivered in.
+        self.chunk_opened_at = Instant::now();
+        self.check_client()
+    }
+
     /// Account and write one frame, paying for every chunk boundary it
     /// crosses first. `Err` carries the reason the stream must end.
     async fn deliver(&mut self, frame: String, units: u64) -> Result<(), EndReason> {
