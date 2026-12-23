@@ -17,28 +17,28 @@ pub struct ChallengeSelection {
 
 /// Builds the transaction an offer asks for and returns its proof. `max_version` is the highest
 /// message version the signer can sign (`.None`: every version this SDK builds).
-pub fn build_payment(r: PaymentRequirements, max_version: Option<paykit.solana.TxVersion>) -> PaymentProof
-    needs { paykit.crypto.Signer, paykit.rpc.Rpc, std.sys.Random }
+pub fn build_payment(r: PaymentRequirements, max_version: Option<paykit.core.TxVersion>) -> PaymentProof
+    needs { paykit.core.Signer, paykit.core.Rpc, std.sys.Random }
     fails { Error }
 {
     if !r.is_exact_scheme() { fail .InvalidPayloadType { detail: "refusing to sign a non-exact offer as an exact payment" } }
     let legs: Option<Vec<PaymentLeg>> = if uses_split_terms(r) { .Some(payment_legs(r)?) } else { .None }
     let amount = std.num.parse_u64(r.amount) catch { _ => fail .InvalidChallenge { detail: "Invalid amount: ${r.amount}" } }
-    let signer = paykit.crypto.Signer.public_key() catch { error => fail .Sign { error } }
-    let recipient = paykit.solana.Pubkey.parse(r.recipient) catch { _ => fail .InvalidField { field: "recipient", text: r.recipient.clone() } }
+    let signer = paykit.core.Signer.public_key() catch { error => fail .Sign { error } }
+    let recipient = paykit.core.Pubkey.parse(r.recipient) catch { _ => fail .InvalidField { field: "recipient", text: r.recipient.clone() } }
     // scheme_exact_svm.md requires `extra.feePayer` (RULINGS S1): without a sponsor nobody
     // co-signs and broadcasts, so a self-paid transaction would never settle.
     let .Some(fee_payer_text) = r.fee_payer_key else { fail .InvalidChallenge { detail: "x402 exact offer is missing the required extra.feePayer" } }
-    let fee_payer = paykit.solana.Pubkey.parse(fee_payer_text) catch { _ => fail .InvalidField { field: "fee payer", text: fee_payer_text.clone() } }
+    let fee_payer = paykit.core.Pubkey.parse(fee_payer_text) catch { _ => fail .InvalidField { field: "fee payer", text: fee_payer_text.clone() } }
     if fee_payer == signer && legs is .Some(all) && creates_any_ata(all) {
         fail Error.refused_with(.SplitsInvalid, "payer-funded ATA creation is not authorized")
     }
     let cluster = signing_cluster(r)?
     let mint = try_resolve_stablecoin_mint(r.currency, .Some(cluster))?
-    let budget = paykit.solana.ComputeBudget { unit_limit: BASE_COMPUTE_UNITS, unit_price_micro_lamports: DEFAULT_COMPUTE_UNIT_PRICE_MICROLAMPORTS, loaded_accounts_data_size_limit: X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT }
-    let instructions: Vec<paykit.solana.Instruction> = []
+    let budget = paykit.core.ComputeBudget { unit_limit: BASE_COMPUTE_UNITS, unit_price_micro_lamports: DEFAULT_COMPUTE_UNIT_PRICE_MICROLAMPORTS, loaded_accounts_data_size_limit: X402_LOADED_ACCOUNTS_DATA_SIZE_LIMIT }
+    let instructions: Vec<paykit.core.Instruction> = []
     if mint is .Some(mint_text) {
-        let mint_key = paykit.solana.Pubkey.parse(mint_text) catch { _ => fail .InvalidField { field: "mint", text: mint_text.clone() } }
+        let mint_key = paykit.core.Pubkey.parse(mint_text) catch { _ => fail .InvalidField { field: "mint", text: mint_text.clone() } }
         let (decimals, program) = mint_metadata(r, mint_key)?
         if legs is .Some(all) {
             let creations = append_split_creations(mut instructions, all, fee_payer, mint_key, program)
@@ -54,11 +54,11 @@ pub fn build_payment(r: PaymentRequirements, max_version: Option<paykit.solana.T
     }
     instructions.push(memo_instruction(r)?)
     let blockhash = challenge_blockhash(r.recent_blockhash)?
-    let version = paykit.solana.negotiate(r.transaction_versions, max_version) catch { error => fail .UnsupportedVersion { detail: error.detail } }
-    let tx = paykit.solana.build_unsigned(version, fee_payer, instructions, blockhash, budget) catch { error => fail .BuildFailed { error } }
-    paykit.solana.sign_slot(mut tx) catch {
-        paykit.solana.TxError { kind, detail } => fail .BuildFailed { error: paykit.solana.TxError.new(kind, detail) },
-        paykit.crypto.SignError { status } => fail .Sign { error: paykit.crypto.SignError { status } },
+    let version = paykit.core.negotiate(r.transaction_versions, max_version) catch { error => fail .UnsupportedVersion { detail: error.detail } }
+    let tx = paykit.core.build_unsigned(version, fee_payer, instructions, blockhash, budget) catch { error => fail .BuildFailed { error } }
+    paykit.core.sign_slot(mut tx) catch {
+        paykit.core.TxError { kind, detail } => fail .BuildFailed { error: paykit.core.TxError.new(kind, detail) },
+        paykit.core.SignError { status } => fail .Sign { error: paykit.core.SignError { status } },
     }
     .Transaction { transaction: tx.to_base64() }
 }
@@ -70,8 +70,8 @@ priv fn creates_any_ata(legs: Vec<PaymentLeg>) -> bool {
 
 /// The canonical v2 PAYMENT-SIGNATURE value: `accepted` echoes the offer, `extensions` the
 /// server's with the client's fields filled in.
-pub fn build_payment_header(r: PaymentRequirements, extensions: Option<PaymentExtensions>, max_version: Option<paykit.solana.TxVersion>) -> str
-    needs { paykit.crypto.Signer, paykit.rpc.Rpc, std.sys.Random }
+pub fn build_payment_header(r: PaymentRequirements, extensions: Option<PaymentExtensions>, max_version: Option<paykit.core.TxVersion>) -> str
+    needs { paykit.core.Signer, paykit.core.Rpc, std.sys.Random }
     fails { Error }
 {
     let payload = build_payment(r, max_version)?
@@ -79,8 +79,8 @@ pub fn build_payment_header(r: PaymentRequirements, extensions: Option<PaymentEx
 }
 
 /// The legacy v1 X-PAYMENT value: scheme and a plain network slug, no `accepted`.
-pub fn build_payment_header_v1(r: PaymentRequirements, max_version: Option<paykit.solana.TxVersion>) -> str
-    needs { paykit.crypto.Signer, paykit.rpc.Rpc, std.sys.Random }
+pub fn build_payment_header_v1(r: PaymentRequirements, max_version: Option<paykit.core.TxVersion>) -> str
+    needs { paykit.core.Signer, paykit.core.Rpc, std.sys.Random }
     fails { Error }
 {
     let payload = build_payment(r, max_version)?
@@ -117,16 +117,16 @@ priv fn v1_network(r: PaymentRequirements) -> str {
 
 /// Decimals and token program: the offer's hints when it carries both, else the mint account,
 /// which is authoritative and must agree with any hint.
-priv fn mint_metadata(r: PaymentRequirements, mint: paykit.solana.Pubkey) -> (u8, paykit.solana.Pubkey) needs { paykit.rpc.Rpc } fails { Error } {
+priv fn mint_metadata(r: PaymentRequirements, mint: paykit.core.Pubkey) -> (u8, paykit.core.Pubkey) needs { paykit.core.Rpc } fails { Error } {
     if r.decimals is .Some(decimals) && r.token_program is .Some(hint) {
-        let program = paykit.solana.Pubkey.parse(hint) catch { _ => fail .InvalidChallenge { detail: "unsupported token program" } }
-        if !program.is(paykit.solana.TOKEN_PROGRAM) && !program.is(paykit.solana.TOKEN_2022_PROGRAM) { fail .InvalidChallenge { detail: "unsupported token program" } }
+        let program = paykit.core.Pubkey.parse(hint) catch { _ => fail .InvalidChallenge { detail: "unsupported token program" } }
+        if !program.is(paykit.core.TOKEN_PROGRAM) && !program.is(paykit.core.TOKEN_2022_PROGRAM) { fail .InvalidChallenge { detail: "unsupported token program" } }
         return (decimals, program)
     }
-    let found = paykit.rpc.Rpc.account(mint) catch { error => fail .Rpc { error } }
+    let found = paykit.core.Rpc.account(mint) catch { error => fail .Rpc { error } }
     let .Some(account) = found else { fail .InvalidChallenge { detail: "failed to fetch mint account ${mint.to_base58()}" } }
     let owner = account.owner
-    if !owner.is(paykit.solana.TOKEN_PROGRAM) && !owner.is(paykit.solana.TOKEN_2022_PROGRAM) { fail .InvalidChallenge { detail: "${mint.to_base58()} is not an SPL token mint" } }
+    if !owner.is(paykit.core.TOKEN_PROGRAM) && !owner.is(paykit.core.TOKEN_2022_PROGRAM) { fail .InvalidChallenge { detail: "${mint.to_base58()} is not an SPL token mint" } }
     let .Some(decimals) = account.data.get_cloned(MINT_DECIMALS_OFFSET) else { fail .InvalidChallenge { detail: "${mint.to_base58()} is not an SPL token mint" } }
     let disagree = (r.decimals is .Some(hint) && hint != decimals) || (r.token_program is .Some(hint) && hint != owner.to_base58())
     if disagree { fail .InvalidChallenge { detail: "mint metadata hints disagree with the mint" } }
@@ -136,20 +136,20 @@ priv fn mint_metadata(r: PaymentRequirements, mint: paykit.solana.Pubkey) -> (u8
 /// The offer's `recentBlockhash` once the client's own RPC confirms it is live (a hash from
 /// another cluster would sign for that cluster); a missing or malformed hint is fetched instead,
 /// as the spec says. The Rust kit refuses a malformed hint; this follows the spec text.
-priv fn challenge_blockhash(hint: Option<str>) -> paykit.solana.Blockhash needs { paykit.rpc.Rpc } fails { Error } {
-    let parsed: Option<paykit.solana.Blockhash> = if hint is .Some(text) { (try paykit.solana.Blockhash.parse(text)).ok() } else { .None }
+priv fn challenge_blockhash(hint: Option<str>) -> paykit.core.Blockhash needs { paykit.core.Rpc } fails { Error } {
+    let parsed: Option<paykit.core.Blockhash> = if hint is .Some(text) { (try paykit.core.Blockhash.parse(text)).ok() } else { .None }
     let .Some(blockhash) = parsed else {
-        let latest = paykit.rpc.Rpc.latest_blockhash() catch { error => fail .Rpc { error } }
+        let latest = paykit.core.Rpc.latest_blockhash() catch { error => fail .Rpc { error } }
         return latest.blockhash
     }
-    let live = paykit.rpc.Rpc.is_blockhash_valid(blockhash) catch { error => fail .Rpc { error } }
+    let live = paykit.core.Rpc.is_blockhash_valid(blockhash) catch { error => fail .Rpc { error } }
     if !live { fail .InvalidChallenge { detail: "challenge recentBlockhash ${blockhash.to_base58()} is not a live blockhash on the client's cluster" } }
     blockhash
 }
 
 /// The one Memo every payment carries: the seller's `extra.memo`, else a random 16-byte nonce
 /// in hex, so otherwise identical payments stay distinct on-chain.
-priv fn memo_instruction(r: PaymentRequirements) -> paykit.solana.Instruction needs { std.sys.Random } fails { Error } {
+priv fn memo_instruction(r: PaymentRequirements) -> paykit.core.Instruction needs { std.sys.Random } fails { Error } {
     let data: Vec<u8> = if r.expected_memo() is .Some(memo) {
         if memo.len() > MAX_MEMO_BYTES { fail .MemoTooLong { bytes: memo.len() } }
         std.bytes.of_str(memo)
@@ -157,21 +157,21 @@ priv fn memo_instruction(r: PaymentRequirements) -> paykit.solana.Instruction ne
         let nonce = std.sys.Random.bytes(MEMO_NONCE_BYTES) catch { _ => fail .InvalidChallenge { detail: "Failed to generate nonce" } }
         std.bytes.of_str(std.enc.hex_str(nonce))
     }
-    paykit.solana.Instruction { program: paykit.solana.Pubkey.of(paykit.solana.MEMO_PROGRAM), accounts: [], data }
+    paykit.core.Instruction { program: paykit.core.Pubkey.of(paykit.core.MEMO_PROGRAM), accounts: [], data }
 }
 
 /// An idempotent ATA creation, funded by the sponsor, for every marked leg whose token account
 /// is not confirmed initialized. One bounded `getMultipleAccounts`; anything unconfirmed is
 /// created, as §5.4 requires. Returns how many were added.
-priv fn append_split_creations(mut instructions: Vec<paykit.solana.Instruction>, legs: Vec<PaymentLeg>, payer: paykit.solana.Pubkey, mint: paykit.solana.Pubkey, program: paykit.solana.Pubkey) -> u64 needs { paykit.rpc.Rpc } {
+priv fn append_split_creations(mut instructions: Vec<paykit.core.Instruction>, legs: Vec<PaymentLeg>, payer: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey) -> u64 needs { paykit.core.Rpc } {
     let marked: Vec<PaymentLeg> = []
     for leg in legs { if leg.ata_creation_required { marked.push(leg) } }
     if marked.is_empty() { return 0 }
     assert marked.len() <= MAX_SPLITS + 1
-    let addresses: Vec<paykit.solana.Pubkey> = []
-    for leg in marked { addresses.push(paykit.solana.associated_token_address(leg.owner, mint, program)) }
-    let read = try paykit.rpc.Rpc.accounts(addresses)
-    let accounts: Vec<Option<paykit.rpc.Account>> = match move read {
+    let addresses: Vec<paykit.core.Pubkey> = []
+    for leg in marked { addresses.push(paykit.core.associated_token_address(leg.owner, mint, program)) }
+    let read = try paykit.core.Rpc.accounts(addresses)
+    let accounts: Vec<Option<paykit.core.Account>> = match move read {
         .Ok(found) => if found.len() == marked.len() { move found } else { [] },
         .Err(_) => [],
     }
@@ -188,54 +188,54 @@ priv fn append_split_creations(mut instructions: Vec<paykit.solana.Instruction>,
 
 /// Initialized (or frozen) token state for `owner` and `mint` under `program`. A prefunded System
 /// account is not an ATA.
-priv fn initialized_token_account(account: paykit.rpc.Account, owner: paykit.solana.Pubkey, mint: paykit.solana.Pubkey, program: paykit.solana.Pubkey) -> bool {
+priv fn initialized_token_account(account: paykit.core.Account, owner: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey) -> bool {
     if account.owner != program || account.data.len() < TOKEN_ACCOUNT_LEN { return false }
     let data = account.data.view_of()
     let state = data[TOKEN_ACCOUNT_STATE_OFFSET]
     std.bytes.eq(data[0..32], mint.bytes) && std.bytes.eq(data[32..64], owner.bytes) && (state == TOKEN_ACCOUNT_INITIALIZED || state == TOKEN_ACCOUNT_FROZEN)
 }
 
-pub fn create_idempotent(payer: paykit.solana.Pubkey, owner: paykit.solana.Pubkey, mint: paykit.solana.Pubkey, program: paykit.solana.Pubkey) -> paykit.solana.Instruction {
-    paykit.solana.Instruction {
-        program: paykit.solana.Pubkey.of(paykit.solana.ASSOCIATED_TOKEN_PROGRAM)
+pub fn create_idempotent(payer: paykit.core.Pubkey, owner: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey) -> paykit.core.Instruction {
+    paykit.core.Instruction {
+        program: paykit.core.Pubkey.of(paykit.core.ASSOCIATED_TOKEN_PROGRAM)
         accounts: [
-            paykit.solana.AccountMeta.writable(payer, true),
-            paykit.solana.AccountMeta.writable(paykit.solana.associated_token_address(owner, mint, program), false),
-            paykit.solana.AccountMeta.readonly(owner, false),
-            paykit.solana.AccountMeta.readonly(mint, false),
-            paykit.solana.AccountMeta.readonly(paykit.solana.Pubkey.zero(), false),
-            paykit.solana.AccountMeta.readonly(program, false),
+            paykit.core.AccountMeta.writable(payer, true),
+            paykit.core.AccountMeta.writable(paykit.core.associated_token_address(owner, mint, program), false),
+            paykit.core.AccountMeta.readonly(owner, false),
+            paykit.core.AccountMeta.readonly(mint, false),
+            paykit.core.AccountMeta.readonly(paykit.core.Pubkey.zero(), false),
+            paykit.core.AccountMeta.readonly(program, false),
         ]
         data: [CREATE_IDEMPOTENT_TAG]
     }
 }
 
 /// TransferChecked from the authority's ATA to the owner's ATA.
-pub fn transfer_checked(authority: paykit.solana.Pubkey, owner: paykit.solana.Pubkey, mint: paykit.solana.Pubkey, program: paykit.solana.Pubkey, amount: u64, decimals: u8) -> paykit.solana.Instruction {
+pub fn transfer_checked(authority: paykit.core.Pubkey, owner: paykit.core.Pubkey, mint: paykit.core.Pubkey, program: paykit.core.Pubkey, amount: u64, decimals: u8) -> paykit.core.Instruction {
     let data = std.bytes.Bytes.with_capacity(TRANSFER_CHECKED_DATA_BYTES)
     data.push_byte(TRANSFER_CHECKED_TAG)
     data.push_u64_le(amount)
     data.push_byte(decimals)
-    paykit.solana.Instruction {
+    paykit.core.Instruction {
         program
         accounts: [
-            paykit.solana.AccountMeta.writable(paykit.solana.associated_token_address(authority, mint, program), false),
-            paykit.solana.AccountMeta.readonly(mint, false),
-            paykit.solana.AccountMeta.writable(paykit.solana.associated_token_address(owner, mint, program), false),
-            paykit.solana.AccountMeta.readonly(authority, true),
+            paykit.core.AccountMeta.writable(paykit.core.associated_token_address(authority, mint, program), false),
+            paykit.core.AccountMeta.readonly(mint, false),
+            paykit.core.AccountMeta.writable(paykit.core.associated_token_address(owner, mint, program), false),
+            paykit.core.AccountMeta.readonly(authority, true),
         ]
         data: std.bytes.Bytes.into_vec(move data)
     }
 }
 
 /// A System Program transfer (native SOL offers).
-pub fn system_transfer(from: paykit.solana.Pubkey, to: paykit.solana.Pubkey, lamports: u64) -> paykit.solana.Instruction {
+pub fn system_transfer(from: paykit.core.Pubkey, to: paykit.core.Pubkey, lamports: u64) -> paykit.core.Instruction {
     let data = std.bytes.Bytes.with_capacity(12)
     data.push_u32_le(2)
     data.push_u64_le(lamports)
-    paykit.solana.Instruction {
-        program: paykit.solana.Pubkey.zero()
-        accounts: [paykit.solana.AccountMeta.writable(from, true), paykit.solana.AccountMeta.writable(to, false)]
+    paykit.core.Instruction {
+        program: paykit.core.Pubkey.zero()
+        accounts: [paykit.core.AccountMeta.writable(from, true), paykit.core.AccountMeta.writable(to, false)]
         data: std.bytes.Bytes.into_vec(move data)
     }
 }

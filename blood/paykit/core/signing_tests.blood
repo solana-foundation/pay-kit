@@ -1,14 +1,14 @@
-namespace paykit.crypto
+namespace paykit.core
 
 /// The same signer through Blood's std.crypto, only to cross-check libsodium.
 priv layer StdSigner(move seed: [u8; 32]): Signer {
-    fn public_key() -> paykit.solana.Pubkey fails { SignError } { paykit.solana.Pubkey { bytes: std.crypto.ed25519_public(seed) } }
-    fn sign(message: [u8]) -> paykit.solana.Signature fails { SignError } {
-        paykit.solana.Signature { bytes: std.crypto.ed25519_sign_bytes(seed, message) }
+    fn public_key() -> Pubkey fails { SignError } { Pubkey { bytes: std.crypto.ed25519_public(seed) } }
+    fn sign(message: [u8]) -> Signature fails { SignError } {
+        Signature { bytes: std.crypto.ed25519_sign_bytes(seed, message) }
     }
 }
 
-priv fn signed_by_current(message: [u8]) -> (paykit.solana.Pubkey, paykit.solana.Signature) needs { Signer } fails { SignError } {
+priv fn signed_by_current(message: [u8]) -> (Pubkey, Signature) needs { Signer } fails { SignError } {
     (Signer.public_key()?, Signer.sign(message)?)
 }
 

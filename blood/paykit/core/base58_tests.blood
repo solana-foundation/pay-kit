@@ -1,4 +1,4 @@
-namespace paykit.base58
+namespace paykit.core.base58
 
 test "known Solana addresses round trip" {
     let system: [u8; 32] = [0; 32]

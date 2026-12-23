@@ -1,7 +1,7 @@
 /// The Solana JSON-RPC calls this SDK makes, as a service: the client reads blockhashes, mints
 /// and token accounts; the server sends and confirms. `Rpc.Http` is the real one; tests provide
 /// their own with only the ops they need.
-namespace paykit.rpc
+namespace paykit.core
 
 /// The largest JSON-RPC response read: a page of accounts is far smaller.
 pub const MAX_RESPONSE_BYTES: u64 = 1_048_576
@@ -25,14 +25,14 @@ pub enum RpcError {
 
 @derive(Eq, Show)
 pub struct Account {
-    pub owner: paykit.solana.Pubkey
+    pub owner: Pubkey
     pub lamports: u64
     pub data: Vec<u8>
 }
 
 @derive(Copy, Eq, Show)
 pub struct LatestBlockhash {
-    pub blockhash: paykit.solana.Blockhash
+    pub blockhash: Blockhash
     pub last_valid_block_height: u64
 }
 
@@ -50,11 +50,11 @@ pub enum SignatureStatus {
 
 pub service Rpc {
     fn latest_blockhash() -> LatestBlockhash fails { RpcError };
-    fn account(key: paykit.solana.Pubkey) -> Option<Account> fails { RpcError };
-    fn accounts(keys: Vec<paykit.solana.Pubkey>) -> Vec<Option<Account>> fails { RpcError };
-    fn is_blockhash_valid(blockhash: paykit.solana.Blockhash) -> bool fails { RpcError };
-    fn send_transaction(wire_base64: str) -> paykit.solana.Signature fails { RpcError };
-    fn signature_status(signature: paykit.solana.Signature) -> SignatureStatus fails { RpcError };
+    fn account(key: Pubkey) -> Option<Account> fails { RpcError };
+    fn accounts(keys: Vec<Pubkey>) -> Vec<Option<Account>> fails { RpcError };
+    fn is_blockhash_valid(blockhash: Blockhash) -> bool fails { RpcError };
+    fn send_transaction(wire_base64: str) -> Signature fails { RpcError };
+    fn signature_status(signature: Signature) -> SignatureStatus fails { RpcError };
 }
 
 /// The network a program needs for `Rpc.Http`.
@@ -85,13 +85,13 @@ pub layer Rpc.Http(move url: str): Rpc needs { http.Client } {
         let result = call(url, "getLatestBlockhash", "[{\"commitment\":\"confirmed\"}]")?
         parse_latest_blockhash(result)?
     }
-    fn account(key: paykit.solana.Pubkey) -> Option<Account> fails { RpcError } {
+    fn account(key: Pubkey) -> Option<Account> fails { RpcError } {
         let params = "[\"${key.to_base58()}\",{\"encoding\":\"base64\",\"commitment\":\"confirmed\"}]"
         let result = call(url, "getAccountInfo", params)?
         let value = field(result, "value")?
         parse_account(value)?
     }
-    fn accounts(keys: Vec<paykit.solana.Pubkey>) -> Vec<Option<Account>> fails { RpcError } {
+    fn accounts(keys: Vec<Pubkey>) -> Vec<Option<Account>> fails { RpcError } {
         if keys.len() > MAX_ACCOUNTS_PER_CALL { fail .Malformed { detail: "${keys.len()} accounts exceed the $MAX_ACCOUNTS_PER_CALL per call" } }
         let names: Vec<str> = []
         for key in keys { names.push("\"${key.to_base58()}\"") }
@@ -99,20 +99,20 @@ pub layer Rpc.Http(move url: str): Rpc needs { http.Client } {
         let result = call(url, "getMultipleAccounts", params)?
         parse_accounts(field(result, "value")?, keys.len())?
     }
-    fn is_blockhash_valid(blockhash: paykit.solana.Blockhash) -> bool fails { RpcError } {
+    fn is_blockhash_valid(blockhash: Blockhash) -> bool fails { RpcError } {
         let params = "[\"${blockhash.to_base58()}\",{\"commitment\":\"confirmed\"}]"
         let result = call(url, "isBlockhashValid", params)?
         field(result, "value")?.as_bool() ?? false
     }
-    fn send_transaction(wire_base64: str) -> paykit.solana.Signature fails { RpcError } {
+    fn send_transaction(wire_base64: str) -> Signature fails { RpcError } {
         let params = "[\"$wire_base64\",{\"encoding\":\"base64\",\"preflightCommitment\":\"confirmed\"}]"
         let result = call(url, "sendTransaction", params)?
         let text = result.as_str() ?? ""
-        let bytes = paykit.base58.decode(text) catch { _ => fail .Malformed { detail: "sendTransaction returned no signature" } }
+        let bytes = paykit.core.base58.decode(text) catch { _ => fail .Malformed { detail: "sendTransaction returned no signature" } }
         if bytes.len() != 64 { fail .Malformed { detail: "sendTransaction returned no signature" } }
-        paykit.solana.Signature.from_slice(bytes)
+        Signature.from_slice(bytes)
     }
-    fn signature_status(signature: paykit.solana.Signature) -> SignatureStatus fails { RpcError } {
+    fn signature_status(signature: Signature) -> SignatureStatus fails { RpcError } {
         let params = "[[\"${signature.to_base58()}\"],{\"searchTransactionHistory\":true}]"
         let result = call(url, "getSignatureStatuses", params)?
         let values = field(result, "value")?
@@ -145,7 +145,7 @@ priv fn field(value: std.json.Value, key: str) -> std.json.Value fails { RpcErro
 priv fn parse_latest_blockhash(result: std.json.Value) -> LatestBlockhash fails { RpcError } {
     let value = field(result, "value")?
     let text = field(value, "blockhash")?.as_str() ?? ""
-    let blockhash = paykit.solana.Blockhash.parse(text) catch { _ => fail .Malformed { detail: "blockhash $text" } }
+    let blockhash = Blockhash.parse(text) catch { _ => fail .Malformed { detail: "blockhash $text" } }
     let height = field(value, "lastValidBlockHeight")?.as_u64() ?? 0
     LatestBlockhash { blockhash, last_valid_block_height: height }
 }
@@ -154,7 +154,7 @@ priv fn parse_latest_blockhash(result: std.json.Value) -> LatestBlockhash fails 
 pub fn parse_account(value: std.json.Value) -> Option<Account> fails { RpcError } {
     if value.is_null() { return .None }
     let owner_text = field(value, "owner")?.as_str() ?? ""
-    let owner = paykit.solana.Pubkey.parse(owner_text) catch { _ => fail .Malformed { detail: "account owner $owner_text" } }
+    let owner = Pubkey.parse(owner_text) catch { _ => fail .Malformed { detail: "account owner $owner_text" } }
     let lamports = field(value, "lamports")?.as_u64() ?? 0
     let data_field = field(value, "data")?
     let .Some(encoded) = data_field.at_view(0) else { fail .Malformed { detail: "account data is not [data, encoding]" } }

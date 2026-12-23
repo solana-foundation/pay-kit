@@ -88,7 +88,7 @@ pub enum Error {
     Refused { reason: Reason, detail: str }
     /// The transaction payload does not decode or its envelope is refused
     /// ("Invalid transaction payload: ...").
-    InvalidTransactionPayload { error: paykit.solana.TxError }
+    InvalidTransactionPayload { error: paykit.core.TxError }
     /// The payment header or 402 body is not the x402 JSON it should be.
     InvalidPaymentRequired { detail: str }
     UnsupportedX402Version { version: u64 }
@@ -114,10 +114,10 @@ pub enum Error {
     /// The client cannot build an advertised version, or the advertisement is malformed.
     UnsupportedVersion { detail: str }
     /// The transaction does not compile or is over its version's limits.
-    BuildFailed { error: paykit.solana.TxError }
+    BuildFailed { error: paykit.core.TxError }
     MemoTooLong { bytes: u64 }
-    Rpc { error: paykit.rpc.RpcError }
-    Sign { error: paykit.crypto.SignError }
+    Rpc { error: paykit.core.RpcError }
+    Sign { error: paykit.core.SignError }
     /// The server's route is configured wrong (refused at configuration, not per payment).
     Config { detail: str }
     /// This payment was already settled once.

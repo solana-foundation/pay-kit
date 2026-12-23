@@ -3,7 +3,10 @@
 ///
 /// The default backend is libsodium (`Signer.Sodium`, `Verifier.Sodium`). Blood's own
 /// `std.crypto` Ed25519 is unaudited and only cross-checks it in tests.
-namespace paykit.crypto
+///
+/// `sign_slot` fills the signer's required slot in a transaction, as the Rust kit's
+/// `core/signing.rs`.
+namespace paykit.core
 
 /// A signing backend refused or could not sign.
 @derive(Copy, Eq, Show)
@@ -14,28 +17,28 @@ pub struct SignError {
 /// One Ed25519 key that signs: a local seed, a KMS or a wallet. The only extension point a
 /// wallet needs.
 pub service Signer {
-    fn public_key() -> paykit.solana.Pubkey fails { SignError };
-    fn sign(message: [u8]) -> paykit.solana.Signature fails { SignError };
+    fn public_key() -> Pubkey fails { SignError };
+    fn sign(message: [u8]) -> Signature fails { SignError };
 }
 
 /// Checks Ed25519 signatures over Solana messages.
 pub service Verifier {
-    fn verify(key: paykit.solana.Pubkey, message: [u8], signature: paykit.solana.Signature) -> bool;
+    fn verify(key: Pubkey, message: [u8], signature: Signature) -> bool;
 }
 
 /// Signs with a 32-byte seed through libsodium.
 pub layer Signer.Sodium(move seed: [u8; 32]): Signer needs { Sodium } {
-    fn public_key() -> paykit.solana.Pubkey fails { SignError } { sodium_public_key(seed)? }
-    fn sign(message: [u8]) -> paykit.solana.Signature fails { SignError } { sodium_sign(seed, message)? }
+    fn public_key() -> Pubkey fails { SignError } { sodium_public_key(seed)? }
+    fn sign(message: [u8]) -> Signature fails { SignError } { sodium_sign(seed, message)? }
 }
 
 pub layer Verifier.Sodium: Verifier needs { Sodium } {
-    fn verify(key: paykit.solana.Pubkey, message: [u8], signature: paykit.solana.Signature) -> bool {
+    fn verify(key: Pubkey, message: [u8], signature: Signature) -> bool {
         sodium_verify(key, message, signature)
     }
 }
 
-/// What every program that signs or verifies provides: `provide { paykit.crypto.Ed25519, ... }`.
+/// What every program that signs or verifies provides: `provide { Ed25519, ... }`.
 pub bundle Ed25519 = { Sodium, Verifier.Sodium }
 
 /// A Solana keypair file's 64 bytes are the seed followed by the public key; the seed is the key.
@@ -44,4 +47,18 @@ pub fn seed_of_keypair(keypair: [u8]) -> Option<[u8; 32]> {
     let seed: [u8; 32] = [0; 32]
     for i in 0..32 { seed[i] = keypair[i] }
     .Some(seed)
+}
+
+/// Fills `signer`'s required slot. Fails when the signer is not a required signer.
+pub fn sign_slot(mut tx: Transaction) needs { Signer } fails { TxError, SignError } {
+    let key = Signer.public_key()?
+    let required = tx.message.header.required_signatures.to_u64()
+    for index in 0..required {
+        if tx.message.keys[index] == key {
+            let signature = Signer.sign(tx.message.serialize())?
+            tx.signatures.items.set(index, signature)
+            return
+        }
+    }
+    fail TxError.new(.Signature, "signer ${key.to_base58()} is not a required signer of the transaction")
 }

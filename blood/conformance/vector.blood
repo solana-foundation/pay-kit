@@ -34,7 +34,7 @@ priv fn unsupported(id: str, detail: str) -> std.json.Value {
 }
 
 /// The result for one vector: an SDK refusal is an ordinary reject.
-pub fn run_vector(vector: std.json.Value) -> std.json.Value needs { paykit.crypto.Ed25519, paykit.rpc.Network } {
+pub fn run_vector(vector: std.json.Value) -> std.json.Value needs { paykit.core.Ed25519, paykit.core.Network } {
     let id = str_of(vector, "id")
     let intent = str_of(vector, "intent")
     let mode = str_of(vector, "mode")
@@ -57,17 +57,17 @@ priv fn shape_fields(header: str) -> Vec<(str, std.json.Value)> {
 
 /// The client: the vector names the offer, the SDK reads the mint and blockhash over the fixture
 /// RPC, builds and signs.
-priv fn build(input: std.json.Value) -> Vec<(str, std.json.Value)> needs { paykit.crypto.Ed25519, paykit.rpc.Network } fails { paykit.x402.Error } {
+priv fn build(input: std.json.Value) -> Vec<(str, std.json.Value)> needs { paykit.core.Ed25519, paykit.core.Network } fails { paykit.x402.Error } {
     let offer = paykit.x402.read_offer(paykit.x402.json_get(input, "x402Offer") ?? std.json.Value.Null)?
     let keypair: Vec<u8> = []
     if present(input, "signerSecretKey") is .Some(.List { items }) {
         for i in 0..items.len() { keypair.push((paykit.x402.json_as_u64(items.get(i)) ?? 256).to_u8()) }
     }
-    let .Some(seed) = paykit.crypto.seed_of_keypair(keypair) else { fail .Config { detail: "signerSecretKey must be 64 bytes" } }
-    let max_version: Option<paykit.solana.TxVersion> = if present(input, "signerMaxTransactionVersion") is .Some(v) && paykit.x402.json_as_u64(v) is .Some(n) { paykit.solana.TxVersion.from_number(n) } else { .None }
+    let .Some(seed) = paykit.core.seed_of_keypair(keypair) else { fail .Config { detail: "signerSecretKey must be 64 bytes" } }
+    let max_version: Option<paykit.core.TxVersion> = if present(input, "signerMaxTransactionVersion") is .Some(v) && paykit.x402.json_as_u64(v) is .Some(n) { paykit.core.TxVersion.from_number(n) } else { .None }
     let url = str_of(input, "rpcUrl")
     let legacy = present(input, "x402Version") is .Some(v) && paykit.x402.json_as_u64(v) == .Some(1)
-    let header = provide { http.ClientFetch(paykit.rpc.fetch_config(url)), paykit.rpc.Rpc.Http(url.clone()), paykit.crypto.Signer.Sodium(seed) } {
+    let header = provide { http.ClientFetch(paykit.core.fetch_config(url)), paykit.core.Rpc.Http(url.clone()), paykit.core.Signer.Sodium(seed) } {
         if legacy {
             paykit.x402.build_payment_header_v1(offer, max_version)?
         } else {
@@ -82,10 +82,10 @@ priv fn build(input: std.json.Value) -> Vec<(str, std.json.Value)> needs { payki
 
 /// The server: a route configured as an operator would (decimals read from the mint), then the
 /// pre-broadcast verification of the vector's payment header. Nothing is signed or sent.
-priv fn verify(input: std.json.Value) -> Vec<(str, std.json.Value)> needs { paykit.crypto.Ed25519, paykit.rpc.Network } fails { paykit.x402.Error } {
+priv fn verify(input: std.json.Value) -> Vec<(str, std.json.Value)> needs { paykit.core.Ed25519, paykit.core.Network } fails { paykit.x402.Error } {
     let url = str_of(input, "rpcUrl")
     let header = str_of(input, "x402PaymentHeader")
-    provide { http.ClientFetch(paykit.rpc.fetch_config(url)), paykit.rpc.Rpc.Http(url.clone()) } {
+    provide { http.ClientFetch(paykit.core.fetch_config(url)), paykit.core.Rpc.Http(url.clone()) } {
         let currency = paykit.x402.CurrencyConfig.from_chain(str_of(input, "x402ServerCurrency"))?
         let requires_id = present(input, "x402ServerRequiresPaymentIdentifier") is .Some(.Bool(true))
         let server = paykit.x402.Exact.new(paykit.x402.ExactConfig {

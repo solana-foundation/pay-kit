@@ -1,4 +1,4 @@
-namespace paykit.solana
+namespace paykit.core
 
 /// A version-0 transfer the Rust kit built and signed (conformance vector
 /// `x402-exact-v2-verify-accept`): fee-payer slot empty, client slot signed.

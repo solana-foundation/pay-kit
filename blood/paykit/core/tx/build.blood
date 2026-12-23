@@ -1,4 +1,7 @@
-namespace paykit.solana
+/// Compile instructions into an unsigned transaction of a given version, with the compute budget
+/// encoded the way that version carries it, and the version's wire limits enforced before any
+/// signer is involved. Mirrors the Rust kit's `core/tx/build.rs`.
+namespace paykit.core
 
 /// The flags a key collects across every instruction that names it.
 @derive(Copy, Eq)
@@ -64,4 +67,41 @@ pub fn compile(format: MessageFormat, payer: Pubkey, instructions: Vec<Instructi
         compiled.push(CompiledInstruction { program_index: index_of(keys, ix.program), accounts, data: ix.data.clone() })
     }
     Message { format, header, keys, recent_blockhash, instructions: compiled, config }
+}
+
+/// Compiles an unsigned transaction of `version` with the budget encoded the way that version
+/// carries it, and the version's limits enforced before any signer is involved.
+pub fn build_unsigned(version: TxVersion, payer: Pubkey, instructions: Vec<Instruction>, recent_blockhash: Blockhash, budget: ComputeBudget) -> Transaction fails { TxError } {
+    let message = match version {
+        .V0 => {
+            let with_budget = budget.instructions()
+            for ix in instructions { with_budget.push(ix.clone()) }
+            compile(.V0, payer, with_budget, recent_blockhash, TxConfig {})?
+        },
+        .V1 => {
+            if instructions.len() > V1_MAX_INSTRUCTIONS { fail TxError.new(.OverLimit, "version 1 transaction has ${instructions.len()} instructions, over the limit of $V1_MAX_INSTRUCTIONS") }
+            compile(.V1, payer, instructions, recent_blockhash, budget.v1_config())?
+        },
+    }
+    let signatures: Vec<Signature> = []
+    for _ in 0..message.header.required_signatures.to_u64() { signatures.push(Signature.empty()) }
+    let tx = Transaction { signatures, message }
+    check_limits(tx, version)?
+    tx
+}
+
+/// The version's size, account, instruction and signature limits.
+pub fn check_limits(tx: Transaction, version: TxVersion) fails { TxError } {
+    let size = tx.serialize().len()
+    let v = version.number()
+    let max_bytes = if version == .V1 { MAX_WIRE_BYTES } else { PACKET_DATA_BYTES }
+    if size > max_bytes { fail TxError.new(.OverLimit, "version $v transaction is $size bytes, over the $max_bytes-byte limit") }
+    let accounts = tx.message.keys.len()
+    let max_accounts = if version == .V1 { V1_MAX_ADDRESSES } else { MAX_TX_ACCOUNT_LOCKS }
+    if accounts > max_accounts { fail TxError.new(.OverLimit, "version $v transaction has $accounts accounts, over the limit of $max_accounts") }
+    if version != .V1 { return }
+    let count = tx.message.instructions.len()
+    if count > V1_MAX_INSTRUCTIONS { fail TxError.new(.OverLimit, "version $v transaction has $count instructions, over the limit of $V1_MAX_INSTRUCTIONS") }
+    let signers = tx.message.header.required_signatures.to_u64()
+    if signers > V1_MAX_SIGNATURES { fail TxError.new(.OverLimit, "version $v transaction requires $signers signatures, over the limit of $V1_MAX_SIGNATURES") }
 }

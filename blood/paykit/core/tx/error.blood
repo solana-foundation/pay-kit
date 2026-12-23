@@ -1,4 +1,4 @@
-namespace paykit.solana
+namespace paykit.core
 
 /// Why a transaction was refused by the codec or the envelope policy. The kind says which rule;
 /// the detail is the Rust kit's wording so logs read the same across SDKs.

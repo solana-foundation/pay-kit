@@ -1,16 +1,6 @@
 /// Transactions: instructions, their compiled form, and legacy, version-0 and version-1 messages
-/// (SIMD-0385). Mirrors `rust/crates/kit/src/core/tx`.
-namespace paykit.solana
-
-/// The largest transaction of any version (version 1); larger input is refused before decoding.
-pub const MAX_WIRE_BYTES: u64 = 4096
-/// The legacy / version-0 packet limit (1280 - 40 - 8).
-pub const PACKET_DATA_BYTES: u64 = 1232
-/// The legacy / version-0 account lock limit.
-pub const MAX_TX_ACCOUNT_LOCKS: u64 = 64
-pub const V1_MAX_ADDRESSES: u64 = 64
-pub const V1_MAX_INSTRUCTIONS: u64 = 64
-pub const V1_MAX_SIGNATURES: u64 = 12
+/// (SIMD-0385). Mirrors the message types the Rust kit takes from `solana-message`.
+namespace paykit.core
 
 pub const SIGNATURE_BYTES: u64 = 64
 pub const KEY_BYTES: u64 = 32
@@ -67,17 +57,6 @@ pub struct MessageHeader {
 /// The wire format a message was decoded from or is built in.
 @derive(Copy, Eq, Show)
 pub enum MessageFormat { Legacy, V0, V1 }
-
-/// A message version as policy sees it: legacy is policed as version 0.
-@derive(Copy, Eq, Ord, Show)
-pub enum TxVersion { V0, V1 }
-
-pub fn TxVersion.number(version: TxVersion) -> u8 {
-    match version {
-        .V0 => 0,
-        .V1 => 1,
-    }
-}
 
 /// The version-1 header compute budget. `.None` is a bit absent from the mask.
 @derive(Copy, Eq, Show)

@@ -1,7 +1,7 @@
 /// The wire codec: messages and transactions to bytes and back. Decoding is canonical, as the
 /// Rust kit's `decode_bytes`: the result must re-encode to exactly the input, so trailing bytes and
 /// non-canonical lengths are refused.
-namespace paykit.solana
+namespace paykit.core
 
 // --- Encoding ---
 

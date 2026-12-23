@@ -1,6 +1,7 @@
 /// Solana's fixed-size values: account keys, blockhashes and signatures, and the programs this
-/// SDK names.
-namespace paykit.solana
+/// SDK names. The Rust kit takes these from the `solana-pubkey`, `solana-hash` and
+/// `solana-signature` crates.
+namespace paykit.core
 
 /// A 32-byte account address.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -39,7 +40,7 @@ pub fn Pubkey.zero() -> Pubkey { Pubkey { bytes: [0; 32] } }
 
 /// Parses a base58 address. Only exactly 32 decoded bytes are a key.
 pub fn Pubkey.parse(text: str) -> Pubkey fails { InvalidPubkey } {
-    let bytes = paykit.base58.decode_32(text) catch {
+    let bytes = paykit.core.base58.decode_32(text) catch {
         _ => fail InvalidPubkey { text: text.clone() },
     }
     Pubkey { bytes }
@@ -62,7 +63,7 @@ pub fn Pubkey.from_slice(bytes: [u8]) -> Pubkey requires bytes.len() == 32 {
     Pubkey { bytes: out }
 }
 
-pub fn Pubkey.to_base58(key: Pubkey) -> str { paykit.base58.encode(key.bytes) }
+pub fn Pubkey.to_base58(key: Pubkey) -> str { paykit.core.base58.encode(key.bytes) }
 
 pub fn Pubkey.is(key: Pubkey, text: str) -> bool { key == Pubkey.of(text) }
 
@@ -70,7 +71,7 @@ pub fn Blockhash.parse(text: str) -> Blockhash fails { InvalidPubkey } {
     Blockhash { bytes: Pubkey.parse(text)?.bytes }
 }
 
-pub fn Blockhash.to_base58(hash: Blockhash) -> str { paykit.base58.encode(hash.bytes) }
+pub fn Blockhash.to_base58(hash: Blockhash) -> str { paykit.core.base58.encode(hash.bytes) }
 
 pub fn Signature.empty() -> Signature { Signature { bytes: [0; 64] } }
 
@@ -82,4 +83,4 @@ pub fn Signature.from_slice(bytes: [u8]) -> Signature requires bytes.len() == 64
     Signature { bytes: out }
 }
 
-pub fn Signature.to_base58(signature: Signature) -> str { paykit.base58.encode(signature.bytes) }
+pub fn Signature.to_base58(signature: Signature) -> str { paykit.core.base58.encode(signature.bytes) }

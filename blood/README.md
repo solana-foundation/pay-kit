@@ -63,12 +63,12 @@ Everything outside the program is a Blood service, so tests swap in their own la
 
 | Service | What it is | Real layer |
 | --- | --- | --- |
-| `paykit.crypto.Signer` | one Ed25519 key that signs | `Signer.Sodium(seed)` |
-| `paykit.crypto.Verifier` | Ed25519 verification | `Verifier.Sodium` (in the `Ed25519` bundle) |
-| `paykit.rpc.Rpc` | the Solana JSON-RPC calls the SDK makes | `Rpc.Http(url)` over `pkg/http` |
-| `paykit.x402.ReplayStore` | settled payment signatures | `ReplayStore.Memory` (one process) |
+| `paykit.core.Signer` | one Ed25519 key that signs | `Signer.Sodium(seed)` |
+| `paykit.core.Verifier` | Ed25519 verification | `Verifier.Sodium` (in the `Ed25519` bundle) |
+| `paykit.core.Rpc` | the Solana JSON-RPC calls the SDK makes | `Rpc.Http(url)` over `pkg/http` |
+| `paykit.core.ReplayStore` | settled payment signatures | `ReplayStore.Memory` (one process) |
 
-`paykit.rpc.Network` bundles the host services `Rpc.Http` runs on. `paykit.rpc.fetch_config(url)`
+`paykit.core.Network` bundles the host services `Rpc.Http` runs on. `paykit.core.fetch_config(url)`
 allows plain `http://` only for a loopback RPC.
 
 ## Client
@@ -77,11 +77,11 @@ Pick an offer from a 402, then build the `PAYMENT-SIGNATURE` header:
 
 ```blood
 pub fn pay(headers: Vec<(str, str)>, body: str, rpc_url: str, seed: [u8; 32]) -> Option<str>
-    needs { paykit.crypto.Ed25519, paykit.rpc.Network }
+    needs { paykit.core.Ed25519, paykit.core.Network }
 {
     let selection = paykit.x402.ChallengeSelection { network: .Some("devnet"), currencies: .Some(["USDC"]) }
     let .Some(offer) = paykit.x402.select_offer(headers, .Some(body.clone()), selection) else { return .None }
-    provide { http.ClientFetch(paykit.rpc.fetch_config(rpc_url)), paykit.rpc.Rpc.Http(rpc_url.clone()), paykit.crypto.Signer.Sodium(seed) } {
+    provide { http.ClientFetch(paykit.core.fetch_config(rpc_url)), paykit.core.Rpc.Http(rpc_url.clone()), paykit.core.Signer.Sodium(seed) } {
         (try paykit.x402.build_payment_header(offer, .None, .None)).ok()
     }
 }
@@ -122,7 +122,7 @@ pub fn route() -> paykit.x402.Exact fails { paykit.x402.Error } {
 
 /// `Signer` is the fee payer's key.
 pub fn charge(header: str) -> str
-    needs { paykit.crypto.Ed25519, paykit.crypto.Signer, paykit.rpc.Rpc, paykit.x402.ReplayStore, std.sys.Clock }
+    needs { paykit.core.Ed25519, paykit.core.Signer, paykit.core.Rpc, paykit.core.ReplayStore, std.sys.Clock }
     fails { paykit.x402.Error }
 {
     let server = route()?

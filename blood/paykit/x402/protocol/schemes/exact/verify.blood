@@ -21,46 +21,46 @@ pub fn transfer_amount(data: [u8]) -> u64 requires data.len() >= 9 {
     value
 }
 
-priv fn transaction_failure(error: paykit.solana.TxError) -> Error {
+priv fn transaction_failure(error: paykit.core.TxError) -> Error {
     Error.refused_with(.Transaction, error.detail)
 }
 
-pub fn verify_exact_transaction(tx: paykit.solana.Transaction, r: PaymentRequirements, managed: Vec<paykit.solana.Pubkey>, policy: SplitPolicy) fails { Error } {
+pub fn verify_exact_transaction(tx: paykit.core.Transaction, r: PaymentRequirements, managed: Vec<paykit.core.Pubkey>, policy: SplitPolicy) fails { Error } {
     let message = tx.message
     let budgeted = message.version() == .V1
     if budgeted { verify_v1_config(message)? }
     verify_exact_instructions(message, r, managed, budgeted, policy)?
     // The sponsor pays whatever priority fee the limit and price add up to: bound the product.
-    paykit.solana.check_priority_fee(message, paykit.solana.MAX_SPONSORED_PRIORITY_FEE_LAMPORTS) catch {
+    paykit.core.check_priority_fee(message, paykit.core.MAX_SPONSORED_PRIORITY_FEE_LAMPORTS) catch {
         _ => fail Error.refused(.ComputePriceTooHigh),
     }
     verify_required_signers(message)?
 }
 
 /// The version-1 rules with their own reasons, then the shared header caps.
-priv fn verify_v1_config(message: paykit.solana.Message) fails { Error } {
+priv fn verify_v1_config(message: paykit.core.Message) fails { Error } {
     if message.has_compute_budget_instruction() { fail Error.refused(.V1ComputeBudgetInstruction) }
     if message.config.heap_size.is_some() { fail Error.refused(.V1HeapSize) }
     if message.config.compute_unit_limit.is_none() { fail Error.refused(.ComputeLimitInstruction) }
     if message.config.loaded_accounts_data_size_limit.is_none() { fail Error.refused(.LoadedAccountsDataSizeLimitMissing) }
-    let declared = paykit.solana.DeclaredBudget.of(message) catch { error => fail transaction_failure(error) }
+    let declared = paykit.core.DeclaredBudget.of(message) catch { error => fail transaction_failure(error) }
     if declared.unit_limit is .Some(limit) && limit > MAX_COMPUTE_UNIT_LIMIT { fail Error.refused(.ComputeLimitTooHigh) }
     if declared.unit_price_micro_lamports is .Some(price) && price > MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS { fail Error.refused(.ComputePriceTooHigh) }
     // What is left (a zero limit or loaded-data budget, one over the runtime maximum) is a
     // malformed header. §1.5 asks for the loaded-data budget to be set, not to be the maximum.
-    paykit.solana.check_v1_budget_caps_with(message, MAX_COMPUTE_UNIT_LIMIT, MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS, .Present) catch {
+    paykit.core.check_v1_budget_caps_with(message, MAX_COMPUTE_UNIT_LIMIT, MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS, .Present) catch {
         error => fail transaction_failure(error),
     }
 }
 
-priv fn is_token_program(key: paykit.solana.Pubkey) -> bool {
-    key.is(paykit.solana.TOKEN_PROGRAM) || key.is(paykit.solana.TOKEN_2022_PROGRAM)
+priv fn is_token_program(key: paykit.core.Pubkey) -> bool {
+    key.is(paykit.core.TOKEN_PROGRAM) || key.is(paykit.core.TOKEN_2022_PROGRAM)
 }
 
 /// Only the fee payer and the authority of the first TransferChecked may sign: each further
 /// required signature is a base fee the sponsor pays (§2.1.4).
-priv fn verify_required_signers(message: paykit.solana.Message) fails { Error } {
-    let authority: Option<paykit.solana.Pubkey> = .None
+priv fn verify_required_signers(message: paykit.core.Message) fails { Error } {
+    let authority: Option<paykit.core.Pubkey> = .None
     for ix in message.instructions {
         let .Some(program) = message.program_of(ix) else { continue }
         if !is_token_program(program) || ix.data.is_empty() || ix.data[0] != TRANSFER_CHECKED_TAG { continue }
@@ -88,11 +88,11 @@ priv fn unknown_reason(slot: u64) -> Reason {
 }
 
 /// Lighthouse instructions are checked and set aside; the rest keep their order.
-priv fn without_lighthouse(message: paykit.solana.Message, managed: Vec<paykit.solana.Pubkey>) -> Vec<paykit.solana.CompiledInstruction> fails { Error } {
-    let protocol: Vec<paykit.solana.CompiledInstruction> = []
+priv fn without_lighthouse(message: paykit.core.Message, managed: Vec<paykit.core.Pubkey>) -> Vec<paykit.core.CompiledInstruction> fails { Error } {
+    let protocol: Vec<paykit.core.CompiledInstruction> = []
     for ix in message.instructions {
         let .Some(program) = message.program_of(ix) else { fail Error.refused(.NoTransferInstruction) }
-        if !program.is(paykit.solana.LIGHTHOUSE_PROGRAM) {
+        if !program.is(paykit.core.LIGHTHOUSE_PROGRAM) {
             protocol.push(ix.clone())
             continue
         }
@@ -103,7 +103,7 @@ priv fn without_lighthouse(message: paykit.solana.Message, managed: Vec<paykit.s
     protocol
 }
 
-priv fn verify_exact_instructions(message: paykit.solana.Message, r: PaymentRequirements, managed: Vec<paykit.solana.Pubkey>, header_budget: bool, policy: SplitPolicy) fails { Error } {
+priv fn verify_exact_instructions(message: paykit.core.Message, r: PaymentRequirements, managed: Vec<paykit.core.Pubkey>, header_budget: bool, policy: SplitPolicy) fails { Error } {
     let protocol = without_lighthouse(message, managed)?
     let prefix: u64 = if header_budget { 0 } else { 2 }
     if protocol.len() < prefix + 1 { fail Error.refused(.InstructionsLength) }
@@ -120,17 +120,17 @@ priv fn verify_exact_instructions(message: paykit.solana.Message, r: PaymentRequ
         verify_fee_payer_isolation(message, message.instructions, managed)?
         for slot in 1..tail.len() {
             let .Some(program) = message.program_of(tail[slot]) else { fail Error.refused(.NoTransferInstruction) }
-            if !program.is(paykit.solana.MEMO_PROGRAM) { fail Error.refused(unknown_reason(slot - 1)) }
+            if !program.is(paykit.core.MEMO_PROGRAM) { fail Error.refused(unknown_reason(slot - 1)) }
         }
     }
     if r.expected_memo() is .Some(expected) { verify_expected_memo(message, tail, expected)? }
 }
 
 /// Exactly one Memo after the transfer, equal to `extra.memo`.
-priv fn verify_expected_memo(message: paykit.solana.Message, tail: Vec<paykit.solana.CompiledInstruction>, expected: str) fails { Error } {
+priv fn verify_expected_memo(message: paykit.core.Message, tail: Vec<paykit.core.CompiledInstruction>, expected: str) fails { Error } {
     let memos: Vec<Vec<u8>> = []
     for slot in 1..tail.len() {
-        if message.program_of(tail[slot]) is .Some(program) && program.is(paykit.solana.MEMO_PROGRAM) { memos.push(tail[slot].data.clone()) }
+        if message.program_of(tail[slot]) is .Some(program) && program.is(paykit.core.MEMO_PROGRAM) { memos.push(tail[slot].data.clone()) }
     }
     if memos.len() != 1 { fail Error.refused(.MemoCount) }
     let actual = std.text.from_utf8(memos[0]) catch { _ => fail Error.refused(.MemoMismatch) }
@@ -138,7 +138,7 @@ priv fn verify_expected_memo(message: paykit.solana.Message, tail: Vec<paykit.so
 }
 
 /// §2.1.1: the sponsor is never invoked and never named in an instruction's accounts.
-pub fn verify_fee_payer_isolation(message: paykit.solana.Message, instructions: Vec<paykit.solana.CompiledInstruction>, managed: Vec<paykit.solana.Pubkey>) fails { Error } {
+pub fn verify_fee_payer_isolation(message: paykit.core.Message, instructions: Vec<paykit.core.CompiledInstruction>, managed: Vec<paykit.core.Pubkey>) fails { Error } {
     if managed.is_empty() { return }
     for ix in instructions {
         let invoked = message.key_at(ix.program_index) is .Some(key) && managed.contains(key)
@@ -150,18 +150,18 @@ pub fn verify_fee_payer_isolation(message: paykit.solana.Message, instructions: 
     }
 }
 
-priv fn verify_compute_limit(message: paykit.solana.Message, ix: paykit.solana.CompiledInstruction) fails { Error } {
+priv fn verify_compute_limit(message: paykit.core.Message, ix: paykit.core.CompiledInstruction) fails { Error } {
     let .Some(program) = message.program_of(ix) else { fail Error.refused(.NoTransferInstruction) }
-    if !program.is(paykit.solana.COMPUTE_BUDGET_PROGRAM) || ix.data.len() != 5 || ix.data[0] != paykit.solana.SET_UNIT_LIMIT_TAG {
+    if !program.is(paykit.core.COMPUTE_BUDGET_PROGRAM) || ix.data.len() != 5 || ix.data[0] != paykit.core.SET_UNIT_LIMIT_TAG {
         fail Error.refused(.ComputeLimitInstruction)
     }
     let units = ix.data[1].to_u32() | (ix.data[2].to_u32() << 8) | (ix.data[3].to_u32() << 16) | (ix.data[4].to_u32() << 24)
     if units > MAX_COMPUTE_UNIT_LIMIT { fail Error.refused(.ComputeLimitTooHigh) }
 }
 
-priv fn verify_compute_price(message: paykit.solana.Message, ix: paykit.solana.CompiledInstruction) fails { Error } {
+priv fn verify_compute_price(message: paykit.core.Message, ix: paykit.core.CompiledInstruction) fails { Error } {
     let .Some(program) = message.program_of(ix) else { fail Error.refused(.NoTransferInstruction) }
-    if !program.is(paykit.solana.COMPUTE_BUDGET_PROGRAM) || ix.data.len() != 9 || ix.data[0] != paykit.solana.SET_UNIT_PRICE_TAG {
+    if !program.is(paykit.core.COMPUTE_BUDGET_PROGRAM) || ix.data.len() != 9 || ix.data[0] != paykit.core.SET_UNIT_PRICE_TAG {
         fail Error.refused(.ComputePriceInstruction)
     }
     if transfer_amount(ix.data) > MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS { fail Error.refused(.ComputePriceTooHigh) }
@@ -170,7 +170,7 @@ priv fn verify_compute_price(message: paykit.solana.Message, ix: paykit.solana.C
 /// One TransferChecked against the route: program, layout, an authority other than the fee
 /// payer, mint, destination ATA(payTo, mint, the instruction's program), at least the amount
 /// (§1.4 tolerates overpayment) and the mint's decimals.
-pub fn verify_transfer_instruction(message: paykit.solana.Message, ix: paykit.solana.CompiledInstruction, r: PaymentRequirements, managed: Vec<paykit.solana.Pubkey>) fails { Error } {
+pub fn verify_transfer_instruction(message: paykit.core.Message, ix: paykit.core.CompiledInstruction, r: PaymentRequirements, managed: Vec<paykit.core.Pubkey>) fails { Error } {
     let .Some(program) = message.program_of(ix) else { fail Error.refused(.NoTransferInstruction) }
     if !is_token_program(program) { fail Error.refused(.NoTransferInstruction) }
     if ix.accounts.len() < 4 || ix.data.len() != TRANSFER_CHECKED_DATA_BYTES || ix.data[0] != TRANSFER_CHECKED_TAG { fail Error.refused(.NoTransferInstruction) }
@@ -180,8 +180,8 @@ pub fn verify_transfer_instruction(message: paykit.solana.Message, ix: paykit.so
     if managed.contains(authority) { fail Error.refused(.FeePayerTransferringFunds) }
     let expected_mint = resolve_stablecoin_mint(r.currency, r.cluster) ?? r.currency.clone()
     if mint.to_base58() != expected_mint { fail Error.refused(.MintMismatch) }
-    let recipient = paykit.solana.Pubkey.parse(r.recipient) catch { _ => fail .InvalidField { field: "recipient", text: r.recipient.clone() } }
-    if destination != paykit.solana.associated_token_address(recipient, mint, program) { fail Error.refused(.RecipientMismatch) }
+    let recipient = paykit.core.Pubkey.parse(r.recipient) catch { _ => fail .InvalidField { field: "recipient", text: r.recipient.clone() } }
+    if destination != paykit.core.associated_token_address(recipient, mint, program) { fail Error.refused(.RecipientMismatch) }
     let expected_amount = std.num.parse_u64(r.amount) catch { _ => fail .InvalidField { field: "amount", text: r.amount.clone() } }
     if transfer_amount(ix.data) < expected_amount { fail Error.refused(.AmountMismatch) }
     let .Some(decimals) = r.decimals else { fail Error.refused(.DecimalsMissing) }

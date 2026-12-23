@@ -2,7 +2,7 @@
 ///
 /// Both directions are quadratic in the input, so both refuse inputs past a fixed bound: a
 /// signature (64 bytes, at most 88 characters) is the largest value Solana writes this way.
-namespace paykit.base58
+namespace paykit.core.base58
 
 /// The largest byte string encoded here: an Ed25519 signature.
 pub const MAX_DECODED_BYTES: u64 = 64

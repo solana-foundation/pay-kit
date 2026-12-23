@@ -26,7 +26,7 @@ priv fn reason_code(reason: paykit.x402.Reason) -> str {
     }
 }
 
-priv fn tx_code(error: paykit.solana.TxError) -> str {
+priv fn tx_code(error: paykit.core.TxError) -> str {
     match error.kind {
         .UnsupportedVersion => "unsupported-version",
         _ => "invalid-payload",

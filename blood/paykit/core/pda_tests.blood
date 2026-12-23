@@ -1,4 +1,4 @@
-namespace paykit.solana
+namespace paykit.core
 
 test "wallet keys are on the curve, derived addresses are not" {
     // The public key of seed [7; 32], a wallet.

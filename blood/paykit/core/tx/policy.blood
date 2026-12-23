@@ -1,17 +1,9 @@
-/// What every verifier checks before it reads an instruction, and how a client picks and builds
-/// a version. Mirrors `core/tx/policy.rs`, `version.rs` and `build.rs`.
-namespace paykit.solana
+/// What every verifier checks before it reads an instruction, and how a client picks a version.
+/// Mirrors the Rust kit's `core/tx/policy.rs`.
+namespace paykit.core
 
 /// The priority fee a sponsor pays at most, in lamports.
 pub const MAX_SPONSORED_PRIORITY_FEE_LAMPORTS: u64 = 2_000
-
-pub fn TxVersion.from_number(n: u64) -> Option<TxVersion> {
-    match n {
-        0 => .Some(.V0),
-        1 => .Some(.V1),
-        _ => .None,
-    }
-}
 
 priv fn version_list(versions: Vec<TxVersion>) -> str {
     let parts: Vec<str> = []
@@ -22,11 +14,6 @@ priv fn version_list(versions: Vec<TxVersion>) -> str {
 priv fn contains_version(versions: Vec<TxVersion>, version: TxVersion) -> bool {
     for v in versions { if v == version { return true } }
     false
-}
-
-/// The accepted set: `[0]` when nothing is advertised; a present, empty list accepts nothing.
-pub fn accepted_versions(advertised: Option<Vec<TxVersion>>) -> Vec<TxVersion> {
-    advertised.clone() ?? [.V0]
 }
 
 /// The highest advertised version the signer can sign (`max_signable` `.None`: every version).
@@ -46,22 +33,6 @@ pub fn negotiate(advertised: Option<Vec<TxVersion>>, max_signable: Option<TxVers
         fail TxError.new(.UnsupportedVersion, "the server accepts transaction versions [${version_list(accepted)}] but the signer signs up to version $max")
     }
     version
-}
-
-/// The version's size, account, instruction and signature limits.
-pub fn check_limits(tx: Transaction, version: TxVersion) fails { TxError } {
-    let size = tx.serialize().len()
-    let v = version.number()
-    let max_bytes = if version == .V1 { MAX_WIRE_BYTES } else { PACKET_DATA_BYTES }
-    if size > max_bytes { fail TxError.new(.OverLimit, "version $v transaction is $size bytes, over the $max_bytes-byte limit") }
-    let accounts = tx.message.keys.len()
-    let max_accounts = if version == .V1 { V1_MAX_ADDRESSES } else { MAX_TX_ACCOUNT_LOCKS }
-    if accounts > max_accounts { fail TxError.new(.OverLimit, "version $v transaction has $accounts accounts, over the limit of $max_accounts") }
-    if version != .V1 { return }
-    let count = tx.message.instructions.len()
-    if count > V1_MAX_INSTRUCTIONS { fail TxError.new(.OverLimit, "version $v transaction has $count instructions, over the limit of $V1_MAX_INSTRUCTIONS") }
-    let signers = tx.message.header.required_signatures.to_u64()
-    if signers > V1_MAX_SIGNATURES { fail TxError.new(.OverLimit, "version $v transaction requires $signers signatures, over the limit of $V1_MAX_SIGNATURES") }
 }
 
 /// Admits a decoded transaction: an accepted version (legacy is policed as version 0), no
@@ -122,7 +93,7 @@ pub fn check_priority_fee(message: Message, max_lamports: u64) -> u64 fails { Tx
 
 /// Every required signature verifies over the message, except the server fee payer's slot,
 /// which must be account zero and still empty (the server co-signs it).
-pub fn require_presigned(tx: Transaction, server_fee_payer: Option<Pubkey>) needs { paykit.crypto.Verifier } fails { TxError } {
+pub fn require_presigned(tx: Transaction, server_fee_payer: Option<Pubkey>) needs { Verifier } fails { TxError } {
     let required = tx.message.header.required_signatures.to_u64()
     if tx.signatures.len() != required || tx.message.keys.len() < required {
         fail TxError.new(.Signature, "transaction signature slots do not match its required signers")
@@ -135,7 +106,7 @@ pub fn require_presigned(tx: Transaction, server_fee_payer: Option<Pubkey>) need
             if index != 0 || !signature.is_empty() { fail TxError.new(.Signature, "fee-payer signature slot must be empty before server co-signing") }
             continue
         }
-        if !paykit.crypto.Verifier.verify(key, message, signature) {
+        if !Verifier.verify(key, message, signature) {
             fail TxError.new(.Signature, "invalid client transaction signature for required signer ${key.to_base58()}")
         }
     }
@@ -144,39 +115,4 @@ pub fn require_presigned(tx: Transaction, server_fee_payer: Option<Pubkey>) need
 /// The advertisement for an accepted set: absent when it is the default `[0]`.
 pub fn advertised(accepted: Vec<TxVersion>) -> Option<Vec<TxVersion>> {
     if accepted == [TxVersion.V0] { .None } else { .Some(accepted.clone()) }
-}
-
-/// Compiles an unsigned transaction of `version` with the budget encoded the way that version
-/// carries it, and the version's limits enforced before any signer is involved.
-pub fn build_unsigned(version: TxVersion, payer: Pubkey, instructions: Vec<Instruction>, recent_blockhash: Blockhash, budget: ComputeBudget) -> Transaction fails { TxError } {
-    let message = match version {
-        .V0 => {
-            let with_budget = budget.instructions()
-            for ix in instructions { with_budget.push(ix.clone()) }
-            compile(.V0, payer, with_budget, recent_blockhash, TxConfig {})?
-        },
-        .V1 => {
-            if instructions.len() > V1_MAX_INSTRUCTIONS { fail TxError.new(.OverLimit, "version 1 transaction has ${instructions.len()} instructions, over the limit of $V1_MAX_INSTRUCTIONS") }
-            compile(.V1, payer, instructions, recent_blockhash, budget.v1_config())?
-        },
-    }
-    let signatures: Vec<Signature> = []
-    for _ in 0..message.header.required_signatures.to_u64() { signatures.push(Signature.empty()) }
-    let tx = Transaction { signatures, message }
-    check_limits(tx, version)?
-    tx
-}
-
-/// Fills `signer`'s required slot. Fails when the signer is not a required signer.
-pub fn sign_slot(mut tx: Transaction) needs { paykit.crypto.Signer } fails { TxError, paykit.crypto.SignError } {
-    let key = paykit.crypto.Signer.public_key()?
-    let required = tx.message.header.required_signatures.to_u64()
-    for index in 0..required {
-        if tx.message.keys[index] == key {
-            let signature = paykit.crypto.Signer.sign(tx.message.serialize())?
-            tx.signatures.items.set(index, signature)
-            return
-        }
-    }
-    fail TxError.new(.Signature, "signer ${key.to_base58()} is not a required signer of the transaction")
 }

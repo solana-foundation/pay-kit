@@ -1,4 +1,4 @@
-namespace paykit.solana
+namespace paykit.core
 
 test "128-bit fee arithmetic does not wrap" {
     assert mul_div_ceil(20_000, 1, 1_000_000) == 1

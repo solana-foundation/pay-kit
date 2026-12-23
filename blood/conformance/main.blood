@@ -11,7 +11,7 @@ priv const MAX_LINE_BYTES: u64 = 8_388_608
 priv const READ_CHUNK_BYTES: u64 = 65_536
 
 /// What every case runs on: Ed25519, the network, randomness.
-priv bundle Host = { paykit.crypto.Ed25519, paykit.rpc.Network }
+priv bundle Host = { paykit.core.Ed25519, paykit.core.Network }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let serve = std.sys.Env.arg(0) == .Some("--serve")
@@ -26,7 +26,7 @@ priv fn write_line(line: str) -> bool needs { std.sys.Stdio } {
 
 /// Reads stdin until EOF, answering each complete line. A line over `MAX_LINE_BYTES` is answered
 /// with a bad-request error and skipped.
-priv fn serve_loop() -> u8 needs { std.sys.Stdio, paykit.crypto.Ed25519, paykit.rpc.Network } {
+priv fn serve_loop() -> u8 needs { std.sys.Stdio, paykit.core.Ed25519, paykit.core.Network } {
     let pending = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
     loop (open: bool = true) {
         let newline = std.bytes.find_byte(pending.view_of(), 0, pending.len(), '\n')
@@ -48,7 +48,7 @@ priv fn serve_loop() -> u8 needs { std.sys.Stdio, paykit.crypto.Ed25519, paykit.
 }
 
 /// ABI v1: one vector on stdin, one result line out.
-priv fn run_once() -> u8 needs { std.sys.Stdio, paykit.crypto.Ed25519, paykit.rpc.Network } {
+priv fn run_once() -> u8 needs { std.sys.Stdio, paykit.core.Ed25519, paykit.core.Network } {
     let all = try std.sys.Stdio.read_all_bytes(MAX_LINE_BYTES)
     let .Ok(bytes) = all else { return 1 }
     let .Ok(vector) = try std.json.Value.parse_bytes(bytes.view_of()) else { return 1 }
@@ -56,7 +56,7 @@ priv fn run_once() -> u8 needs { std.sys.Stdio, paykit.crypto.Ed25519, paykit.rp
 }
 
 /// One ABI v2 exchange.
-priv fn answer(line: str) -> str needs { paykit.crypto.Ed25519, paykit.rpc.Network } {
+priv fn answer(line: str) -> str needs { paykit.core.Ed25519, paykit.core.Network } {
     let .Ok(request) = try std.json.Value.parse(line) else {
         return "{\"id\":null,\"ok\":false,\"error\":\"bad-request\",\"detail\":\"not JSON\"}"
     }

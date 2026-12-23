@@ -13,7 +13,7 @@ pub struct SplitPolicy {
 /// The primary remainder or one split, in transaction order.
 @derive(Copy, Eq, Show)
 pub struct PaymentLeg {
-    pub owner: paykit.solana.Pubkey
+    pub owner: paykit.core.Pubkey
     pub amount: u64
     pub ata_creation_required: bool
 }
@@ -56,7 +56,7 @@ priv fn parse_leg(entry: std.json.Value, asset: str) -> PaymentLeg fails { Error
     if !entry.is_object() { fail splits_invalid() }
     let .Some(owner_text) = json_get_str(entry, "payTo") else { fail splits_invalid() }
     if owner_text.len() < 32 || owner_text.len() > 44 { fail splits_invalid() }
-    let owner = paykit.solana.Pubkey.parse(owner_text) catch { _ => fail splits_invalid() }
+    let owner = paykit.core.Pubkey.parse(owner_text) catch { _ => fail splits_invalid() }
     if json_get(entry, "asset") is .Some(a) && a.as_str() != .Some(asset.clone()) { fail splits_invalid() }
     if json_get(entry, "memo") is .Some(memo) {
         let .Some(label) = memo.as_str() else { fail splits_invalid() }
@@ -73,7 +73,7 @@ priv fn parse_leg(entry: std.json.Value, asset: str) -> PaymentLeg fails { Error
 /// owner, a split in another asset, a bad label, a non-boolean flag, more than eight splits, and
 /// splits that leave the primary nothing.
 pub fn payment_legs(r: PaymentRequirements) -> Vec<PaymentLeg> fails { Error } {
-    let primary = paykit.solana.Pubkey.parse(r.recipient) catch { _ => fail splits_invalid() }
+    let primary = paykit.core.Pubkey.parse(r.recipient) catch { _ => fail splits_invalid() }
     let total = leg_amount(r.amount)?
     let extra: std.json.Value = r.extra.clone() ?? std.json.Value.Null
     if !extra.is_object() && !extra.is_null() { fail splits_invalid() }
@@ -84,7 +84,7 @@ pub fn payment_legs(r: PaymentRequirements) -> Vec<PaymentLeg> fails { Error } {
         for i in 0..items.len() { entries.push(items.get(i).clone()) }
     }
     let legs: Vec<PaymentLeg> = []
-    let seen: Vec<paykit.solana.Pubkey> = [primary]
+    let seen: Vec<paykit.core.Pubkey> = [primary]
     let remaining = total
     for entry in entries {
         let leg = parse_leg(entry, r.currency)?
@@ -114,13 +114,13 @@ pub fn validate_split_policy(r: PaymentRequirements, policy: SplitPolicy) -> Vec
 
 /// The ordered suffix after guards and budget: idempotent ATA creations for marked legs, one
 /// transfer per leg under one authority, then Memo instructions only.
-pub fn verify_split_layout(message: paykit.solana.Message, instructions: Vec<paykit.solana.CompiledInstruction>, r: PaymentRequirements, managed: Vec<paykit.solana.Pubkey>, policy: SplitPolicy) fails { Error } {
+pub fn verify_split_layout(message: paykit.core.Message, instructions: Vec<paykit.core.CompiledInstruction>, r: PaymentRequirements, managed: Vec<paykit.core.Pubkey>, policy: SplitPolicy) fails { Error } {
     let legs = validate_split_policy(r, policy)?
     let offset: u64 = 0
-    let created: Vec<paykit.solana.Pubkey> = []
+    let created: Vec<paykit.core.Pubkey> = []
     for ix in instructions {
         let .Some(program) = message.program_of(ix) else { fail Error.refused(.SplitAtaCreationNotAuthorized) }
-        if !program.is(paykit.solana.ASSOCIATED_TOKEN_PROGRAM) { break }
+        if !program.is(paykit.core.ASSOCIATED_TOKEN_PROGRAM) { break }
         let owner = verify_ata(message, ix, r, legs)?
         if created.contains(owner) { fail Error.refused(.SplitAtaCreationNotAuthorized) }
         created.push(owner)
@@ -137,7 +137,7 @@ pub fn verify_split_layout(message: paykit.solana.Message, instructions: Vec<pay
     for i in offset..instructions.len() {
         let ix = instructions[i]
         let .Some(program) = message.program_of(ix) else { fail Error.refused(.SplitUnexpectedTransfer) }
-        if !program.is(paykit.solana.MEMO_PROGRAM) { fail Error.refused(.SplitUnexpectedTransfer) }
+        if !program.is(paykit.core.MEMO_PROGRAM) { fail Error.refused(.SplitUnexpectedTransfer) }
         verify_fee_payer_isolation(message, [ix.clone()], managed)?
     }
     assert offset >= legs.len()
@@ -145,7 +145,7 @@ pub fn verify_split_layout(message: paykit.solana.Message, instructions: Vec<pay
 
 /// One leg's transfer. Paying the wrong recipient, mint or program does not match the leg; an
 /// underpayment or a fee-payer authority keeps its own reason. Returns the authority's index.
-priv fn verify_leg(message: paykit.solana.Message, ix: paykit.solana.CompiledInstruction, r: PaymentRequirements, managed: Vec<paykit.solana.Pubkey>, leg: PaymentLeg, is_primary: bool) -> u8 fails { Error } {
+priv fn verify_leg(message: paykit.core.Message, ix: paykit.core.CompiledInstruction, r: PaymentRequirements, managed: Vec<paykit.core.Pubkey>, leg: PaymentLeg, is_primary: bool) -> u8 fails { Error } {
     let expected = PaymentRequirements { recipient: leg.owner.to_base58(), amount: "${leg.amount}", ..r.clone() }
     verify_transfer_instruction(message, ix, expected, managed) catch {
         Error.Refused { reason, detail } if reason == .AmountMismatch || reason == .FeePayerTransferringFunds || reason == .FeePayerIncludedInInstructionAccounts => fail .Refused { reason, detail: detail.clone() },
@@ -159,23 +159,23 @@ priv fn verify_leg(message: paykit.solana.Message, ix: paykit.solana.CompiledIns
 
 /// Only a CreateIdempotent of ATA(owner, mint, program) paid by the sponsor (account zero, the
 /// offer's fee payer) for an owner whose leg is marked.
-priv fn verify_ata(message: paykit.solana.Message, ix: paykit.solana.CompiledInstruction, r: PaymentRequirements, legs: Vec<PaymentLeg>) -> paykit.solana.Pubkey fails { Error } {
+priv fn verify_ata(message: paykit.core.Message, ix: paykit.core.CompiledInstruction, r: PaymentRequirements, legs: Vec<PaymentLeg>) -> paykit.core.Pubkey fails { Error } {
     let invalid = Error.refused(.SplitAtaCreationNotAuthorized)
     if ix.data != [CREATE_IDEMPOTENT_TAG] || ix.accounts.len() != 6 { fail invalid }
-    let accounts: Vec<paykit.solana.Pubkey> = []
+    let accounts: Vec<paykit.core.Pubkey> = []
     for index in ix.accounts {
         let .Some(key) = message.key_at(index) else { fail invalid }
         accounts.push(key)
     }
     let .Some(payer) = message.keys.get_cloned(0) else { fail invalid }
     let .Some(mint_text) = resolve_stablecoin_mint(r.currency, r.cluster) else { fail invalid }
-    let mint = paykit.solana.Pubkey.parse(mint_text) catch { _ => fail invalid }
+    let mint = paykit.core.Pubkey.parse(mint_text) catch { _ => fail invalid }
     let program = accounts[5]
-    if !program.is(paykit.solana.TOKEN_PROGRAM) && !program.is(paykit.solana.TOKEN_2022_PROGRAM) { fail invalid }
+    if !program.is(paykit.core.TOKEN_PROGRAM) && !program.is(paykit.core.TOKEN_2022_PROGRAM) { fail invalid }
     if r.token_program is .Some(hint) && hint != program.to_base58() { fail invalid }
     let owner = accounts[2]
-    let destination = paykit.solana.associated_token_address(owner, mint, program)
-    let expected: Vec<paykit.solana.Pubkey> = [payer, destination, owner, mint, paykit.solana.Pubkey.zero(), program]
+    let destination = paykit.core.associated_token_address(owner, mint, program)
+    let expected: Vec<paykit.core.Pubkey> = [payer, destination, owner, mint, paykit.core.Pubkey.zero(), program]
     let marked = false
     for leg in legs { if leg.owner == owner && leg.ata_creation_required { marked = true } }
     let sponsor_pays = r.fee_payer_key == .Some(payer.to_base58())

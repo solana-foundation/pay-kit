@@ -7,6 +7,6 @@ Package {
         Dep { name: "paykit", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
-    // Providing `paykit.crypto.Signer.Sodium` per case wires libsodium below `main`.
+    // Providing `paykit.core.Signer.Sodium` per case wires libsodium below `main`.
     ffi: Ffi {}
 }

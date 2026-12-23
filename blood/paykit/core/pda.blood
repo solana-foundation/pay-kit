@@ -1,5 +1,6 @@
-/// Program-derived addresses and associated token accounts.
-namespace paykit.solana
+/// Program-derived addresses and associated token accounts. The Rust kit takes these from the
+/// `solana-pubkey` and `spl-associated-token-account` crates.
+namespace paykit.core
 
 /// Solana allows at most 16 seeds of at most 32 bytes each.
 pub const MAX_SEEDS: u64 = 16

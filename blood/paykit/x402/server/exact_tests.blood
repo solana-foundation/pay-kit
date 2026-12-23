@@ -10,27 +10,27 @@ priv const SPONSOR: str = "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf"
 
 /// A chain with one six-decimal Token mint, every blockhash live, and every sent transaction
 /// confirmed at once.
-priv layer FakeChain: paykit.rpc.Rpc {
-    fn latest_blockhash() -> paykit.rpc.LatestBlockhash fails { paykit.rpc.RpcError } {
-        paykit.rpc.LatestBlockhash { blockhash: paykit.solana.Blockhash { bytes: [3; 32] }, last_valid_block_height: 100 }
+priv layer FakeChain: paykit.core.Rpc {
+    fn latest_blockhash() -> paykit.core.LatestBlockhash fails { paykit.core.RpcError } {
+        paykit.core.LatestBlockhash { blockhash: paykit.core.Blockhash { bytes: [3; 32] }, last_valid_block_height: 100 }
     }
-    fn account(key: paykit.solana.Pubkey) -> Option<paykit.rpc.Account> fails { paykit.rpc.RpcError } {
+    fn account(key: paykit.core.Pubkey) -> Option<paykit.core.Account> fails { paykit.core.RpcError } {
         if !key.is(MINT) { return .None }
         let data: Vec<u8> = []
         for i in 0..82u64 { data.push(if i == MINT_DECIMALS_OFFSET { 6 } else { 0 }) }
-        .Some(paykit.rpc.Account { owner: paykit.solana.Pubkey.of(paykit.solana.TOKEN_PROGRAM), lamports: 1_000_000, data })
+        .Some(paykit.core.Account { owner: paykit.core.Pubkey.of(paykit.core.TOKEN_PROGRAM), lamports: 1_000_000, data })
     }
-    fn accounts(keys: Vec<paykit.solana.Pubkey>) -> Vec<Option<paykit.rpc.Account>> fails { paykit.rpc.RpcError } {
-        let out: Vec<Option<paykit.rpc.Account>> = []
+    fn accounts(keys: Vec<paykit.core.Pubkey>) -> Vec<Option<paykit.core.Account>> fails { paykit.core.RpcError } {
+        let out: Vec<Option<paykit.core.Account>> = []
         for _ in keys { out.push(.None) }
         out
     }
-    fn is_blockhash_valid(blockhash: paykit.solana.Blockhash) -> bool fails { paykit.rpc.RpcError } { true }
-    fn send_transaction(wire_base64: str) -> paykit.solana.Signature fails { paykit.rpc.RpcError } {
-        let tx = paykit.solana.Transaction.decode_base64(wire_base64) catch { _ => fail .Malformed { detail: "bad wire" } }
+    fn is_blockhash_valid(blockhash: paykit.core.Blockhash) -> bool fails { paykit.core.RpcError } { true }
+    fn send_transaction(wire_base64: str) -> paykit.core.Signature fails { paykit.core.RpcError } {
+        let tx = paykit.core.Transaction.decode_base64(wire_base64) catch { _ => fail .Malformed { detail: "bad wire" } }
         tx.signatures[0]
     }
-    fn signature_status(signature: paykit.solana.Signature) -> paykit.rpc.SignatureStatus fails { paykit.rpc.RpcError } { .Confirmed }
+    fn signature_status(signature: paykit.core.Signature) -> paykit.core.SignatureStatus fails { paykit.core.RpcError } { .Confirmed }
 }
 
 priv fn offer(extra: str) -> PaymentRequirements fails { Error, std.json.Bad } {
@@ -48,14 +48,14 @@ priv fn server() -> Exact fails { Error } {
     })?
 }
 
-priv fn client_header(r: PaymentRequirements) -> str needs { paykit.crypto.Ed25519, std.sys.Random } fails { Error } {
-    provide { FakeChain, paykit.crypto.Signer.Sodium(CLIENT_SEED) } {
+priv fn client_header(r: PaymentRequirements) -> str needs { paykit.core.Ed25519, std.sys.Random } fails { Error } {
+    provide { FakeChain, paykit.core.Signer.Sodium(CLIENT_SEED) } {
         build_payment_header(r, .None, .None)?
     }
 }
 
 test "a client build verifies on the server, then settles exactly once" {
-    provide { paykit.crypto.Ed25519, std.sys.Random.Live } {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
         let r = offer("{\"feePayer\":\"$SPONSOR\"}")?
         let header = client_header(r)?
         let route = server()?.requirements(RouteTerms { amount: "1000" })?
@@ -63,7 +63,7 @@ test "a client build verifies on the server, then settles exactly once" {
         let .Transaction { tx } = verified
         assert tx.message.keys[0].is(SPONSOR)
         assert tx.message.format == .V0 && tx.message.instructions.len() == 4
-        provide { FakeChain, paykit.crypto.Signer.Sodium(SPONSOR_SEED), ReplayStore.Memory, std.sys.Clock.Fixed } {
+        provide { FakeChain, paykit.core.Signer.Sodium(SPONSOR_SEED), paykit.core.ReplayStore.Memory, std.sys.Clock.Fixed } {
             let first = server()?.settle(verified)?
             assert !first.is_empty()
             let again = server()?.verify(header, route)?
@@ -73,7 +73,7 @@ test "a client build verifies on the server, then settles exactly once" {
 }
 
 test "the server refuses a credential for another amount, recipient or version" {
-    provide { paykit.crypto.Ed25519, std.sys.Random.Live } {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
         let header = client_header(offer("{\"feePayer\":\"$SPONSOR\"}")?)?
         let pricier = server()?.requirements(RouteTerms { amount: "2000" })?
         assert (try server()?.verify(header, pricier)) is .Err(.AcceptedAmountMismatch { .. })
@@ -88,7 +88,7 @@ test "the server refuses a credential for another amount, recipient or version" 
 }
 
 test "a version-1 offer is built in the header budget and verifies" {
-    provide { paykit.crypto.Ed25519, std.sys.Random.Live } {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
         let header = client_header(offer("{\"feePayer\":\"$SPONSOR\",\"transactionVersions\":[0,1]}")?)?
         let route = server()?.with_transaction_versions([.V0, .V1])?
         let verified = route.verify(header, route.requirements(RouteTerms { amount: "1000" })?)?
@@ -100,7 +100,7 @@ test "a version-1 offer is built in the header budget and verifies" {
 }
 
 test "the client refuses offers it must not sign" {
-    provide { paykit.crypto.Ed25519, std.sys.Random.Live } {
+    provide { paykit.core.Ed25519, std.sys.Random.Live } {
         assert (try client_header(offer("{}")?)) is .Err(.InvalidChallenge { .. })
         let own = "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB"
         let funded = offer("{\"feePayer\":\"$own\",\"ataCreationRequired\":true}")?

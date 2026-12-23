@@ -1,6 +1,6 @@
 /// The compute budget: one value, two encodings. Version 0 carries it as two ComputeBudget
 /// instructions, version 1 in the message header. Mirrors `core/tx/budget.rs`.
-namespace paykit.solana
+namespace paykit.core
 
 pub const SET_UNIT_LIMIT_TAG: u8 = 2
 pub const SET_UNIT_PRICE_TAG: u8 = 3

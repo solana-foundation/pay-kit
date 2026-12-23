@@ -6,7 +6,7 @@
 /// than refused, and the point is on the curve exactly when (y^2 - 1) / (d y^2 + 1) is a square.
 /// The field arithmetic is TweetNaCl's: sixteen 16-bit limbs in i64, where no product or sum can
 /// overflow. The inputs are public addresses, so nothing here needs to run in constant time.
-namespace paykit.solana
+namespace paykit.core
 
 priv const LIMBS: u64 = 16
 

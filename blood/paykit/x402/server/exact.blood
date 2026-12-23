@@ -44,9 +44,9 @@ pub struct Exact {
     pub config: ExactConfig
     pub split_policy: SplitPolicy = SplitPolicy {}
     /// The message versions accepted. Version 0 until the operator says otherwise.
-    pub accepted_versions: Vec<paykit.solana.TxVersion> = [.V0]
+    pub accepted_versions: Vec<paykit.core.TxVersion> = [.V0]
     /// The facilitator's `transactionVersions`, copied verbatim into every offer (§1.5).
-    pub advertised_versions: Option<Vec<paykit.solana.TxVersion>> = .None
+    pub advertised_versions: Option<Vec<paykit.core.TxVersion>> = .None
 }
 
 /// What one route charges: base units of the currency, and its payment terms.
@@ -65,15 +65,15 @@ pub struct RouteTerms {
 
 /// A payment that passed every pre-broadcast check.
 pub enum VerifiedExactPayment {
-    Transaction { tx: paykit.solana.Transaction }
+    Transaction { tx: paykit.core.Transaction }
 }
 
 pub fn Exact.new(move config: ExactConfig) -> Exact fails { Error } {
     if config.recipient.is_empty() { fail .Config { detail: "recipient is required" } }
     if config.currencies.is_empty() { fail .Config { detail: "at least one currency is required" } }
-    paykit.solana.Pubkey.parse(config.recipient) catch { _ => fail .Config { detail: "Invalid recipient pubkey: ${config.recipient}" } }
+    paykit.core.Pubkey.parse(config.recipient) catch { _ => fail .Config { detail: "Invalid recipient pubkey: ${config.recipient}" } }
     if config.fee_payer_key is .Some(key) {
-        paykit.solana.Pubkey.parse(key) catch { _ => fail .Config { detail: "Invalid fee payer: $key" } }
+        paykit.core.Pubkey.parse(key) catch { _ => fail .Config { detail: "Invalid fee payer: $key" } }
     }
     for currency in config.currencies { try_resolve_stablecoin_mint(currency.currency, .Some(config.network.clone()))? }
     Exact { config }
@@ -86,10 +86,10 @@ pub fn Exact.with_split_policy(server: Exact, policy: SplitPolicy) -> Exact fail
 }
 
 /// Accept exactly the facilitator's `transactionVersions` and advertise them unchanged (§1.5).
-pub fn Exact.with_transaction_versions(server: Exact, versions: Vec<paykit.solana.TxVersion>) -> Exact fails { Error } {
+pub fn Exact.with_transaction_versions(server: Exact, versions: Vec<paykit.core.TxVersion>) -> Exact fails { Error } {
     if versions.is_empty() { fail .Config { detail: "transactionVersions must name at least one version" } }
-    let accepted: Vec<paykit.solana.TxVersion> = []
-    for v in [paykit.solana.TxVersion.V0, paykit.solana.TxVersion.V1] { if versions.contains(v) { accepted.push(v) } }
+    let accepted: Vec<paykit.core.TxVersion> = []
+    for v in [paykit.core.TxVersion.V0, paykit.core.TxVersion.V1] { if versions.contains(v) { accepted.push(v) } }
     Exact { accepted_versions: accepted, advertised_versions: .Some(versions.clone()), ..server.clone() }
 }
 
@@ -102,7 +102,7 @@ pub fn Exact.requirements(server: Exact, terms: RouteTerms) -> PaymentRequiremen
     let asset = try_resolve_stablecoin_mint(currency.currency, .Some(cluster.clone()))? ?? currency.currency.clone()
     let token_program: Option<str> = if currency.token_program is .Some(p) { .Some(p.clone()) } else {
         let default = default_token_program_for_currency(currency.currency, .Some(cluster.clone()))
-        if default == paykit.solana.TOKEN_PROGRAM { .None } else { .Some(default) }
+        if default == paykit.core.TOKEN_PROGRAM { .None } else { .Some(default) }
     }
     let extra: Vec<(str, std.json.Value)> = []
     if terms.memo is .Some(memo) { extra.push(("memo", json_str(memo))) }
@@ -123,7 +123,7 @@ pub fn Exact.requirements(server: Exact, terms: RouteTerms) -> PaymentRequiremen
         max_age: if terms.max_age is .Some(m) { .Some(m) } else { server.config.max_age }
         fee_payer: if server.config.fee_payer_key.is_some() { .Some(true) } else { .None }
         fee_payer_key: server.config.fee_payer_key.clone()
-        transaction_versions: if server.advertised_versions is .Some(v) { .Some(v.clone()) } else { paykit.solana.advertised(server.accepted_versions) }
+        transaction_versions: if server.advertised_versions is .Some(v) { .Some(v.clone()) } else { paykit.core.advertised(server.accepted_versions) }
         extra: if extra.is_empty() { .None } else { .Some(json_object(extra)) }
         resource_info: if resource.is_empty() { .None } else { .Some(ResourceInfo { url: resource, description }) }
     }
@@ -180,7 +180,7 @@ priv fn requirements_failure(error: RequirementsError) -> Error {
 
 /// Verifies a payment header against the route's own requirements (never the credential's
 /// `accepted`, which the payer controls). Nothing is signed or sent.
-pub fn Exact.verify(server: Exact, header: str, requirements: PaymentRequirements) -> VerifiedExactPayment needs { paykit.crypto.Verifier } fails { Error } {
+pub fn Exact.verify(server: Exact, header: str, requirements: PaymentRequirements) -> VerifiedExactPayment needs { paykit.core.Verifier } fails { Error } {
     let envelope = server.parse_payment_signature(header)?
     server.verify_pinned_fields(requirements)?
     if uses_split_terms(requirements) { validate_split_policy(requirements, server.split_policy)? }
@@ -190,13 +190,13 @@ pub fn Exact.verify(server: Exact, header: str, requirements: PaymentRequirement
     let .Transaction { transaction } = envelope.payload else {
         fail .InvalidPayloadType { detail: "signature proofs (client-broadcast payments) are not supported by this SDK" }
     }
-    let tx = paykit.solana.Transaction.decode_base64(transaction) catch { error => fail .InvalidTransactionPayload { error } }
-    paykit.solana.check_envelope(tx, server.accepted_versions) catch { error => fail .InvalidTransactionPayload { error } }
-    if !paykit.rpc.is_loopback_url(server.config.rpc_url) { check_network_blockhash(server.config.network, tx.message.recent_blockhash.to_base58())? }
+    let tx = paykit.core.Transaction.decode_base64(transaction) catch { error => fail .InvalidTransactionPayload { error } }
+    paykit.core.check_envelope(tx, server.accepted_versions) catch { error => fail .InvalidTransactionPayload { error } }
+    if !paykit.core.is_loopback_url(server.config.rpc_url) { check_network_blockhash(server.config.network, tx.message.recent_blockhash.to_base58())? }
     let managed = managed_signers(requirements)?
     verify_exact_transaction(tx, requirements, managed, server.split_policy)?
     // The client's signatures verify before the sponsor co-signs, claims or sends (RULINGS SIG1).
-    paykit.solana.require_presigned(tx, managed.get_cloned(0)) catch { error => fail .InvalidTransactionPayload { error } }
+    paykit.core.require_presigned(tx, managed.get_cloned(0)) catch { error => fail .InvalidTransactionPayload { error } }
     .Transaction { tx }
 }
 
@@ -273,9 +273,9 @@ priv fn verify_resource_binding(envelope: PaymentSignatureEnvelope, r: PaymentRe
     if presented.url != expected.url { fail .ResourceMismatch { detail: "Resource mismatch: expected ${expected.url}, got ${presented.url}" } }
 }
 
-priv fn managed_signers(r: PaymentRequirements) -> Vec<paykit.solana.Pubkey> fails { Error } {
+priv fn managed_signers(r: PaymentRequirements) -> Vec<paykit.core.Pubkey> fails { Error } {
     let .Some(key) = r.fee_payer_key else { return [] }
-    let parsed = paykit.solana.Pubkey.parse(key) catch { _ => fail .InvalidField { field: "fee payer", text: key.clone() } }
+    let parsed = paykit.core.Pubkey.parse(key) catch { _ => fail .InvalidField { field: "fee payer", text: key.clone() } }
     [parsed]
 }
 
@@ -289,16 +289,82 @@ pub fn check_network_blockhash(network: str, blockhash: str) fails { Error } {
 }
 
 /// A currency configured from its mint account: decimals read on-chain, never assumed.
-pub fn CurrencyConfig.from_chain(mint: str) -> CurrencyConfig needs { paykit.rpc.Rpc } fails { Error } {
-    let key = paykit.solana.Pubkey.parse(mint) catch { _ => fail .Config { detail: "Invalid mint: $mint" } }
-    let found = paykit.rpc.Rpc.account(key) catch { error => fail .Rpc { error } }
+pub fn CurrencyConfig.from_chain(mint: str) -> CurrencyConfig needs { paykit.core.Rpc } fails { Error } {
+    let key = paykit.core.Pubkey.parse(mint) catch { _ => fail .Config { detail: "Invalid mint: $mint" } }
+    let found = paykit.core.Rpc.account(key) catch { error => fail .Rpc { error } }
     let .Some(account) = found else { fail .Config { detail: "mint $mint does not exist" } }
-    if !account.owner.is(paykit.solana.TOKEN_PROGRAM) && !account.owner.is(paykit.solana.TOKEN_2022_PROGRAM) { fail .Config { detail: "$mint is not an SPL token mint" } }
+    if !account.owner.is(paykit.core.TOKEN_PROGRAM) && !account.owner.is(paykit.core.TOKEN_2022_PROGRAM) { fail .Config { detail: "$mint is not an SPL token mint" } }
     let .Some(decimals) = account.data.get_cloned(MINT_DECIMALS_OFFSET) else { fail .Config { detail: "$mint is not an SPL token mint" } }
     CurrencyConfig { currency: mint.clone(), decimals }
 }
 
 /// Reads a facilitator's `transactionVersions` (route configuration).
-pub fn read_transaction_versions(value: std.json.Value) -> Vec<paykit.solana.TxVersion> fails { Error } {
+pub fn read_transaction_versions(value: std.json.Value) -> Vec<paykit.core.TxVersion> fails { Error } {
     parse_transaction_versions(value) catch { error => fail .Config { detail: error.message() } }
+}
+
+// Settlement: the sponsor co-signs the verified transaction, claims its signature so one payment
+// serves one request, sends it and waits for confirmation. Mirrors the Rust kit's
+// `X402::settle_exact` with a simpler broadcast: every wait is bounded by a named constant.
+
+/// How many times a sent transaction's status is read before settlement is reported pending.
+pub const MAX_CONFIRM_POLLS: u64 = 30
+/// The wait between two status reads.
+pub const CONFIRM_POLL_INTERVAL_MS: i64 = 1_000
+/// Settles a verified payment and returns its signature (base58). `Signer` must be the configured
+/// fee payer. Errors: `SignatureConsumed` (settled before), `SettlementFailed` (did not land; the
+/// payer may retry), `SettlementPending` (may still land; retry the same payment, do not pay again).
+pub fn Exact.settle(server: Exact, verified: VerifiedExactPayment) -> str
+    needs { paykit.core.Signer, paykit.core.Rpc, paykit.core.ReplayStore, std.sys.Clock }
+    fails { Error }
+{
+    let .Transaction { tx } = verified
+    let .Some(configured) = server.config.fee_payer_key else { fail .Config { detail: "fee_payer_key must be configured before exact settlement" } }
+    let sponsor = paykit.core.Signer.public_key() catch { error => fail .Sign { error } }
+    if sponsor.to_base58() != configured { fail .Config { detail: "the signer is not the configured fee payer $configured" } }
+    if tx.message.keys.get_cloned(0) != .Some(sponsor) { fail .Config { detail: "the transaction's fee payer is not the configured sponsor" } }
+    let signed = tx.clone()
+    paykit.core.sign_slot(mut signed) catch {
+        paykit.core.TxError { kind, detail } => fail .BuildFailed { error: paykit.core.TxError.new(kind, detail) },
+        paykit.core.SignError { status } => fail .Sign { error: paykit.core.SignError { status } },
+    }
+    let signature = signed.signatures[0]
+    let key = signature.to_base58()
+    match paykit.core.ReplayStore.claim_pending(key) {
+        .Consumed => fail .SignatureConsumed,
+        .Full => fail .SettlementFailed { detail: "the replay store is full" },
+        .Fresh | .ResumePending => {},
+    }
+    let sent = try paykit.core.Rpc.send_transaction(signed.to_base64())
+    // A node that refused the transaction in preflight never forwarded it; any other failure may
+    // have reached the network, so the status decides.
+    if sent is .Err(.Node { message, .. }) && status_of(signature) != .Confirmed {
+        paykit.core.ReplayStore.release_pending(key)
+        fail .SettlementFailed { detail: message.clone() }
+    }
+    await_confirmation(signature, key)?
+    key
+}
+
+priv fn status_of(signature: paykit.core.Signature) -> paykit.core.SignatureStatus needs { paykit.core.Rpc } {
+    (try paykit.core.Rpc.signature_status(signature)).ok() ?? .Unknown
+}
+
+priv fn await_confirmation(signature: paykit.core.Signature, key: str) needs { paykit.core.Rpc, paykit.core.ReplayStore, std.sys.Clock } fails { Error } {
+    for poll in 0..MAX_CONFIRM_POLLS {
+        match status_of(signature) {
+            .Confirmed => {
+                if paykit.core.ReplayStore.confirm(key) { return }
+                fail .SignatureConsumed
+            },
+            .Failed { error } => {
+                paykit.core.ReplayStore.release_pending(key)
+                fail .SettlementFailed { detail: "transaction failed on-chain: $error" }
+            },
+            .Unknown | .Processed => {
+                if poll + 1 < MAX_CONFIRM_POLLS { std.time.sleep(std.time.millis(CONFIRM_POLL_INTERVAL_MS)) }
+            },
+        }
+    }
+    fail .SettlementPending { detail: "transaction $key is not confirmed after $MAX_CONFIRM_POLLS checks; retry the same payment, do not pay again" }
 }
