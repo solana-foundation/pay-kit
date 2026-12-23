@@ -25,6 +25,7 @@ const DEFAULT_MAX_TOTAL: u64 = 1_000_000;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_logging();
     let url = std::env::args()
         .nth(1)
         .ok_or("usage: stream_client <metered stream URL>")?;
@@ -68,4 +69,14 @@ fn env_u64(name: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> 
         Ok(value) => Ok(value.parse().map_err(|e| format!("{name}: {e}"))?),
         Err(_) => Ok(default),
     }
+}
+
+/// Log the kit's `tracing` events to stderr; `RUST_LOG` overrides `info`.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 }

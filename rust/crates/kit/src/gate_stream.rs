@@ -150,6 +150,7 @@ where
         let first_chunk = match self.scheme.verify(payment).await {
             Ok(verified) => verified,
             Err(rejection) => {
+                tracing::info!(error = %rejection.error(), "stream open payment rejected");
                 let rejection = Rejection::Payment(payment, rejection.error());
                 return self.challenge(resource.as_deref(), Some(rejection)).await;
             }

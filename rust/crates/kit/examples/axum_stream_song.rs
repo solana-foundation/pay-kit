@@ -12,11 +12,13 @@
 //! ```bash
 //! ffmpeg -f lavfi -i "sine=frequency=440:duration=20" -ac 2 -ar 44100 -b:a 128k /tmp/tone.mp3
 //! export MPP_OPERATOR_KEY="$(cat ~/.config/solana/operator.json)"   # 64-byte keypair JSON
+//! export MPP_SECRET_KEY="$(openssl rand -hex 32)"                   # PayKit's challenge secret
 //! cargo run -p solana-pay-kit --example axum_stream_song --features axum -- /tmp/tone.mp3
 //! ```
 //!
 //! Environment: `MPP_OPERATOR_KEY` (required; sponsors channel rent and
-//! signs redemptions), `STREAM_PAY_TO` (receiver), `STREAM_RPC_URL` (default
+//! signs redemptions), `MPP_SECRET_KEY` (required by `PayKit`), `STREAM_PAY_TO` (receiver), `STREAM_NETWORK` (`localnet` for a
+//! mainnet-forked Surfpool, `devnet` for a devnet fork), `STREAM_RPC_URL` (default
 //! Surfpool at `http://127.0.0.1:8899`), `STREAM_PRICE` (per 2-second chunk,
 //! default `0.001`), `STREAM_BIND` (default `127.0.0.1:4570`).
 
@@ -49,6 +51,7 @@ const CLAIM_INTERVAL: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_logging();
     let path = std::env::args()
         .nth(1)
         .or_else(|| std::env::var("STREAM_SONG_PATH").ok())
@@ -118,11 +121,14 @@ fn paykit() -> Result<PayKit, Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY".into());
     let rpc_url =
         std::env::var("STREAM_RPC_URL").unwrap_or_else(|_| "http://127.0.0.1:8899".into());
+    // `localnet` assumes a Surfpool forked from mainnet; a fork of devnet
+    // needs `devnet`, whose payment-channels deployment has its own treasury.
+    let network = std::env::var("STREAM_NETWORK").unwrap_or_else(|_| "localnet".into());
     Ok(PayKit::new(PayKitConfig {
         realm: Some("axum-stream-song".into()),
         store: Some(Arc::new(solana_pay_kit::mpp::store::MemoryStore::new())),
         recipient: pay_to,
-        network: "localnet".into(),
+        network,
         rpc_url: Some(rpc_url),
         fee_payer_signer: Some(Arc::new(operator)),
         ..Default::default()
@@ -206,4 +212,14 @@ fn id3v2_length(bytes: &[u8]) -> usize {
         }
         _ => 0,
     }
+}
+
+/// Log the kit's `tracing` events to stderr; `RUST_LOG` overrides `info`.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 }
