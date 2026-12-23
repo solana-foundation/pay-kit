@@ -1,0 +1,10 @@
+/// The README's client and server examples, compiled by `blood check` and run by `blood test`.
+Package {
+    name: "examples"
+    deps: [
+        Dep { name: "paykit", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // Providing `paykit.core.Signer.Sodium` wires libsodium below `main`.
+    ffi: Ffi {}
+}

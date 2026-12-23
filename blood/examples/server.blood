@@ -1,0 +1,52 @@
+/// Charging for a route: answer 402, then verify and settle the paid retry.
+namespace examples
+
+/// The wallet that receives payments.
+pub const RECIPIENT: str = "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
+/// The operator key that co-signs as fee payer and pays the network fee.
+pub const FEE_PAYER: str = "J2xccRtuG43drESLYznHhLhQkLTdfepcKYbiQ9BsJVaf"
+/// The route's price: 0.01 USDC in base units (USDC has 6 decimals).
+pub const PRICE: str = "10000"
+
+/// One server, configured once.
+pub fn route(rpc_url: str) -> paykit.x402.Exact fails { paykit.x402.Error } {
+    paykit.x402.Exact.new(paykit.x402.ExactConfig {
+        recipient: RECIPIENT
+        currencies: [paykit.x402.CurrencyConfig { currency: "USDC", decimals: 6 }]
+        network: "devnet"
+        rpc_url: rpc_url.clone()
+        fee_payer_key: .Some(FEE_PAYER)
+    })?
+}
+
+/// The `PAYMENT-REQUIRED` header value of the 402 for an unpaid request.
+pub fn payment_required(server: paykit.x402.Exact) -> str fails { paykit.x402.Error } {
+    server.payment_required(paykit.x402.RouteTerms { amount: PRICE })?.encode()
+}
+
+/// Verifies the `PAYMENT-SIGNATURE` header of the retry against this route's own terms, then
+/// settles it. Returns the transaction signature, for the `PAYMENT-RESPONSE` header. `Signer` is
+/// the fee payer's key.
+pub fn charge(server: paykit.x402.Exact, header: str) -> str
+    needs { paykit.core.Verifier, paykit.core.Signer, paykit.core.Rpc, paykit.core.ReplayStore, std.sys.Clock }
+    fails { paykit.x402.Error }
+{
+    let requirements = server.requirements(paykit.x402.RouteTerms { amount: PRICE })?
+    let verified = server.verify(header, requirements)?
+    server.settle(verified)?
+}
+
+/// The same over a real RPC endpoint, with the fee payer's keypair file.
+pub fn charge_live(header: str, rpc_url: str, fee_payer_keypair: [u8]) -> str
+    needs { paykit.core.Ed25519, paykit.core.Network }
+    fails { paykit.x402.Error }
+{
+    let .Some(seed) = paykit.core.seed_of_keypair(fee_payer_keypair) else { fail .Config { detail: "a keypair is 64 bytes" } }
+    let server = route(rpc_url)?
+    provide {
+        http.ClientFetch(paykit.core.fetch_config(rpc_url)), paykit.core.Rpc.Http(rpc_url.clone()),
+        paykit.core.Signer.Sodium(seed), paykit.core.ReplayStore.Memory,
+    } {
+        charge(server, header)?
+    }
+}

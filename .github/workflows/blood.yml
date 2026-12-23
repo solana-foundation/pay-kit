@@ -49,7 +49,7 @@ jobs:
 
       - name: Lint
         working-directory: blood
-        run: blood lint paykit conformance
+        run: blood lint paykit conformance examples
 
       - name: Test
         working-directory: blood
