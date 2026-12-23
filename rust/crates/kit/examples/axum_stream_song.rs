@@ -70,7 +70,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = StreamConfig::new(
         Some("second".into()),
         SECONDS_PER_CHUNK,
-        None,
+        // The whole song, so a client can price it before it pays.
+        Some((seconds as u64).div_ceil(SECONDS_PER_CHUNK)),
         Some(REFILL_AT_SECONDS),
     )?;
     let price = std::env::var("STREAM_PRICE").unwrap_or_else(|_| "0.001".into());
