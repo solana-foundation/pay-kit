@@ -42,7 +42,7 @@ export const nativeTargets: readonly NativeTarget[] = [
 
 // Source-run commands are deliberate exceptions, never inferred from missing
 // native metadata.
-const sourceTargets: readonly string[] = ["lua", "php", "python", "ruby", "typescript"];
+const sourceTargets: readonly string[] = ["lua", "php", "python", "ruby", "typescript", "blood"];
 
 /** Looks up the compiler and artifact layout without importing any SDK. */
 export function getNativeTarget(role: AdapterRole, id: string): NativeTarget | undefined {

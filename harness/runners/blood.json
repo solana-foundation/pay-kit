@@ -1,0 +1,16 @@
+{
+  "language": "blood",
+  "command": [
+    "blood",
+    "run",
+    "conformance.main"
+  ],
+  "serve": [
+    "blood",
+    "run",
+    "conformance.main",
+    "--",
+    "--serve"
+  ],
+  "cwd": "blood"
+}

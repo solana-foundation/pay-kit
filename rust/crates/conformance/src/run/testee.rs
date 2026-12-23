@@ -65,7 +65,7 @@ const PREBUILT: [(&str, &str); 3] = [
 ];
 
 /// Languages that always run from source, even with prebuilt artifacts.
-const SOURCE_RUN: [&str; 6] = ["lua", "php", "python", "ruby", "typescript", "rust"];
+const SOURCE_RUN: [&str; 7] = ["lua", "php", "python", "ruby", "typescript", "rust", "blood"];
 
 impl Manifest {
     pub fn load(path: &Path) -> Result<Self, String> {
