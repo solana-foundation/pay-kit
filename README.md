@@ -122,6 +122,10 @@ pnpm dev   # server on :3000, web app on :5173
 
 ![PayKit Playground](https://github.com/solana-foundation/pay-kit/raw/main/docs/assets/playground.png)
 
+## Contributing
+
+We welcome contributions. Read the [contributing guide](./CONTRIBUTING.md) before you open a pull request: it covers the checks every pull request must pass and how to fix a bug across every SDK.
+
 ## License
 
 MIT
