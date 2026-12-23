@@ -114,7 +114,7 @@ describe('createPayKitClient', () => {
                     {
                         amount: '500000',
                         asset: 'USDC',
-                        extra: {},
+                        extra: { feePayer: signer.address },
                         maxTimeoutSeconds: 60,
                         network: 'solana:unsupported',
                         payTo: signer.address,
@@ -495,6 +495,310 @@ describe('createPayKitClient', () => {
         });
     });
 
+    describe('rail selection and the paid retry', () => {
+        const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
+
+        type Offer = {
+            mpp?: boolean;
+            mppBlockhash?: string;
+            x402?: boolean;
+            x402Asset?: string;
+            x402Extra?: Record<string, unknown>;
+            x402Network?: string;
+        };
+
+        /** A 402 offering a payable MPP charge and/or an x402 `exact` alternative. */
+        async function dualOffer(offer: Offer = { mpp: true, x402: true }): Promise<Response> {
+            const mint = resolveStablecoinMint('USDC', 'mainnet');
+            if (!mint) throw new Error('missing mainnet USDC mint');
+            const merchant = await generateKeyPairSigner();
+            const challenge = Challenge.serialize({
+                id: 'paid-retry',
+                intent: 'charge',
+                method: 'solana',
+                realm: 'test',
+                request: {
+                    amount: '1000',
+                    currency: mint,
+                    methodDetails: {
+                        decimals: 6,
+                        network: 'mainnet',
+                        recentBlockhash: offer.mppBlockhash ?? 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N',
+                        tokenProgram: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+                    },
+                    recipient: merchant.address,
+                },
+            });
+            const paymentRequired = btoa(
+                JSON.stringify({
+                    accepts: [
+                        {
+                            amount: '1000',
+                            asset: offer.x402Asset ?? mint,
+                            extra: offer.x402Extra ?? { feePayer: merchant.address },
+                            maxTimeoutSeconds: 60,
+                            network: offer.x402Network ?? 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                            payTo: merchant.address,
+                            scheme: 'exact',
+                        },
+                    ],
+                    x402Version: 2,
+                }),
+            );
+            const headers: Record<string, string> = {};
+            if (offer.mpp === true) headers['www-authenticate'] = challenge;
+            if (offer.x402 === true) headers['payment-required'] = paymentRequired;
+            return response(402, headers);
+        }
+
+        /** The JSON-RPC answers the x402 builder needs: the mint account and a blockhash. */
+        function rpcAnswer(init: RequestInit | undefined): Response {
+            const { id, method } = JSON.parse(String(init?.body)) as { id: number; method: string };
+            const mintData = new Uint8Array(82);
+            mintData[44] = 6;
+            mintData[45] = 1;
+            const result =
+                method === 'getAccountInfo'
+                    ? {
+                          context: { slot: 1 },
+                          value: {
+                              data: [Buffer.from(mintData).toString('base64'), 'base64'],
+                              executable: false,
+                              lamports: 1_461_600,
+                              owner: TOKEN_PROGRAM,
+                              rentEpoch: 0,
+                              space: 82,
+                          },
+                      }
+                    : {
+                          context: { slot: 1 },
+                          value: { blockhash: '11111111111111111111111111111111', lastValidBlockHeight: 100 },
+                      };
+            return Response.json({ id, jsonrpc: '2.0', result });
+        }
+
+        /**
+         * Answers the probe with `offer`, then settles the paid retry with
+         * `paid`. Returns the requests sent to the resource (RPC calls are
+         * answered and left out).
+         */
+        function serve(offer: Response, paid: () => Promise<Response>): Request[] {
+            const sent: Request[] = [];
+            mockFetch.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+                const url = input instanceof Request ? input.url : String(input);
+                if (url.startsWith(RPC_URL)) return Promise.resolve(rpcAnswer(init));
+                if (!(input instanceof Request)) throw new Error('client sent a non-Request');
+                sent.push(input);
+                return sent.length === 1 ? Promise.resolve(offer) : paid();
+            });
+            return sent;
+        }
+
+        /** The rail the single paid retry used. */
+        function paidRail(sent: Request[]): 'mpp' | 'x402' {
+            expect(sent).toHaveLength(2);
+            const authorization = sent[1]!.headers.get('authorization');
+            const signature = sent[1]!.headers.get('payment-signature');
+            if (authorization !== null && signature === null) {
+                expect(authorization).toMatch(/^Payment /);
+                return 'mpp';
+            }
+            if (signature !== null && authorization === null) return 'x402';
+            throw new Error('the paid retry must carry exactly one credential');
+        }
+
+        it('pays over x402 by default when both are offered', async () => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('x402');
+        });
+
+        it('falls back to MPP when permissions deny the x402 offer', async () => {
+            // Default permissions pin mainnet; the x402 offer names devnet.
+            const sent = serve(
+                await dualOffer({ mpp: true, x402: true, x402Network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1' }),
+                () => Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        // RULINGS S1: a gate that names no sponsor cannot settle an x402
+        // payment, so the client skips the offer before signing it.
+        it('falls back to MPP when the x402 offer names no fee payer', async () => {
+            const sent = serve(await dualOffer({ mpp: true, x402: true, x402Extra: {} }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it('refuses an x402-only offer that names no fee payer without signing', async () => {
+            const sent = serve(await dualOffer({ x402: true, x402Extra: {} }), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            const error: unknown = await client.fetch('https://api.test/paid').catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(PermissionDeniedError);
+            expect((error as PermissionDeniedError).rejections).toEqual([
+                expect.objectContaining({ code: 'invalid_challenge_terms' }),
+            ]);
+            expect(sent).toHaveLength(1);
+        });
+
+        // RULINGS PAY1: before anything is sent, an offer that cannot be built
+        // hands the 402 to the next rail. A ticker in `asset` (the spec asks
+        // for the mint) is one the x402 builder cannot resolve.
+        it('falls back to MPP when the x402 offer cannot be built', async () => {
+            const sent = serve(await dualOffer({ mpp: true, x402: true, x402Asset: 'USDC' }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it('falls back to x402 when the MPP charge cannot be built', async () => {
+            const sent = serve(await dualOffer({ mpp: true, mppBlockhash: 'not-a-blockhash', x402: true }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('x402');
+        });
+
+        it('throws the build error when no rail can pay', async () => {
+            const sent = serve(await dualOffer({ x402: true, x402Asset: 'USDC' }), () =>
+                Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            const error: unknown = await client.fetch('https://api.test/paid').catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(Error);
+            expect(error).not.toBeInstanceOf(PermissionDeniedError);
+            expect(sent).toHaveLength(1);
+        });
+
+        it('reports the x402 denial when no rail can pay', async () => {
+            const sent = serve(
+                await dualOffer({ x402: true, x402Network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1' }),
+                () => Promise.resolve(response(200)),
+            );
+            const client = await createPayKitClient({ rpcUrl: RPC_URL, signer });
+
+            await expect(client.fetch('https://api.test/paid')).rejects.toBeInstanceOf(PermissionDeniedError);
+            expect(sent).toHaveLength(1);
+        });
+
+        it('pays over MPP when accept lists it first', async () => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it('pays over MPP when the request forces it', async () => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid', undefined, { protocol: 'mpp' })).status).toBe(200);
+            expect(paidRail(sent)).toBe('mpp');
+        });
+
+        it.each(['mpp', 'x402'] as const)('pays the only offered rail, %s', async rail => {
+            const sent = serve(await dualOffer({ [rail]: true }), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe(rail);
+        });
+
+        it.each([[['mpp', 'mpp']], [['x402', 'sol']]])('refuses accept %j', accept => {
+            expect(() => createPayKitClient({ accept: accept as never, rpcUrl: RPC_URL, signer })).toThrow(
+                ConfigurationError,
+            );
+        });
+
+        // Once the x402 credential is sent the server may settle it even when
+        // the response is lost, so no error on that send may fall back to MPP.
+        it('propagates a network error on the paid x402 retry without paying over MPP', async () => {
+            const error = new TypeError('fetch failed');
+            const sent = serve(await dualOffer(), () => Promise.reject(error));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            await expect(client.fetch('https://api.test/paid')).rejects.toBe(error);
+            expect(paidRail(sent)).toBe('x402');
+        });
+
+        it.each([402, 500])('returns a %i answer to the paid x402 retry without paying over MPP', async status => {
+            const paid = response(status);
+            const sent = serve(await dualOffer(), () => Promise.resolve(paid));
+            const client = await createPayKitClient({ permissions: false, rpcUrl: RPC_URL, signer });
+
+            expect(await client.fetch('https://api.test/paid')).toBe(paid);
+            expect(paidRail(sent)).toBe('x402');
+        });
+
+        // Once the MPP credential is sent the server may settle it even when
+        // the response is lost, so no error on that send may fall back to x402.
+        it.each([
+            ['a network error', new TypeError('fetch failed')],
+            ['an abort', new DOMException('aborted', 'AbortError')],
+            [
+                'a nested payer denial',
+                new PermissionDeniedError([{ code: 'amount_exceeds_limit', message: 'nested fetch denied' }]),
+            ],
+        ])('propagates %s on the paid MPP retry without paying over x402', async (_name, error) => {
+            const sent = serve(await dualOffer(), () => Promise.reject(error));
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            await expect(client.fetch('https://api.test/paid')).rejects.toBe(error);
+
+            expect(sent).toHaveLength(2);
+            expect(sent[1]!.headers.get('authorization')).toMatch(/^Payment /);
+            expect(sent[1]!.headers.get('payment-signature')).toBeNull();
+        });
+
+        it.each([402, 500])('returns a %i answer to the paid MPP retry without paying over x402', async status => {
+            const paid = response(status);
+            const sent = serve(await dualOffer(), () => Promise.resolve(paid));
+            const client = await createPayKitClient({
+                accept: ['mpp', 'x402'],
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            expect(await client.fetch('https://api.test/paid')).toBe(paid);
+
+            expect(sent).toHaveLength(2);
+            expect(sent[1]!.headers.get('authorization')).toMatch(/^Payment /);
+        });
+    });
+
     it('denies an MPP split to a recipient outside the allowlist before signing', async () => {
         const mint = resolveStablecoinMint('USDC', 'mainnet');
         if (!mint) throw new Error('missing mainnet USDC mint');
@@ -542,6 +846,96 @@ describe('createPayKitClient', () => {
         expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
+    it.each([true, false])('declines wallet-funded ATA rent, primary=%s', async primary => {
+        const merchant = await generateKeyPairSigner();
+        const split = await generateKeyPairSigner();
+        const header = btoa(
+            JSON.stringify({
+                x402Version: 2,
+                accepts: [
+                    {
+                        scheme: 'exact',
+                        network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                        amount: '1000',
+                        asset: resolveStablecoinMint('USDC', 'mainnet'),
+                        payTo: merchant.address,
+                        maxTimeoutSeconds: 60,
+                        extra: {
+                            feePayer: signer.address,
+                            ataCreationRequired: primary,
+                            splits: [{ payTo: split.address, amount: '250', ataCreationRequired: !primary }],
+                        },
+                    },
+                ],
+            }),
+        );
+        mockFetch.mockResolvedValue(response(402, { 'payment-required': header }));
+        const signTransactions = vi.fn(signer.signTransactions.bind(signer));
+        const trackingSigner = new Proxy(signer, {
+            get: (target, property, receiver) =>
+                property === 'signTransactions' ? signTransactions : Reflect.get(target, property, receiver),
+        });
+        const client = await createPayKitClient({
+            accept: ['x402'],
+            permissions: false,
+            signer: trackingSigner,
+            rpcUrl: RPC_URL,
+        });
+        const error: unknown = await client.fetch('https://api.test/paid').catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(PermissionDeniedError);
+        expect((error as PermissionDeniedError).rejections).toEqual([
+            expect.objectContaining({ message: expect.stringContaining('payer-funded ATA creation') }),
+        ]);
+        expect(signTransactions).not.toHaveBeenCalled();
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('denies an x402 split outside the recipient allowlist before signing', async () => {
+        const merchant = await generateKeyPairSigner();
+        const denied = await generateKeyPairSigner();
+        const paymentRequired = btoa(
+            JSON.stringify({
+                x402Version: 2,
+                accepts: [
+                    {
+                        scheme: 'exact',
+                        network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                        amount: '1000',
+                        asset: resolveStablecoinMint('USDC', 'mainnet'),
+                        payTo: merchant.address,
+                        maxTimeoutSeconds: 60,
+                        extra: { feePayer: merchant.address, splits: [{ payTo: denied.address, amount: '400' }] },
+                    },
+                ],
+            }),
+        );
+        mockFetch.mockImplementation(input => {
+            if (String(input) === RPC_URL) throw new Error('permission denial must precede RPC');
+            return Promise.resolve(response(402, { 'payment-required': paymentRequired }));
+        });
+        const signTransactions = vi.fn(signer.signTransactions.bind(signer));
+        const trackingSigner = new Proxy(signer, {
+            get: (target, property, receiver) =>
+                property === 'signTransactions' ? signTransactions : Reflect.get(target, property, receiver),
+        });
+        const client = await createPayKitClient({
+            accept: ['x402'],
+            signer: trackingSigner,
+            rpcUrl: RPC_URL,
+            permissions: ClientPermissions.builder().allowRecipient(merchant.address).build(),
+        });
+        const error: unknown = await client.fetch('https://api.test/paid').catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(PermissionDeniedError);
+        expect((error as PermissionDeniedError).rejections).toEqual([
+            expect.objectContaining({
+                code: 'recipient_not_allowed',
+                message: expect.stringContaining(denied.address),
+            }),
+        ]);
+        expect(signTransactions).not.toHaveBeenCalled();
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
     it('denies an x402 payTo outside the recipient allowlist before signing', async () => {
         const merchant = await generateKeyPairSigner();
         const paymentRequired = btoa(
@@ -550,7 +944,7 @@ describe('createPayKitClient', () => {
                     {
                         amount: '500000',
                         asset: resolveStablecoinMint('USDC', 'mainnet'),
-                        extra: {},
+                        extra: { feePayer: merchant.address },
                         maxTimeoutSeconds: 60,
                         network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
                         payTo: signer.address,

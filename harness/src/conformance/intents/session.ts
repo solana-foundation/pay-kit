@@ -111,6 +111,7 @@ export function codeFor(message: string): RejectCode | undefined {
   if (has("authentication") || has("does not authenticate") || has("only valid for operator-signed")) {
     return "authentication-invalid";
   }
+  if (has("payer must differ from the sponsored fee payer")) return "fee-payer-not-authority";
   if (has("fee payer does not match") || has("fee payer must") || has("transaction fee payer")) {
     return "fee-payer-mismatch";
   }

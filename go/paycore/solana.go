@@ -161,6 +161,10 @@ type MethodDetails struct {
 	FeePayerKey     string  `json:"feePayerKey,omitempty"`
 	Splits          []Split `json:"splits,omitempty"`
 	RecentBlockhash string  `json:"recentBlockhash,omitempty"`
+	// TransactionVersions are the message versions the server accepts. Nil
+	// means absent (accepted set [0]); a present, empty list accepts nothing
+	// (mpp-specs-txv1 Method Details, RULINGS T2).
+	TransactionVersions *[]TxVersion `json:"transactionVersions,omitempty"`
 }
 
 // Split is an additional transfer in the same asset.

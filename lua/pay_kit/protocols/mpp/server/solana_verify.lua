@@ -612,7 +612,9 @@ end
 -- the disabled message; an opted-in fee-sponsored route still hits B34.
 function M.new_signature_verifier(hooks, opts)
   hooks = hooks or {}
-  local accept_push_mode = (opts and opts.accept_push_mode) or hooks.accept_push_mode or false
+  -- Only the boolean true opts in, from either table: a string such as
+  -- "false" is truthy in Lua and must not enable push mode.
+  local accept_push_mode = (opts ~= nil and opts.accept_push_mode == true) or hooks.accept_push_mode == true
   return function(context)
     if context.payload.type == 'transaction' then
       return M.verify_transaction(context, hooks)

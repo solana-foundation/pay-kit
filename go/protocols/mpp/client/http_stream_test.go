@@ -305,8 +305,8 @@ func newCommitServer(t *testing.T) (*httptest.Server, *int) {
 		receipt := intents.CommitReceipt{
 			DeliveryID: payload.DeliveryID,
 			SessionID:  payload.Voucher.Data.ChannelID,
-			Amount:     payload.Voucher.Data.Cumulative,
-			Cumulative: payload.Voucher.Data.Cumulative,
+			Amount:     payload.Voucher.Data.CumulativeAmount,
+			Cumulative: payload.Voucher.Data.CumulativeAmount,
 			Status:     intents.CommitStatusCommitted,
 		}
 		w.Header().Set("Content-Type", "application/json")

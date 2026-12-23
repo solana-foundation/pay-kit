@@ -488,10 +488,33 @@ pub fn x402_verify_input(build_input: &Value, header: &str) -> Result<Value, Str
     if let Some(memo) = offer.pointer("/extra/memo") {
         input["x402ServerMemo"] = memo.clone();
     }
+    if let Some(extra) = offer.get("extra") {
+        input["x402ServerExtra"] = extra.clone();
+    }
     // The offer's `extra.transactionVersions` is the sponsor's accepted set
     // the route copied (§1.5); the verifying sponsor accepts exactly it.
     if let Some(versions) = offer.pointer("/extra/transactionVersions") {
         input["x402ServerTransactionVersions"] = versions.clone();
+    }
+    for (source, destination) in [
+        ("splits", "x402ServerSplits"),
+        ("tokenProgram", "x402ServerTokenProgram"),
+        ("ataCreationRequired", "x402ServerAtaCreationRequired"),
+    ] {
+        if let Some(value) = offer.get("extra").and_then(|extra| extra.get(source)) {
+            input[destination] = value.clone();
+        }
+    }
+    for (source, destination) in [
+        ("maxSplits", "x402ServerMaxSplits"),
+        ("ataCreationSponsored", "x402ServerAtaCreationSponsored"),
+    ] {
+        if let Some(value) = build_input
+            .get("x402SponsorCapabilities")
+            .and_then(|extra| extra.get(source))
+        {
+            input[destination] = value.clone();
+        }
     }
     // Server SDKs configure their sponsor from its secret; the harness holds
     // the seeds of both sponsors the vectors use.

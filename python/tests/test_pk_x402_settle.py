@@ -356,6 +356,53 @@ async def test_ambiguous_broadcast_failure_keeps_the_payment_pending(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_pending_payment_is_not_granted_on_another_gate(monkeypatch):
+    """A pending payment is reconciled only for the gate it was verified
+    against: the same bytes presented to a pricier gate, with that gate's
+    offer as ``accepted``, are refused before the pending record is read, and
+    the record is left for the honest retry (x402 #9: a pending reconcile
+    keyed on the transaction alone settled any requirements)."""
+    store = MemoryStore()
+    now = [1_000.0]
+    monkeypatch.setattr(xmod.time, "time", lambda: now[0])
+    adapter, cheap, op_kp = _adapter(store=store, fail=True, monkeypatch=monkeypatch)
+    header = _build_envelope(adapter, cheap, op_kp)
+    signature = await _settlement_signature(header, op_kp)
+    with pytest.raises(SettlementInProgressError):
+        await adapter.verify_and_settle(cheap, _Req(header))
+
+    expensive = GateCls.build(
+        name="premium",
+        amount=Price.usd("100.00", Stablecoin.USDC),
+        default_pay_to=str(Keypair().pubkey()),
+        accept=(Protocol.X402,),
+    )
+    envelope = json.loads(base64.b64decode(header))
+    envelope["accepted"] = adapter.accepts_entry(expensive, {"path": "/premium"})
+    replay = base64.b64encode(json.dumps(envelope).encode()).decode()
+    now[0] += 21 * 60 + 1
+    recovered: list = []
+
+    def _recovery_factory(*_a, **_k):
+        rpc = _FakeRpc()
+        recovered.append(rpc)
+        return rpc
+
+    monkeypatch.setattr(xmod, "SolanaRpc", _recovery_factory)
+    with pytest.raises(InvalidProofError) as exc:
+        await adapter.verify_and_settle(expensive, _Req(replay, path="/premium"))
+    assert exc.value.code == "invalid_exact_svm_payload_recipient_mismatch"
+    assert recovered == []
+    record = await store.get(consumed_signature_key(signature))
+    assert isinstance(record, dict)
+    assert record["state"] == "pending"
+
+    payment = await adapter.verify_and_settle(cheap, _Req(header))
+    assert payment.transaction == signature
+    assert recovered[0].send_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_recovery_after_the_lease_reads_status_with_history(monkeypatch):
     """A retry long after the broadcast reconciles a payment that may have
     left the node's recent status cache: its confirmation read searches the

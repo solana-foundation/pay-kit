@@ -21,6 +21,8 @@ from solana_pay_kit.protocols.mpp.server.session_method import (
     SessionChallengeOptions,
     SessionGateResult,
     SessionOptions,
+    SessionOutcome,
+    SessionVerification,
     new_session,
 )
 from solana_pay_kit.protocols.mpp.server.session_routes import (
@@ -60,6 +62,8 @@ __all__ = [
     "SessionConfig",
     "SessionGateResult",
     "SessionOptions",
+    "SessionOutcome",
+    "SessionVerification",
     "SessionRoutes",
     "SessionServer",
     "Split",

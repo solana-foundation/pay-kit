@@ -683,6 +683,12 @@ impl Provenance {
 pub enum Input {
     /// The input is fully specified by the case.
     Static(Value),
+    /// A real split payment built by the kit, optionally mutated and re-signed.
+    X402Split {
+        base: Value,
+        built_from: Option<Value>,
+        mutation: Option<Mutation>,
+    },
     /// A charge verify vector whose `input.transaction` is built by the kit's
     /// client builder from `base.request`, then optionally mutated and
     /// re-signed.

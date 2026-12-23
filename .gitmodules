@@ -1,7 +1,7 @@
 [submodule "typescript/external/x402"]
 	path = typescript/external/x402
-	url = https://github.com/solana-foundation/x402.git
-	branch = feat/svm-client-transaction-v1
+	url = https://github.com/x402-foundation/x402.git
+	branch = main
 [submodule "external/mpp-specs"]
 	path = external/mpp-specs
 	url = https://github.com/tempoxyz/mpp-specs.git
@@ -12,11 +12,15 @@
 	path = external/mpp-specs-txv1
 	url = https://github.com/solana-foundation/mpp-specs.git
 	shallow = true
+# The pinned commit came from the solana-foundation/x402 fork (branch
+# feat/svm-client-transaction-v1), which is no longer reachable. Forks share
+# upstream's object store, so the commit is fetched from upstream by id; it is
+# on no upstream branch, hence no `branch` here. Re-pin to an upstream commit
+# when the draft it carries lands there.
 [submodule "external/x402-txv1"]
 	path = external/x402-txv1
-	url = https://github.com/solana-foundation/x402.git
+	url = https://github.com/x402-foundation/x402.git
 	shallow = true
-	branch = feat/svm-client-transaction-v1
 [submodule "external/mpp-specs-v2"]
 	path = external/mpp-specs-v2
 	url = https://github.com/solana-foundation/mpp-specs.git

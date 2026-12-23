@@ -351,6 +351,8 @@ fn code_for(message: &str) -> Option<&'static str> {
         || has("only valid for operator-signed")
     {
         "authentication-invalid"
+    } else if has("payer must differ from the sponsored fee payer") {
+        "fee-payer-not-authority"
     } else if has("fee payer does not match") || has("fee payer must be") {
         "fee-payer-mismatch"
     } else if has("does not match the derived channel pda")

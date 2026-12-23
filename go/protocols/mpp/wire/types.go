@@ -57,21 +57,30 @@ func NewBase64URLJSONRaw(raw string) Base64URLJSON { return Base64URLJSON{raw: r
 // This matches the canonical mpp-tools golden so the HMAC challenge-ID derived
 // from the encoded request is byte-identical across SDKs.
 func NewBase64URLJSONValue(value any) (Base64URLJSON, error) {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return Base64URLJSON{}, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var canonicalValue any
-	if err := decoder.Decode(&canonicalValue); err != nil {
-		return Base64URLJSON{}, err
-	}
-	canonicalRaw, err := canonicalJSON(canonicalValue)
+	canonicalRaw, err := CanonicalJSON(value)
 	if err != nil {
 		return Base64URLJSON{}, err
 	}
 	return Base64URLJSON{raw: Base64URLEncode(canonicalRaw)}, nil
+}
+
+// CanonicalJSON returns the RFC 8785 (JCS) bytes of value: it is marshalled
+// with encoding/json, re-read with json.Number so integers keep their exact
+// text, and written with sorted keys, no whitespace and no HTML escaping.
+// Byte-level agreement across SDKs (signed messages, challenge requests)
+// depends on this one encoder.
+func CanonicalJSON(value any) ([]byte, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var generic any
+	if err := decoder.Decode(&generic); err != nil {
+		return nil, err
+	}
+	return canonicalJSON(generic)
 }
 
 // canonicalJSON serializes a generic JSON value following RFC 8785 (JSON

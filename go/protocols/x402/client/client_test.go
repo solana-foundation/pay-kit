@@ -152,8 +152,7 @@ func TestBuildPaymentHeaderSPL(t *testing.T) {
 func TestBuildPaymentHeaderSOL(t *testing.T) {
 	signer := testutil.NewPrivateKey()
 	e := entry("", "1000000", mainnetCAIP2) // empty Asset => native SOL
-	e.Extra.FeePayer = false                // self-paid
-	e.Extra.FeePayerKey = ""
+	sponsor := solana.MustPublicKeyFromBase58(e.Extra.FeePayerKey)
 
 	header, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(), &e)
 	if err != nil {
@@ -164,8 +163,22 @@ func TestBuildPaymentHeaderSOL(t *testing.T) {
 	if len(tx.Message.Instructions) != 4 {
 		t.Fatalf("instruction count: got %d want 4", len(tx.Message.Instructions))
 	}
-	if !tx.Message.AccountKeys[0].Equals(signer.PublicKey()) {
-		t.Error("self-paid fee payer should be the signer")
+	if !tx.Message.AccountKeys[0].Equals(sponsor) {
+		t.Error("the offer's extra.feePayer pays the fee")
+	}
+}
+
+// RULINGS S1: an exact offer without extra.feePayer names nobody to settle
+// it, so the client refuses it instead of paying its own fee.
+func TestBuildPaymentHeaderRefusesAnOfferWithoutASponsor(t *testing.T) {
+	signer := testutil.NewPrivateKey()
+	e := entry("", "1000000", mainnetCAIP2)
+	e.Extra.FeePayer = false
+	e.Extra.FeePayerKey = ""
+
+	_, err := BuildPaymentHeader(context.Background(), signer, testutil.NewFakeRPC(), &e)
+	if err == nil || !strings.Contains(err.Error(), "missing the required extra.feePayer") {
+		t.Fatalf("an offer without a sponsor was signed: %v", err)
 	}
 }
 

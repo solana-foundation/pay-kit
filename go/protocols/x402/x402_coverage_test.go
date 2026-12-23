@@ -184,7 +184,7 @@ func TestDistributionHashMatchesProgramGolden(t *testing.T) {
 		0x0d, 0x55, 0xa5, 0x8b, 0xa1, 0xb9, 0xa4, 0xb4,
 		0x9f, 0x72, 0xa5, 0x42, 0xed, 0x87, 0x4a, 0x3f,
 	}
-	if got := distributionHash(recipients); got != expected {
+	if got := DistributionHash(recipients); got != expected {
 		t.Fatalf("distribution hash = %x, want %x", got, expected)
 	}
 }

@@ -166,6 +166,7 @@ pub fn references(vector: &Vector) -> Vec<SourceRef> {
         {
             "rust/crates/conformance/src/cases/session_server.rs"
         }
+        "x402-splits.json" => "rust/crates/conformance/src/cases/x402_splits.rs",
         "x402-tx-versions.json" => "rust/crates/conformance/src/cases/x402_tx_versions.rs",
         f if f.ends_with("-policy.json") && f.starts_with("x402") => {
             "rust/crates/conformance/src/cases/x402_policy.rs"

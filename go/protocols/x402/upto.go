@@ -20,6 +20,7 @@ import (
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/paymentchannels"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	pcgen "github.com/solana-foundation/pay-kit/go/protocols/programs/paymentchannels"
 )
 
@@ -53,8 +54,12 @@ type UptoExtra struct {
 	// RecentSlot is the current slot pre-fetched by the server alongside
 	// recentBlockhash (decimal u64 string). The client uses it as the channel
 	// open_slot (a PDA seed and open arg); clients never fetch it themselves.
-	RecentSlot string `json:"recentSlot,omitempty"`
+	// It marshals as a decimal string and accepts a JSON integer inbound.
+	RecentSlot *Slot  `json:"recentSlot,omitempty"`
 	ValidAfter *int64 `json:"validAfter,omitempty"`
+	// TransactionVersions lists the open message versions the facilitator
+	// accepts (absent means [0]); kept raw and parsed strictly by Versions.
+	TransactionVersions json.RawMessage `json:"transactionVersions,omitempty"`
 	// Memo is the seller-declared memo; the client signs it into the open as
 	// one SPL Memo instruction right after `open`.
 	Memo string `json:"memo,omitempty"`
@@ -62,6 +67,11 @@ type UptoExtra struct {
 
 // MaxUptoOpenMemoBytes caps extra.memo, matching what upto servers accept.
 const MaxUptoOpenMemoBytes = 256
+
+// Versions parses extra.transactionVersions: (nil, false) when absent.
+func (e UptoExtra) Versions() ([]txv1.Version, bool, error) {
+	return txv1.ParseVersions(e.TransactionVersions, "extra.transactionVersions")
+}
 
 // OpenSuffixInstructions returns the instructions the challenge requires
 // right after the channel `open`: one SPL Memo carrying extra.memo when the
@@ -169,38 +179,6 @@ type UptoSettlementResponse struct {
 	Amount      string `json:"amount"`
 }
 
-// VerifyUptoPayload validates the payload against the route-pinned requirement.
-func VerifyUptoPayload(payload UptoPayload, requirements UptoRequirements, receiverAuthorizer string, now int64) error {
-	max, err := requirements.MaxAmount()
-	if err != nil {
-		return err
-	}
-	signedMax, err := payload.ParsedMaxAmount()
-	if err != nil {
-		return err
-	}
-	if signedMax != max {
-		return fmt.Errorf("amount mismatch: expected %d, got %d", max, signedMax)
-	}
-	deposit, err := payload.ParsedDeposit()
-	if err != nil {
-		return err
-	}
-	if deposit != max {
-		return fmt.Errorf("channel deposit %d must equal the authorized maximum %d", deposit, max)
-	}
-	if now < payload.ValidAfter {
-		return fmt.Errorf("authorization not yet active (validAfter %d > now %d)", payload.ValidAfter, now)
-	}
-	if payload.ExpiresAt == 0 || now >= payload.ExpiresAt {
-		return fmt.Errorf("authorization expired (expiresAt %d < now %d)", payload.ExpiresAt, now)
-	}
-	if payload.AuthorizedSigner != receiverAuthorizer {
-		return errors.New("voucher authorized_signer must be the advertised receiver authorizer")
-	}
-	return nil
-}
-
 // AssertSettlementWithinCeiling enforces actual <= max at settlement.
 func AssertSettlementWithinCeiling(actual, max uint64) error {
 	if actual > max {
@@ -258,7 +236,13 @@ type UptoConfig struct {
 	// FeePayerSigner for self-facilitation.
 	ReceiverAuthorizerSigner uptoSigner
 	WithdrawDelay            uint32
-	RecentBlockhashProvider  func() (string, error)
+	// MaxChannelLifetimeSeconds is the facilitator's maxChannelLifetimeSecs;
+	// zero is DefaultMaxChannelLifetimeSeconds.
+	MaxChannelLifetimeSeconds uint64
+	// TransactionVersions is the accepted and advertised open message
+	// version set; nil accepts version 0 only.
+	TransactionVersions     []txv1.Version
+	RecentBlockhashProvider func() (string, error)
 	// RecentSlotProvider overrides the current-slot fetch for the challenge's
 	// extra.recentSlot (deterministic tests). Nil fetches via the RPC client's
 	// getSlot.
@@ -306,6 +290,9 @@ func NewX402Upto(cfg UptoConfig) (*X402Upto, error) {
 	}
 	if cfg.WithdrawDelay == 0 {
 		cfg.WithdrawDelay = DefaultUptoWithdrawDelaySeconds
+	}
+	if cfg.MaxChannelLifetimeSeconds == 0 {
+		cfg.MaxChannelLifetimeSeconds = DefaultMaxChannelLifetimeSeconds
 	}
 	if cfg.FeePayerSigner == nil {
 		return nil, errors.New("fee payer signer is required")
@@ -369,22 +356,23 @@ func (u *X402Upto) UptoRequirements(maxAmount string) (UptoRequirements, error) 
 	if tokenProgram == "" {
 		tokenProgram = paycore.DefaultTokenProgramForCurrency(coin, label)
 	}
+	amount, err := strconv.ParseUint(baseUnits, 10, 64)
+	if err != nil {
+		return UptoRequirements{}, fmt.Errorf("invalid upto amount %q: %w", maxAmount, err)
+	}
+	route := UptoRoute{
+		Network: u.cfg.Network.CAIP2(), AmountBaseUnits: amount, Asset: mint, TokenProgram: tokenProgram,
+		PayTo: u.cfg.Recipient, FeePayer: u.FeePayer(), ReceiverAuthorizer: u.ReceiverAuthorizer(),
+		WithdrawDelaySeconds: u.cfg.WithdrawDelay, MaxTimeoutSeconds: u.cfg.MaxTimeoutSeconds,
+		TransactionVersions: u.cfg.TransactionVersions,
+	}
+	req, err := route.Requirements()
+	if err != nil {
+		return UptoRequirements{}, err
+	}
 	decimals := u.cfg.Decimals
-	return UptoRequirements{
-		Scheme:            UptoScheme,
-		Network:           u.cfg.Network.CAIP2(),
-		Amount:            baseUnits,
-		Asset:             mint,
-		PayTo:             u.cfg.Recipient,
-		MaxTimeoutSeconds: u.cfg.MaxTimeoutSeconds,
-		Extra: UptoExtra{
-			Decimals:           &decimals,
-			TokenProgram:       tokenProgram,
-			FeePayer:           u.FeePayer(),
-			ReceiverAuthorizer: u.ReceiverAuthorizer(),
-			WithdrawDelay:      u.cfg.WithdrawDelay,
-		},
-	}, nil
+	req.Extra.Decimals = &decimals
+	return req, nil
 }
 
 // Upto builds the full payment-required envelope for an upto challenge. The
@@ -400,7 +388,8 @@ func (u *X402Upto) Upto(maxAmount string) (UptoRequiredEnvelope, error) {
 		return UptoRequiredEnvelope{}, fmt.Errorf("failed to fetch recent blockhash: %w", err)
 	}
 	req.Extra.RecentBlockhash = blockhash
-	req.Extra.RecentSlot = strconv.FormatUint(recentSlot, 10)
+	slot := Slot(recentSlot)
+	req.Extra.RecentSlot = &slot
 	var resource *ResourceRef
 	if u.cfg.Resource != "" {
 		resource = &ResourceRef{Type: "http", URL: u.cfg.Resource}
@@ -454,57 +443,38 @@ func ParseUptoPaymentSignature(header string) (UptoSignatureEnvelope, error) {
 	return envelope, nil
 }
 
-// VerifyOpen validates, broadcasts, confirms, and binds a payment-channel open.
+// VerifyOpen validates, broadcasts, confirms, and binds a payment-channel
+// open. Every pre-broadcast check is PrepareUptoOpen (Phase 3 steps 0 to 7
+// and the open acceptance policy); then the co-signature, the broadcast and
+// the on-chain rebind.
 func (u *X402Upto) VerifyOpen(ctx context.Context, header, maxAmount string) (*UptoVerifiedOpen, error) {
-	envelope, err := ParseUptoPaymentSignature(header)
-	if err != nil {
-		return nil, err
-	}
 	req, err := u.UptoRequirements(maxAmount)
 	if err != nil {
 		return nil, err
-	}
-	payload := envelope.Payload
-	if err := VerifyUptoPayload(payload, req, u.ReceiverAuthorizer(), time.Now().Unix()); err != nil {
-		return nil, err
-	}
-	// Phase 3 step 2: confirm network matches the advertised requirements.
-	if envelope.Network != req.Network {
-		return nil, fmt.Errorf("network mismatch: payload %q, expected %q", envelope.Network, req.Network)
 	}
 	programID, err := solana.PublicKeyFromBase58(firstNonEmpty(u.cfg.ChannelProgram, paymentchannels.ProgramID))
 	if err != nil {
 		return nil, fmt.Errorf("invalid channel program: %w", err)
 	}
-	expectedMint, err := solana.PublicKeyFromBase58(req.Asset)
-	if err != nil {
-		return nil, fmt.Errorf("invalid mint: %w", err)
+	// The challenged recentSlot at verify time comes from the providers when
+	// wired, else from the RPC inside PrepareUptoOpen.
+	var recentSlot *uint64
+	if _, slot, slotErr := u.recentLifetime(); slotErr == nil {
+		recentSlot = &slot
 	}
-	// The fee payer (facilitator) holds the channel payee seat with a
-	// zero-share distribution; the receiver authorizer is only the
-	// authorized voucher signer.
-	expectedPayee := u.feePayer
-	expectedDistribution, err := u.distribution()
-	if err != nil {
-		return nil, err
-	}
-	tokenProgram, err := solana.PublicKeyFromBase58(req.Extra.TokenProgram)
-	if err != nil {
-		return nil, fmt.Errorf("invalid token program: %w", err)
-	}
-	channelID, err := solana.PublicKeyFromBase58(payload.ChannelID)
-	if err != nil {
-		return nil, fmt.Errorf("invalid channelId: %w", err)
-	}
-	payer, err := solana.PublicKeyFromBase58(payload.From)
-	if err != nil {
-		return nil, fmt.Errorf("invalid payer: %w", err)
-	}
-	max, err := payload.ParsedMaxAmount()
+	prepared, err := PrepareUptoOpen(ctx, u.rpc, header, []UptoRequirements{req}, UptoOpenPolicy{
+		FeePayer:                  u.feePayer,
+		ReceiverAuthorizer:        u.receiverAuthorizer,
+		AcceptedVersions:          u.acceptedVersions(),
+		MaxChannelLifetimeSeconds: u.cfg.MaxChannelLifetimeSeconds,
+		ProgramID:                 programID,
+		NowSeconds:                time.Now().Unix(),
+		RecentSlot:                recentSlot,
+	})
 	if err != nil {
 		return nil, err
 	}
-	guard, err := u.reserveChannel(channelID)
+	guard, err := u.reserveChannel(prepared.ChannelID)
 	if err != nil {
 		return nil, err
 	}
@@ -514,95 +484,80 @@ func (u *X402Upto) VerifyOpen(ctx context.Context, header, maxAmount string) (*U
 			guard.release()
 		}
 	}()
-	if payload.OpenTransaction == "" {
-		return nil, errors.New("payment-channel asset transfer method requires openTransaction (pull)")
-	}
-	tx, err := solanatx.DecodeTransactionBase64(payload.OpenTransaction)
-	if err != nil {
-		return nil, fmt.Errorf("invalid transaction: %w", err)
-	}
-	// The challenged recentSlot at verify time: fetched fresh, so the
-	// transaction's openSlot (stamped from the earlier challenge) must sit
-	// at-or-before it inside the program freshness window. A failed fetch
-	// skips the window check (nil); the PDA bind below still holds and the
-	// program enforces the window at broadcast.
-	var challengedSlot *uint64
-	if _, slot, slotErr := u.recentLifetime(); slotErr == nil {
-		challengedSlot = &slot
-	}
-	if err := validateUptoOpenInstruction(
-		tx,
-		programID,
-		u.feePayer,
-		u.receiverAuthorizer,
-		payer,
-		expectedPayee,
-		expectedMint,
-		tokenProgram,
-		channelID,
-		max,
-		u.cfg.WithdrawDelay,
-		payload.Nonce,
-		payload.OpenSlot,
-		challengedSlot,
-	); err != nil {
+	if err := ensurePayoutsReady(ctx, u.rpc, prepared, u.feePayer); err != nil {
 		return nil, err
 	}
-	if !transactionFeePayerIs(tx, u.feePayer) {
-		return nil, errors.New("open transaction fee payer must be the advertised fee payer")
+	wire, err := CosignUptoOpen(ctx, prepared, u.cfg.FeePayerSigner)
+	if err != nil {
+		return nil, err
 	}
-	if err := signPaykitTransaction(ctx, tx, u.cfg.FeePayerSigner); err != nil {
-		return nil, fmt.Errorf("fee payer signing failed: %w", err)
-	}
-	if len(tx.Signatures) == 0 || tx.Signatures[0].IsZero() {
-		return nil, errors.New("open transaction is missing the fee-payer signature")
-	}
-	sig, err := solanatx.SendTransaction(ctx, u.rpc, tx)
+	sig, err := u.broadcast(ctx, wire)
 	if err != nil {
 		return nil, fmt.Errorf("open broadcast failed: %w", err)
 	}
 	if err := solanatx.WaitForConfirmation(ctx, u.rpc, sig); err != nil {
 		return nil, fmt.Errorf("open confirmation failed: %w", err)
 	}
-	channel, err := u.fetchChannel(ctx, channelID)
+	channel, err := u.fetchChannel(ctx, prepared.ChannelID)
 	if err != nil {
 		return nil, err
 	}
-	if channel.Status != uint8(pcgen.ChannelStatus_Open) {
-		return nil, errors.New("channel is not open after broadcast")
-	}
-	if !channel.Mint.Equals(expectedMint) {
-		return nil, fmt.Errorf("token mint mismatch: expected %s, got %s", expectedMint, channel.Mint)
-	}
-	if !channel.Payee.Equals(expectedPayee) {
-		return nil, fmt.Errorf("channel payee mismatch: expected fee payer %s, got %s", expectedPayee, channel.Payee)
-	}
-	expectedDistributionHash := distributionHash(expectedDistribution)
-	if !bytes.Equal(channel.DistributionHash[:], expectedDistributionHash[:]) {
-		return nil, errors.New("channel distribution does not match the expected recipient split")
-	}
-	if !channel.AuthorizedSigner.Equals(u.receiverAuthorizer) {
-		return nil, errors.New("channel authorized_signer is not the receiver authorizer")
-	}
-	if !channel.RentPayer.Equals(u.feePayer) {
-		return nil, errors.New("channel rent_payer is not the fee payer")
-	}
-	if channel.GracePeriod != u.cfg.WithdrawDelay {
-		return nil, fmt.Errorf("channel withdraw delay %d does not match advertised %d", channel.GracePeriod, u.cfg.WithdrawDelay)
-	}
-	if channel.Deposit != max {
-		return nil, fmt.Errorf("on-chain deposit %d must equal authorized maximum %d", channel.Deposit, max)
-	}
-	if !channel.Payer.Equals(payer) {
-		return nil, fmt.Errorf("channel payer %s does not match payload.from %s", channel.Payer, payer)
+	if err := u.validateChannelState(channel, prepared); err != nil {
+		return nil, err
 	}
 	release = false
 	return &UptoVerifiedOpen{
-		ChannelID: channelID, Payer: payer, Payee: expectedPayee, RentPayer: channel.RentPayer, Mint: expectedMint,
-		TokenProgram: tokenProgram, ProgramID: programID, Distribution: expectedDistribution,
-		Deposit: channel.Deposit, MaxAmount: max, ExpiresAt: payload.ExpiresAt,
+		ChannelID: prepared.ChannelID, Payer: prepared.Payer, Payee: prepared.Payee, RentPayer: channel.RentPayer,
+		Mint: prepared.Mint, TokenProgram: prepared.TokenProgram, ProgramID: programID, Distribution: prepared.Distribution,
+		Deposit: channel.Deposit, MaxAmount: prepared.MaxAmount, ExpiresAt: prepared.Payload.ExpiresAt,
 		Network: req.Network, guard: guard,
 	}, nil
+}
+
+// broadcast submits the co-signed open in its own message version.
+func (u *X402Upto) broadcast(ctx context.Context, wire []byte) (solana.Signature, error) {
+	tx, err := txv1.Decode(wire)
+	if err != nil {
+		return solana.Signature{}, err
+	}
+	return txv1.Send(ctx, u.rpc, tx)
+}
+
+func (u *X402Upto) acceptedVersions() []txv1.Version {
+	return txv1.AcceptedVersions(u.cfg.TransactionVersions, u.cfg.TransactionVersions != nil)
+}
+
+// validateChannelState rebinds the confirmed channel account to the open.
+func (u *X402Upto) validateChannelState(channel *pcgen.Channel, prepared *PreparedUptoOpen) error {
+	if channel.Status != uint8(pcgen.ChannelStatus_Open) {
+		return errors.New("channel is not open after broadcast")
+	}
+	if !channel.Mint.Equals(prepared.Mint) {
+		return fmt.Errorf("token mint mismatch: expected %s, got %s", prepared.Mint, channel.Mint)
+	}
+	if !channel.Payee.Equals(prepared.Payee) {
+		return fmt.Errorf("channel payee mismatch: expected fee payer %s, got %s", prepared.Payee, channel.Payee)
+	}
+	expectedDistributionHash := DistributionHash(prepared.Distribution)
+	if !bytes.Equal(channel.DistributionHash[:], expectedDistributionHash[:]) {
+		return errors.New("channel distribution does not match the expected recipient split")
+	}
+	if !channel.AuthorizedSigner.Equals(u.receiverAuthorizer) {
+		return errors.New("channel authorized_signer is not the receiver authorizer")
+	}
+	if !channel.RentPayer.Equals(u.feePayer) {
+		return errors.New("channel rent_payer is not the fee payer")
+	}
+	if channel.GracePeriod != prepared.Requirements.Extra.WithdrawDelay {
+		return fmt.Errorf("channel withdraw delay %d does not match advertised %d", channel.GracePeriod, prepared.Requirements.Extra.WithdrawDelay)
+	}
+	if channel.Deposit != prepared.MaxAmount {
+		return fmt.Errorf("on-chain deposit %d must equal authorized maximum %d", channel.Deposit, prepared.MaxAmount)
+	}
+	if !channel.Payer.Equals(prepared.Payer) {
+		return fmt.Errorf("channel payer %s does not match payload.from %s", channel.Payer, prepared.Payer)
+	}
+	return nil
 }
 
 // SettleActual settles a metered actual amount against a verified open.
@@ -665,14 +620,11 @@ func (u *X402Upto) SettleActual(ctx context.Context, open *UptoVerifiedOpen, act
 	if err != nil {
 		return UptoSettlementResponse{}, fmt.Errorf("build treasury ATA create: %w", err)
 	}
+	// Recipient accounts are never created here: VerifyOpen refused the open
+	// unless each already existed and was usable (ensurePayoutsReady), and
+	// funding them would let an owner close and recreate the account to
+	// collect the fee payer's rent on every settlement.
 	instructions = append(instructions, createPayeeATA, createTreasuryATA, distribute)
-	for _, entry := range open.Distribution {
-		createRecipientATA, err := solanatx.BuildCreateAssociatedTokenAccount(u.feePayer, entry.Recipient, open.Mint, open.TokenProgram)
-		if err != nil {
-			return UptoSettlementResponse{}, fmt.Errorf("build recipient ATA create: %w", err)
-		}
-		instructions = append(instructions[:len(instructions)-1], createRecipientATA, distribute)
-	}
 	blockhash, err := u.rpc.GetLatestBlockhash(ctx, rpc.CommitmentConfirmed)
 	if err != nil {
 		return UptoSettlementResponse{}, fmt.Errorf("blockhash fetch failed: %w", err)
@@ -775,157 +727,6 @@ func (u *X402Upto) recentLifetime() (string, uint64, error) {
 	return out.Value.Blockhash.String(), out.Context.Slot, nil
 }
 
-// openSlotWindow is the program's openSlot freshness window (slots): open
-// requires openSlot <= clock.slot and clock.slot - openSlot <= 1500. Applied
-// pre-broadcast against the challenged extra.recentSlot so a stale or forged
-// slot fails before the fee payer co-signs.
-const openSlotWindow = 1500
-
-func validateUptoOpenInstruction(
-	tx *solana.Transaction,
-	programID, rentPayer, authorizedSigner, payer, payee, mint, tokenProgram, channelID solana.PublicKey,
-	maxAmount uint64,
-	withdrawDelay uint32,
-	payloadNonce string,
-	payloadOpenSlot string,
-	recentSlot *uint64,
-) error {
-	keys := tx.Message.AccountKeys
-	instructions := tx.Message.Instructions
-	if len(instructions) != 1 {
-		return fmt.Errorf("open transaction must contain exactly one instruction, found %d", len(instructions))
-	}
-	ix := instructions[0]
-	if int(ix.ProgramIDIndex) >= len(keys) {
-		return errors.New("open instruction program id out of range")
-	}
-	if !keys[ix.ProgramIDIndex].Equals(programID) {
-		return errors.New("open transaction targets an unexpected program")
-	}
-	if len(ix.Data) == 0 || ix.Data[0] != 1 {
-		return errors.New("open transaction is not a channel-open instruction")
-	}
-	accountAt := func(pos int) (solana.PublicKey, bool) {
-		if pos >= len(ix.Accounts) || int(ix.Accounts[pos]) >= len(keys) {
-			return solana.PublicKey{}, false
-		}
-		return keys[ix.Accounts[pos]], true
-	}
-	expect := func(pos int, want solana.PublicKey, label string) error {
-		got, ok := accountAt(pos)
-		if !ok || !got.Equals(want) {
-			if !ok {
-				return fmt.Errorf("open transaction %s mismatch: expected %s, got <none>", label, want)
-			}
-			return fmt.Errorf("open transaction %s mismatch: expected %s, got %s", label, want, got)
-		}
-		return nil
-	}
-	if err := expect(0, payer, "payer"); err != nil {
-		return err
-	}
-	if err := expect(1, rentPayer, "rent_payer"); err != nil {
-		return err
-	}
-	if err := expect(2, payee, "payee"); err != nil {
-		return err
-	}
-	if err := expect(3, mint, "mint"); err != nil {
-		return err
-	}
-	if err := expect(4, authorizedSigner, "authorized_signer"); err != nil {
-		return err
-	}
-	if err := expect(5, channelID, "channel"); err != nil {
-		return err
-	}
-	payerToken, _, err := solana.FindAssociatedTokenAddressWithProgram(payer, mint, tokenProgram)
-	if err != nil {
-		return fmt.Errorf("derive payer token account: %w", err)
-	}
-	channelToken, _, err := solana.FindAssociatedTokenAddressWithProgram(channelID, mint, tokenProgram)
-	if err != nil {
-		return fmt.Errorf("derive channel token account: %w", err)
-	}
-	if err := expect(6, payerToken, "payer_token_account"); err != nil {
-		return err
-	}
-	if err := expect(7, channelToken, "channel_token_account"); err != nil {
-		return err
-	}
-	if err := expect(8, tokenProgram, "token_program"); err != nil {
-		return err
-	}
-	if err := expect(9, solana.SystemProgramID, "system_program"); err != nil {
-		return err
-	}
-	if err := expect(10, solana.SysVarRentPubkey, "rent_sysvar"); err != nil {
-		return err
-	}
-	if err := expect(11, solana.SPLAssociatedTokenAccountProgramID, "associated_token_program"); err != nil {
-		return err
-	}
-	eventAuthority, _, err := paymentchannels.FindEventAuthorityPDAForProgram(programID)
-	if err != nil {
-		return err
-	}
-	if err := expect(12, eventAuthority, "event_authority"); err != nil {
-		return err
-	}
-	if err := expect(13, programID, "self_program"); err != nil {
-		return err
-	}
-
-	// openArgs layout:
-	// [discriminator u8][salt u64][deposit u64][grace u32][openSlot u64][recipients].
-	if len(ix.Data) < 1+8+8+4+8 {
-		return fmt.Errorf("open instruction data too short (%d bytes)", len(ix.Data))
-	}
-	salt := binary.LittleEndian.Uint64(ix.Data[1:9])
-	deposit := binary.LittleEndian.Uint64(ix.Data[9:17])
-	gracePeriod := binary.LittleEndian.Uint32(ix.Data[17:21])
-	openSlot := binary.LittleEndian.Uint64(ix.Data[21:29])
-	if payloadNonce != strconv.FormatUint(salt, 10) {
-		return fmt.Errorf("open salt %d does not match payload nonce %q", salt, payloadNonce)
-	}
-	if payloadOpenSlot != strconv.FormatUint(openSlot, 10) {
-		return fmt.Errorf("open slot %d does not match payload openSlot %q", openSlot, payloadOpenSlot)
-	}
-	if gracePeriod != withdrawDelay {
-		return fmt.Errorf("open withdraw delay %d must equal the advertised withdrawDelay %d", gracePeriod, withdrawDelay)
-	}
-
-	// Slot-addressed channel invariant: the channel account must be the PDA
-	// actually derived with the args' salt + openSlot, not just any account
-	// the payload named.
-	derived, _, err := paymentchannels.FindChannelPDAForProgram(payer, payee, mint, authorizedSigner, salt, openSlot, programID)
-	if err != nil {
-		return fmt.Errorf("derive channel PDA: %w", err)
-	}
-	if !derived.Equals(channelID) {
-		return fmt.Errorf("open channel PDA %s != derived %s", channelID, derived)
-	}
-	if deposit != maxAmount {
-		return fmt.Errorf("open deposit %d must equal the authorized maximum %d", deposit, maxAmount)
-	}
-	if recentSlot != nil {
-		if openSlot > *recentSlot {
-			return fmt.Errorf("open openSlot %d is ahead of the challenged recentSlot %d", openSlot, *recentSlot)
-		}
-		if *recentSlot-openSlot > openSlotWindow {
-			return fmt.Errorf(
-				"open openSlot %d is outside the %d-slot freshness window of the challenged recentSlot %d",
-				openSlot, openSlotWindow, *recentSlot,
-			)
-		}
-	}
-	return nil
-}
-
-func transactionFeePayerIs(tx *solana.Transaction, key solana.PublicKey) bool {
-	return tx != nil && len(tx.Message.AccountKeys) > 0 && tx.Message.AccountKeys[0].Equals(key)
-}
-
 func signPaykitTransaction(ctx context.Context, tx *solana.Transaction, signer uptoSigner) error {
 	message, err := tx.Message.MarshalBinary()
 	if err != nil {
@@ -965,7 +766,9 @@ func parseDecimalUnits(amount string, decimals uint8) (string, error) {
 	return d.Shift(int32(decimals)).Truncate(0).String(), nil
 }
 
-func distributionHash(recipients []paymentchannels.Distribution) [32]byte {
+// DistributionHash is the program distribution_hash: sha256 over the u32 LE
+// count, then each recipient key and u16 LE bps.
+func DistributionHash(recipients []paymentchannels.Distribution) [32]byte {
 	hasher := sha256.New()
 	var count [4]byte
 	binary.LittleEndian.PutUint32(count[:], uint32(len(recipients)))

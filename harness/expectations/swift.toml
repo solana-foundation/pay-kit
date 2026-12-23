@@ -344,3 +344,83 @@ ids = [
   "vector/session-v2-build-hooks-without-version-reject",
   "vector/session-v2-build-unsupported-version-reject",
 ]
+
+
+[[known_failing]]
+ids = [
+  "vector/x402-split-build-duplicate-primary-reject",
+  "vector/x402-split-build-duplicate-split-reject",
+  "vector/x402-split-build-eight-v1",
+  "vector/x402-split-build-excess-reject",
+  "vector/x402-split-build-fraction-reject",
+  "vector/x402-split-build-invalid-schema-reject",
+  "vector/x402-split-build-label",
+  "vector/x402-split-build-label-boundary",
+  "vector/x402-split-build-label-bytes-reject",
+  "vector/x402-split-build-leading-zero-reject",
+  "vector/x402-split-build-negative-reject",
+  "vector/x402-split-build-nine-reject",
+  "vector/x402-split-build-no-remainder-reject",
+  "vector/x402-split-build-non-boolean-ata-reject",
+  "vector/x402-split-build-null-label-reject",
+  "vector/x402-split-build-numeric-amount-reject",
+  "vector/x402-split-build-other-mint-reject",
+  "vector/x402-split-build-overflow-reject",
+  "vector/x402-split-build-sponsored-ata",
+  "vector/x402-split-build-token-2022",
+  "vector/x402-split-build-v0",
+  "vector/x402-split-build-v0-packet-limit-reject",
+  "vector/x402-split-build-v1",
+  "vector/x402-split-build-v1-nine-atas",
+  "vector/x402-split-build-zero-reject",
+]
+reason = "this SDK predates exact split requirements and does not build or verify the declared payment legs and sponsor ATA policy"
+tracking = "FINDINGS.md#exact-split-sdk-gaps"
+
+
+[[unsupported]]
+ids = [
+  "vector/x402-split-verify-primary-ata-without-splits-accept",
+  "vector/x402-split-verify-primary-ata-unsponsored-reject",
+  "vector/x402-split-verify-accept",
+  "vector/x402-split-verify-ata-accept",
+  "vector/x402-split-verify-ata-address-reject",
+  "vector/x402-split-verify-client-funded-ata-reject",
+  "vector/x402-split-verify-extra-leg-reject",
+  "vector/x402-split-verify-missing-leg-reject",
+  "vector/x402-split-verify-mixed-authority-reject",
+  "vector/x402-split-verify-non-idempotent-ata-reject",
+  "vector/x402-split-verify-split-overpay-reject",
+  "vector/x402-split-verify-sponsor-recipient-ata-accept",
+  "vector/x402-split-verify-unadvertised-reject",
+  "vector/x402-split-verify-underpay-reject",
+  "vector/x402-split-verify-unmarked-ata-reject",
+  "vector/x402-split-verify-unsponsored-ata-reject",
+  "vector/x402-split-verify-wrong-ata-mint-reject",
+  "vector/x402-split-verify-wrong-recipient-reject",
+]
+reason = "Swift is a client-only SDK and has no exact server verifier"
+
+
+[[unsupported]]
+ids = [
+  "vector/x402-exact-verify-lighthouse-last-assertion-accept",
+  "vector/x402-exact-verify-lighthouse-empty-reject",
+  "vector/x402-exact-verify-lighthouse-memory-close-reject",
+  "vector/x402-exact-verify-lighthouse-memory-write-reject",
+  "vector/x402-exact-verify-lighthouse-unknown-reject",
+]
+reason = "Swift is a client-only SDK and has no exact server verifier"
+
+[[known_failing]]
+ids = [
+  "vector/x402-split-build-client-funded-primary-ata-reject",
+  "vector/x402-split-build-client-funded-split-ata-reject",
+]
+reason = "the exact client signs recipient ATA creation funded by the payment wallet when an offer names that wallet as feePayer"
+tracking = "FINDINGS.md#exact-client-funded-ata"
+
+[[known_failing]]
+id = "vector/x402-split-build-prefunded-primary-ata"
+reason = "the exact client ignores the primary ataCreationRequired flag and omits creation for a prefunded System Program account"
+tracking = "FINDINGS.md#exact-prefunded-ata"

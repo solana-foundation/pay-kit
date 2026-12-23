@@ -161,12 +161,20 @@ func runX402UptoAdapter(stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// The client's own cluster confirms the challenge blockhash hint.
+	var options x402client.UptoBuildOptions
+	if rpcURL := os.Getenv("X402_HARNESS_RPC_URL"); rpcURL != "" {
+		options.RPC = rpc.New(rpcURL)
+	}
 	header, err := x402client.BuildUptoHeader(
 		context.Background(),
 		signer,
 		requirements,
-		time.Now().Add(time.Hour).Unix(),
+		// The authorization lives for the challenge completion window: the
+		// server refuses expiresAt past now + maxTimeoutSeconds.
+		time.Now().Unix()+int64(requirements.MaxTimeoutSeconds),
 		fmt.Sprintf("go-upto-%d", time.Now().UnixNano()),
+		options,
 	)
 	if err != nil {
 		return fmt.Errorf("build upto payment header: %w", err)

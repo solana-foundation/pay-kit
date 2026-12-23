@@ -32,13 +32,22 @@ func NewPrivateKey() solana.PrivateKey {
 type FakeRPC struct {
 	mu sync.Mutex
 
-	Blockhash  solana.Hash
+	Blockhash solana.Hash
+	// Slot is the context slot of GetLatestBlockhash responses.
+	Slot uint64
+	// Accounts are raw accounts served by GetAccountInfoWithOpts before
+	// the mint table.
+	Accounts   map[string]*rpc.Account
 	MintOwners map[string]solana.PublicKey
 	// MintDecimals, when set for a mint in MintOwners, makes the account
 	// carry a real 82-byte initialized mint layout with these decimals.
 	MintDecimals map[string]uint8
-	Statuses     map[string]*rpc.SignatureStatusesResult
-	BySig        map[string]*solana.Transaction
+	// AccountData, when set for an account in MintOwners, is its raw data
+	// (program accounts such as a subscription Plan); it takes precedence
+	// over MintDecimals.
+	AccountData map[string][]byte
+	Statuses    map[string]*rpc.SignatureStatusesResult
+	BySig       map[string]*solana.Transaction
 	// TxVersion is the raw JSON `version` field GetTransaction reports:
 	// `0` (the default, a v0 transaction), `"legacy"`, or "" to omit it.
 	TxVersion string
@@ -58,8 +67,10 @@ func NewFakeRPC() *FakeRPC {
 		Blockhash:    blockhash,
 		MintOwners:   map[string]solana.PublicKey{},
 		MintDecimals: map[string]uint8{},
+		AccountData:  map[string][]byte{},
 		Statuses:     map[string]*rpc.SignatureStatusesResult{},
 		BySig:        map[string]*solana.Transaction{},
+		Accounts:     map[string]*rpc.Account{},
 		TxVersion:    "0",
 	}
 }
@@ -70,11 +81,18 @@ func NewFakeRPC() *FakeRPC {
 func (f *FakeRPC) GetAccountInfoWithOpts(_ context.Context, account solana.PublicKey, _ *rpc.GetAccountInfoOpts) (*rpc.GetAccountInfoResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if raw, ok := f.Accounts[account.String()]; ok {
+		return &rpc.GetAccountInfoResult{Value: raw}, nil
+	}
 	owner, ok := f.MintOwners[account.String()]
 	if !ok {
 		return nil, rpc.ErrNotFound
 	}
 	value := &rpc.Account{Owner: owner}
+	if data, ok := f.AccountData[account.String()]; ok {
+		value.Data = rpc.DataBytesOrJSONFromBytes(data)
+		return &rpc.GetAccountInfoResult{Value: value}, nil
+	}
 	if decimals, ok := f.MintDecimals[account.String()]; ok {
 		data := make([]byte, 82)
 		data[44] = decimals
@@ -87,7 +105,8 @@ func (f *FakeRPC) GetAccountInfoWithOpts(_ context.Context, account solana.Publi
 // GetLatestBlockhash returns the canned Blockhash on the fake RPC.
 func (f *FakeRPC) GetLatestBlockhash(_ context.Context, _ rpc.CommitmentType) (*rpc.GetLatestBlockhashResult, error) {
 	return &rpc.GetLatestBlockhashResult{
-		Value: &rpc.LatestBlockhashResult{Blockhash: f.Blockhash},
+		RPCContext: rpc.RPCContext{Context: rpc.Context{Slot: f.Slot}},
+		Value:      &rpc.LatestBlockhashResult{Blockhash: f.Blockhash},
 	}, nil
 }
 

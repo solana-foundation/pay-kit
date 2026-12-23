@@ -29,6 +29,10 @@ const ProgramID = "CHNLxYvVA28MJP9PrFuDXccuoGXAx7jBacfLEkahyGsX"
 // channelSeed is the channel PDA seed prefix.
 const channelSeed = "channel"
 
+// OpenSlotWindow is the open-slot freshness window the program enforces:
+// openSlot <= current slot and current slot - openSlot <= OpenSlotWindow.
+const OpenSlotWindow uint64 = 1500
+
 // eventAuthoritySeed is the event-authority PDA seed prefix.
 const eventAuthoritySeed = "event_authority"
 

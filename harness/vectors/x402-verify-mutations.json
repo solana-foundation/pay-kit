@@ -108,6 +108,13 @@
     "bugType": "settlement",
     "description": "The transaction carries no TransferChecked at all. Mutation: transfer #0 removed.",
     "expect": {
+      "alsoConformant": [
+        {
+          "outcome": "reject",
+          "rejectCode": "unexpected-instruction"
+        }
+      ],
+      "alsoConformantReason": "The remaining Memo precedes any TransferChecked, so the identity scanner may reject instruction order before reporting the absent transfer (§3.1).",
       "outcome": "reject",
       "rejectCode": "no-matching-transfer"
     },
@@ -738,12 +745,12 @@
     "mode": "verify-transaction",
     "provenance": "generated",
     "requirements": [
-      "X402-c9a227ad88"
+      "X402-cc51c6de7a"
     ],
     "role": "server",
     "spec": {
       "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
-      "quote": "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists and that its data matches extra.memo encoded as UTF-8.",
+      "quote": "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists",
       "section": "3.1 Path 1 — Static Layout Verification (standard wallets)"
     },
     "tier": "offline"
@@ -845,12 +852,12 @@
     "mode": "verify-transaction",
     "provenance": "generated",
     "requirements": [
-      "X402-c9a227ad88"
+      "X402-cc51c6de7a"
     ],
     "role": "server",
     "spec": {
       "doc": "x402/specs/schemes/exact/scheme_exact_svm.md",
-      "quote": "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists and that its data matches extra.memo encoded as UTF-8.",
+      "quote": "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists",
       "section": "3.1 Path 1 — Static Layout Verification (standard wallets)"
     },
     "tier": "offline"

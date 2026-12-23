@@ -80,12 +80,19 @@ func TestVerifyChargeTransactionPreBroadcastRejectsUndecodableTransaction(t *tes
 	}
 }
 
-// A legacy (unprefixed) message is verified under the same rules as v0.
-func TestVerifyChargeTransactionPreBroadcastAcceptsLegacyTransaction(t *testing.T) {
+// MPP servers "MUST NOT advertise \"legacy\" and MUST reject a legacy
+// message" (mpp-specs-txv1 Transaction Versions): a legacy transaction that
+// would pass every other check is refused as an unsupported version, while
+// the same transfer as version 0 is accepted.
+func TestVerifyChargeTransactionPreBroadcastRejectsLegacyTransaction(t *testing.T) {
 	payer := testutil.NewPrivateKey()
 	recipient := testutil.NewPrivateKey().PublicKey()
 
-	_, tx := encodePreBroadcastSOLTransfer(t, payer, recipient, 1000)
+	v0, tx := encodePreBroadcastSOLTransfer(t, payer, recipient, 1000)
+	request := intents.ChargeRequest{Amount: "1000", Currency: "sol", Recipient: recipient.String()}
+	if err := VerifyChargeTransactionPreBroadcast(v0, request, paycore.MethodDetails{}, "localnet"); err != nil {
+		t.Fatalf("version 0: %v", err)
+	}
 	tx.Message.SetVersion(solana.MessageVersionLegacy)
 	if err := solanatx.SignTransaction(tx, payer); err != nil {
 		t.Fatalf("sign legacy transaction failed: %v", err)
@@ -94,11 +101,8 @@ func TestVerifyChargeTransactionPreBroadcastAcceptsLegacyTransaction(t *testing.
 	if err != nil {
 		t.Fatalf("encode legacy transaction failed: %v", err)
 	}
-	request := intents.ChargeRequest{Amount: "1000", Currency: "sol", Recipient: recipient.String()}
-
-	if err := VerifyChargeTransactionPreBroadcast(encoded, request, paycore.MethodDetails{}, "localnet"); err != nil {
-		t.Fatalf("expected legacy SOL transfer to pass pre-broadcast verify: %v", err)
-	}
+	assertPreBroadcastCode(t, VerifyChargeTransactionPreBroadcast(encoded, request, paycore.MethodDetails{}, "localnet"),
+		paycore.ErrCodeUnsupportedTxVersion)
 }
 
 func TestVerifyChargeTransactionPreBroadcastRejectsAddressLookupTables(t *testing.T) {
@@ -249,6 +253,7 @@ func sponsoredSplitTransaction(t *testing.T, feePayer solana.PublicKey, signers 
 		},
 		Signatures: make([]solana.Signature, 1+len(signers)),
 	}
+	tx.Message.SetVersion(solana.MessageVersionV0)
 	for _, signer := range signers {
 		if err := solanatx.SignTransaction(tx, signer); err != nil {
 			t.Fatalf("sign transaction failed: %v", err)

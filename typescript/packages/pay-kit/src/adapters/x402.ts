@@ -45,9 +45,16 @@ const PAYMENT_REQUIRED_HEADER = 'payment-required';
 export function createX402ExactAdapter(config: PayKitConfig): ProtocolAdapter {
     const network = caip2(config.network) as Network;
     const operator = config.operator.signer.pubkey;
-    const { smartWalletAllowedPrograms, ...schemeOptionsWithoutAllowlist } = config.x402;
+    const {
+        smartWalletAllowedPrograms,
+        preflightInstructionAllowlist,
+        postflightInstructionAllowlist,
+        ...schemeOptionsWithoutAllowlist
+    } = config.x402;
     const schemeOptions = {
         ...schemeOptionsWithoutAllowlist,
+        ...(preflightInstructionAllowlist && { preflightInstructionAllowlist: [...preflightInstructionAllowlist] }),
+        ...(postflightInstructionAllowlist && { postflightInstructionAllowlist: [...postflightInstructionAllowlist] }),
         ...(smartWalletAllowedPrograms && {
             smartWalletAllowedPrograms: [...smartWalletAllowedPrograms],
         }),

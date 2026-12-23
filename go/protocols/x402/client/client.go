@@ -25,8 +25,10 @@ import (
 	"strings"
 
 	solana "github.com/gagliardetto/solana-go"
+	solanarpc "github.com/gagliardetto/solana-go/rpc"
 	"github.com/solana-foundation/pay-kit/go/paycore"
 	"github.com/solana-foundation/pay-kit/go/paycore/solanatx"
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 	x402 "github.com/solana-foundation/pay-kit/go/protocols/x402"
 )
 
@@ -77,10 +79,8 @@ const (
 	// devnet-family offer regardless of which slug it arrived as.
 	solanaDevnetCAIP2 = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
 
-	// Compute-budget values mirror the Rust client: a small fixed limit
-	// and a 1 microLamport priority price, both well under the server
-	// caps (maxComputeUnitLimit / maxComputeUnitPriceMicroLamports).
-	defaultComputeUnitLimit uint32 = 20_000
+	// defaultComputeUnitPrice mirrors the Rust client: a 1 microLamport
+	// priority price, well under the sponsor's caps.
 	defaultComputeUnitPrice uint64 = 1
 
 	// maxMemoBytes is the x402-specific cap on a seller-pinned extra.memo,
@@ -368,6 +368,19 @@ func BuildPaymentHeaderWithExtensions(
 	entry *x402.AcceptsEntry,
 	advertised json.RawMessage,
 ) (string, error) {
+	return BuildPaymentHeaderWithOptions(ctx, signer, rpc, entry, advertised, BuildOptions{})
+}
+
+// BuildPaymentHeaderWithOptions is BuildPaymentHeaderWithExtensions with
+// build options (the signer's highest signable transaction version).
+func BuildPaymentHeaderWithOptions(
+	ctx context.Context,
+	signer solanatx.Signer,
+	rpc solanatx.RPCClient,
+	entry *x402.AcceptsEntry,
+	advertised json.RawMessage,
+	options BuildOptions,
+) (string, error) {
 	if entry == nil {
 		return "", errors.New("x402 client: nil accept entry")
 	}
@@ -375,7 +388,7 @@ func BuildPaymentHeaderWithExtensions(
 	if err != nil {
 		return "", err
 	}
-	txBase64, err := buildTransaction(ctx, signer, rpc, entry)
+	txBase64, err := buildTransaction(ctx, signer, rpc, entry, options)
 	if err != nil {
 		return "", err
 	}
@@ -433,10 +446,21 @@ func BuildPaymentHeaderV1(
 	rpc solanatx.RPCClient,
 	entry *x402.AcceptsEntry,
 ) (string, error) {
+	return BuildPaymentHeaderV1WithOptions(ctx, signer, rpc, entry, BuildOptions{})
+}
+
+// BuildPaymentHeaderV1WithOptions is BuildPaymentHeaderV1 with build options.
+func BuildPaymentHeaderV1WithOptions(
+	ctx context.Context,
+	signer solanatx.Signer,
+	rpc solanatx.RPCClient,
+	entry *x402.AcceptsEntry,
+	options BuildOptions,
+) (string, error) {
 	if entry == nil {
 		return "", errors.New("x402 client: nil accept entry")
 	}
-	txBase64, err := buildTransaction(ctx, signer, rpc, entry)
+	txBase64, err := buildTransaction(ctx, signer, rpc, entry, options)
 	if err != nil {
 		return "", err
 	}
@@ -469,12 +493,44 @@ func v1NetworkForEntry(entry *x402.AcceptsEntry) string {
 	}
 }
 
+// BuildOptions tune how a payment is built.
+type BuildOptions struct {
+	// MaxTransactionVersion is the highest message version the signer can
+	// sign; nil means every version the SDK builds. The build picks the
+	// highest version in the offer's extra.transactionVersions ([0] when
+	// absent) at or below it (scheme_exact_svm.md §1.5).
+	MaxTransactionVersion *paycore.TxVersion
+}
+
+// Compute units the client requests: a basic transfer needs 20k, each
+// additional transfer 15k and each idempotent ATA creation 40k; nine legs
+// cap at 400k (the sponsor's MaxComputeUnitLimit). Mirrors the Rust client.
+const (
+	baseComputeUnits  uint32 = 20_000
+	splitComputeUnits uint32 = 15_000
+	ataComputeUnits   uint32 = 40_000
+	maxComputeUnits   uint32 = x402.MaxComputeUnitLimit
+	// loadedAccountsDataSizeLimitBytes is the loaded-account-data budget a
+	// version-1 payment sets (§1.5: it MUST be set); 4 MiB covers the
+	// Token-2022 program data and the rest of a payment.
+	loadedAccountsDataSizeLimitBytes uint32 = 4 * 1024 * 1024
+)
+
 func buildTransaction(
 	ctx context.Context,
 	signer solanatx.Signer,
 	rpc solanatx.RPCClient,
 	entry *x402.AcceptsEntry,
+	options BuildOptions,
 ) (string, error) {
+	versions, err := entry.Extra.TransactionVersions()
+	if err != nil {
+		return "", err
+	}
+	version, err := txv1.NegotiateAdvertised(versions, options.MaxTransactionVersion)
+	if err != nil {
+		return "", err
+	}
 	amount, err := strconv.ParseUint(entry.Amount, 10, 64)
 	if err != nil {
 		return "", fmt.Errorf("x402 client: amount %q: %w", entry.Amount, err)
@@ -483,117 +539,221 @@ func buildTransaction(
 	if err != nil {
 		return "", fmt.Errorf("x402 client: recipient %q: %w", entry.PayTo, err)
 	}
-
-	// Compute budget first; the verifier validates these by index.
-	limitIx, err := solanatx.BuildComputeUnitLimit(defaultComputeUnitLimit)
+	payer, err := paymentFeePayer(entry)
 	if err != nil {
 		return "", err
 	}
-	priceIx, err := solanatx.BuildComputeUnitPrice(defaultComputeUnitPrice)
-	if err != nil {
-		return "", err
-	}
-	instructions := []solana.Instruction{limitIx, priceIx}
-
-	// Native SOL when the currency resolves to no mint, mirroring Rust
-	// resolve_mint -> None (payment.rs:60-73). ResolveMint returns "" for
-	// SOL and any currency that maps to native SOL, so a literal "SOL"
-	// asset routes to the system-transfer path, not transferChecked.
-	if isNativeSOL(entry.Asset) {
-		transfer, err := solanatx.BuildSOLTransfer(signer.PublicKey(), recipient, amount)
-		if err != nil {
+	var legs []x402.PaymentLeg
+	if terms := entry.SplitTerms(); terms.UsesSplitTerms() {
+		if legs, err = terms.PaymentLegs(); err != nil {
 			return "", err
 		}
-		instructions = append(instructions, transfer)
-	} else {
-		transfer, err := buildSPLTransfer(ctx, signer, rpc, recipient, amount, entry)
-		if err != nil {
-			return "", err
-		}
-		instructions = append(instructions, transfer)
 	}
-
-	// The x402 SVM spec requires the client to ALWAYS append exactly one Memo
-	// instruction so that otherwise-identical payments (same amount, mint,
-	// recipient, blockhash) stay unique on-chain. Use the seller-pinned
-	// extra.memo when present, otherwise a random >=16-byte nonce hex-encoded
-	// to UTF-8.
-	memoValue := entry.Extra.Memo
-	if memoValue != "" {
-		// Seller-pinned memo: reject when it exceeds the x402 256-byte
-		// cap, matching Rust memo_instruction (payment.rs:357-362,
-		// MAX_MEMO_BYTES=256). The shared BuildMemoInstruction 566-byte
-		// bound is a wider Solana limit; this is the x402-specific cap.
-		if len(memoValue) > maxMemoBytes {
-			return "", fmt.Errorf("x402 client: extra.memo exceeds maximum %d bytes", maxMemoBytes)
-		}
-	} else {
-		nonce, err := nonceSource()
-		if err != nil {
-			return "", fmt.Errorf("x402 client: generate memo nonce: %w", err)
-		}
-		memoValue = hex.EncodeToString(nonce)
-	}
-	memoIx, err := solanatx.BuildMemoInstruction(memoValue)
+	body, unitLimit, err := paymentInstructions(ctx, signer, rpc, entry, recipient, amount, legs, payer)
 	if err != nil {
 		return "", err
 	}
-	instructions = append(instructions, memoIx)
-
+	memoIx, err := paymentMemo(entry)
+	if err != nil {
+		return "", err
+	}
+	body = append(body, memoIx)
 	blockhash, err := solanatx.ResolveRecentBlockhash(ctx, rpc, entry.Extra.RecentBlockhash)
 	if err != nil {
 		return "", fmt.Errorf("x402 client: recent blockhash: %w", err)
 	}
-
-	// Fee payer is the server when it advertises one AND opts in via the
-	// boolean toggle, so the server cosigns the empty slot; otherwise the
-	// local signer pays. Matches Rust use_fee_payer =
-	// fee_payer.unwrap_or(false) && fee_payer_key.is_some()
-	// (payment.rs:43-50): an explicit feePayer:false opts out even when a
-	// key is present.
-	payer := signer.PublicKey()
-	if entry.Extra.FeePayer && entry.Extra.FeePayerKey != "" {
-		payer, err = solana.PublicKeyFromBase58(entry.Extra.FeePayerKey)
-		if err != nil {
-			return "", fmt.Errorf("x402 client: fee payer %q: %w", entry.Extra.FeePayerKey, err)
-		}
-	}
-
-	tx, err := solanatx.NewV0Transaction(instructions, blockhash, solana.TransactionPayer(payer))
+	tx, err := buildVersioned(version, unitLimit, body, blockhash, payer, signer)
 	if err != nil {
-		return "", fmt.Errorf("x402 client: build transaction: %w", err)
+		return "", err
 	}
-	if err := solanatx.SignTransaction(tx, signer); err != nil {
-		return "", fmt.Errorf("x402 client: sign: %w", err)
-	}
-	return solanatx.EncodeTransactionBase64(tx)
+	return base64.StdEncoding.EncodeToString(tx.Bytes()), nil
 }
 
-func buildSPLTransfer(
-	ctx context.Context,
-	signer solanatx.Signer,
-	rpc solanatx.RPCClient,
-	recipient solana.PublicKey,
-	amount uint64,
-	entry *x402.AcceptsEntry,
-) (solana.Instruction, error) {
+// paymentFeePayer is the sponsor the offer names in `extra.feePayer`, which
+// cosigns the empty slot. scheme_exact_svm.md §1 "requires the following
+// inside the `extra` field" and lists feePayer (RULINGS S1): an offer without
+// one names nobody to settle the transaction, so it is refused rather than
+// self-paid.
+func paymentFeePayer(entry *x402.AcceptsEntry) (solana.PublicKey, error) {
+	if entry.Extra.FeePayerKey == "" {
+		return solana.PublicKey{}, errors.New("x402 client: invalid payment requirement: missing the required extra.feePayer")
+	}
+	payer, err := solana.PublicKeyFromBase58(entry.Extra.FeePayerKey)
+	if err != nil {
+		return solana.PublicKey{}, fmt.Errorf("x402 client: fee payer %q: %w", entry.Extra.FeePayerKey, err)
+	}
+	return payer, nil
+}
+
+// paymentInstructions are the transfer (or the split layout: ATA creations,
+// then one transfer per leg) and the compute unit limit they need.
+func paymentInstructions(ctx context.Context, signer solanatx.Signer, rpc solanatx.RPCClient, entry *x402.AcceptsEntry,
+	recipient solana.PublicKey, amount uint64, legs []x402.PaymentLeg, payer solana.PublicKey) ([]solana.Instruction, uint32, error) {
+	createsATA := false
+	for _, leg := range legs {
+		createsATA = createsATA || leg.AtaCreationRequired
+	}
+	// A signer the offer names as its own feePayer would fund recipient ATA
+	// rent while looking sponsored.
+	if createsATA && payer.Equals(signer.PublicKey()) {
+		return nil, 0, x402.VerifyFail(x402.ReasonSplitsInvalid,
+			x402.ReasonSplitsInvalid+": payer-funded ATA creation is not authorized")
+	}
+	// Native SOL when the asset resolves to no mint, mirroring Rust
+	// resolve_mint -> None.
+	if isNativeSOL(entry.Asset) {
+		if legs != nil {
+			return nil, 0, x402.VerifyFail(x402.ReasonSplitsInvalid, x402.ReasonSplitsInvalid+": splits require an SPL asset")
+		}
+		transfer, err := solanatx.BuildSOLTransfer(signer.PublicKey(), recipient, amount)
+		return []solana.Instruction{transfer}, baseComputeUnits, err
+	}
 	mint, err := solana.PublicKeyFromBase58(entry.Asset)
 	if err != nil {
-		return nil, fmt.Errorf("x402 client: mint %q: %w", entry.Asset, err)
+		return nil, 0, fmt.Errorf("x402 client: mint %q: %w", entry.Asset, err)
 	}
 	tokenProgram, decimals, err := resolveMint(ctx, rpc, mint, entry)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	sourceATA, err := solanatx.FindAssociatedTokenAddressWithProgram(signer.PublicKey(), mint, tokenProgram)
+	if legs == nil {
+		transfer, err := splTransfer(signer.PublicKey(), recipient, mint, tokenProgram, amount, decimals)
+		return []solana.Instruction{transfer}, baseComputeUnits, err
+	}
+	instructions, creations, err := splitCreations(ctx, rpc, legs, payer, mint, tokenProgram)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, leg := range legs {
+		transfer, err := splTransfer(signer.PublicKey(), leg.Owner, mint, tokenProgram, leg.Amount, decimals)
+		if err != nil {
+			return nil, 0, err
+		}
+		instructions = append(instructions, transfer)
+	}
+	limit := baseComputeUnits + uint32(len(legs)-1)*splitComputeUnits + uint32(creations)*ataComputeUnits
+	return instructions, min(limit, maxComputeUnits), nil
+}
+
+// paymentMemo is the one Memo every payment carries so otherwise identical
+// payments stay unique on-chain: the seller-pinned extra.memo when present
+// (at most the x402 256-byte cap), else a random 16-byte hex nonce.
+func paymentMemo(entry *x402.AcceptsEntry) (solana.Instruction, error) {
+	memoValue := entry.Extra.Memo
+	if memoValue != "" {
+		if len(memoValue) > maxMemoBytes {
+			return nil, fmt.Errorf("x402 client: extra.memo exceeds maximum %d bytes", maxMemoBytes)
+		}
+	} else {
+		nonce, err := nonceSource()
+		if err != nil {
+			return nil, fmt.Errorf("x402 client: generate memo nonce: %w", err)
+		}
+		memoValue = hex.EncodeToString(nonce)
+	}
+	return solanatx.BuildMemoInstruction(memoValue)
+}
+
+// buildVersioned signs the payment in the negotiated version: version 0
+// leads with SetComputeUnitLimit and SetComputeUnitPrice (the verifier reads
+// them by index), version 1 carries the same budget and a loaded-data budget
+// in its header. A build over the version's wire limits is refused.
+func buildVersioned(version txv1.Version, unitLimit uint32, body []solana.Instruction, blockhash solana.Hash,
+	payer solana.PublicKey, signer solanatx.Signer) (*txv1.Transaction, error) {
+	var config txv1.Config
+	instructions := body
+	if version == txv1.V1 {
+		fee := txv1.PriorityFeeLamports(uint64(unitLimit), defaultComputeUnitPrice)
+		loaded := loadedAccountsDataSizeLimitBytes
+		config = txv1.Config{PriorityFeeLamports: &fee, ComputeUnitLimit: &unitLimit, LoadedAccountsDataSizeLimit: &loaded}
+	} else {
+		limitIx, err := solanatx.BuildComputeUnitLimit(unitLimit)
+		if err != nil {
+			return nil, err
+		}
+		priceIx, err := solanatx.BuildComputeUnitPrice(defaultComputeUnitPrice)
+		if err != nil {
+			return nil, err
+		}
+		instructions = append([]solana.Instruction{limitIx, priceIx}, body...)
+	}
+	tx, err := txv1.BuildPartiallySigned(version, payer, instructions, blockhash, config, signer)
+	if err != nil {
+		return nil, fmt.Errorf("x402 client: invalid payload: build transaction: %w", err)
+	}
+	return tx, nil
+}
+
+// splitCreations appends an idempotent ATA creation, funded by the sponsor,
+// for every leg flagged ataCreationRequired whose token account is not
+// confirmed initialized. Only initialized (or frozen) token state for the
+// leg's owner and mint under the token program proves the ATA exists: a
+// prefunded System account still needs creating (§5.4).
+func splitCreations(ctx context.Context, rpc solanatx.RPCClient, legs []x402.PaymentLeg,
+	payer, mint, tokenProgram solana.PublicKey) ([]solana.Instruction, int, error) {
+	instructions := make([]solana.Instruction, 0, len(legs)*2)
+	for _, leg := range legs {
+		if !leg.AtaCreationRequired {
+			continue
+		}
+		address, err := solanatx.FindAssociatedTokenAddressWithProgram(leg.Owner, mint, tokenProgram)
+		if err != nil {
+			return nil, 0, err
+		}
+		if tokenAccountInitialized(ctx, rpc, address, leg.Owner, mint, tokenProgram) {
+			continue
+		}
+		create, err := solanatx.BuildCreateAssociatedTokenAccount(payer, leg.Owner, mint, tokenProgram)
+		if err != nil {
+			return nil, 0, err
+		}
+		instructions = append(instructions, create)
+	}
+	return instructions, len(instructions), nil
+}
+
+// SPL token account layout: mint, owner, amount, delegate, then the state.
+const (
+	tokenAccountSizeBytes = 165
+	tokenAccountStateByte = 108
+	tokenStateInitialized = 1
+	tokenStateFrozen      = 2
+)
+
+// tokenAccountInitialized reports whether address holds initialized or
+// frozen token state for owner and mint under tokenProgram. Any read error
+// or other state is "not confirmed", so the build creates it idempotently.
+func tokenAccountInitialized(ctx context.Context, rpc solanatx.RPCClient, address, owner, mint, tokenProgram solana.PublicKey) bool {
+	if rpc == nil {
+		return false
+	}
+	account, err := rpc.GetAccountInfoWithOpts(ctx, address, &solanarpc.GetAccountInfoOpts{
+		Commitment: solanarpc.CommitmentConfirmed,
+		Encoding:   solana.EncodingBase64,
+	})
+	if err != nil || account == nil || account.Value == nil || !account.Value.Owner.Equals(tokenProgram) || account.Value.Data == nil {
+		return false
+	}
+	data := account.Value.Data.GetBinary()
+	if len(data) < tokenAccountSizeBytes {
+		return false
+	}
+	state := data[tokenAccountStateByte]
+	return bytes.Equal(data[:32], mint[:]) && bytes.Equal(data[32:64], owner[:]) &&
+		(state == tokenStateInitialized || state == tokenStateFrozen)
+}
+
+// splTransfer is a transferChecked from the signer's ATA to owner's ATA.
+func splTransfer(authority, owner, mint, tokenProgram solana.PublicKey, amount uint64, decimals uint8) (solana.Instruction, error) {
+	sourceATA, err := solanatx.FindAssociatedTokenAddressWithProgram(authority, mint, tokenProgram)
 	if err != nil {
 		return nil, fmt.Errorf("x402 client: source ATA: %w", err)
 	}
-	destATA, err := solanatx.FindAssociatedTokenAddressWithProgram(recipient, mint, tokenProgram)
+	destATA, err := solanatx.FindAssociatedTokenAddressWithProgram(owner, mint, tokenProgram)
 	if err != nil {
 		return nil, fmt.Errorf("x402 client: recipient ATA: %w", err)
 	}
-	return solanatx.BuildTransferChecked(amount, decimals, sourceATA, mint, destATA, signer.PublicKey(), tokenProgram)
+	return solanatx.BuildTransferChecked(amount, decimals, sourceATA, mint, destATA, authority, tokenProgram)
 }
 
 // resolveMint returns the token program and decimals for the offer's mint.

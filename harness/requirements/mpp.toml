@@ -905,3 +905,9 @@ id = "MPP-b18b8c42af"
 doc = "specs/methods/solana/draft-solana-session-00.md"
 text = "Servers SHOULD cache (challengeId, idempotencyKey) pairs and MUST NOT increment spentAmount twice for a duplicate idempotent request."
 required = true
+
+[[requirement]]
+id = "MPP-9b23ef67ae"
+doc = "specs/methods/solana/draft-solana-session-00.md"
+text = "Implementations MUST NOT treat a fee-payer signature as satisfying payer or payee authority checks on any authority-gated instruction above."
+required = true

@@ -30,3 +30,19 @@ ids = [
   "flow/same_origin_payment_request",
   "flow/same_origin_post_payment_request",
 ]
+
+
+[[known_failing]]
+reason = "the offline verifier accepts a transfer without required ATA creation; token-account initialization failure is deferred to simulation, outside this static adapter"
+tracking = "FINDINGS.md#exact-prefunded-ata"
+ids = [
+  "cross/x402-split-build-prefunded-primary-ata/swift/typescript",
+]
+
+[[known_failing]]
+reason = "canonical @x402/svm verifies batch voucher signatures with WebCrypto Ed25519, which accepts an identity R and a small-order payerAuthorizer that the claim's Ed25519 precompile refuses (RULINGS B4); the fix belongs upstream in payment-channels/voucher.ts"
+tracking = "FINDINGS.md#batch-voucher-weak-points"
+ids = [
+  "vector/batch-verify-voucher-identity-r-reject",
+  "vector/batch-verify-voucher-small-order-authorizer-reject",
+]

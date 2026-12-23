@@ -14,10 +14,9 @@ use crate::x402::{
     error::Error,
     protocol::schemes::exact::{
         caip2_network_for_cluster, cluster_for_caip2_network, default_rpc_url, fetch_transaction,
-        payment_identifier_advertisement, verify_exact_versioned_transaction,
-        verify_transaction_details, PaymentConfig, PaymentIdentifierId, PaymentProof,
-        PaymentRequiredEnvelope, PaymentRequirements, PaymentSignatureEnvelope, ResourceInfo,
-        EXACT_SCHEME, PAYMENT_IDENTIFIER_EXTENSION,
+        payment_identifier_advertisement, verify_transaction_details, PaymentConfig,
+        PaymentIdentifierId, PaymentProof, PaymentRequiredEnvelope, PaymentRequirements,
+        PaymentSignatureEnvelope, ResourceInfo, EXACT_SCHEME, PAYMENT_IDENTIFIER_EXTENSION,
     },
     PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER, X402_VERSION_V1, X402_VERSION_V2,
 };
@@ -148,6 +147,7 @@ pub enum VerifiedExactPayment {
 /// Server-side payment handler for Solana x402.
 #[derive(Clone)]
 pub struct X402 {
+    split_policy: crate::x402::exact::SplitPolicy,
     rpc: Arc<RpcClient>,
     /// Transaction message versions accepted and advertised; see `core::tx`.
     accepted_versions: Vec<TxVersion>,
@@ -193,6 +193,7 @@ impl X402 {
             CommitmentConfig::confirmed(),
         ));
         Ok(Self {
+            split_policy: crate::x402::exact::SplitPolicy::default(),
             // Version 0 only until the host opts in with `with_tx_v1`; no RPC call here.
             accepted_versions: vec![TxVersion::V0],
             advertised_versions: None,
@@ -201,6 +202,20 @@ impl X402 {
             blockhash_cache: None,
             replay_store: Arc::new(MemoryStore::new()),
         })
+    }
+
+    /// Configure the sponsor's advertised split and ATA-rent commitments.
+    pub fn with_split_policy(
+        mut self,
+        policy: crate::x402::exact::SplitPolicy,
+    ) -> Result<Self, Error> {
+        self.split_policy = policy.validate()?;
+        Ok(self)
+    }
+
+    /// Split capability keys for the matching `/supported` kind.
+    pub fn split_supported_extra(&self) -> Result<serde_json::Value, Error> {
+        self.split_policy.supported_extra()
     }
 
     /// Record settled payment signatures in `store` instead of process memory.
@@ -474,6 +489,15 @@ impl X402 {
         };
 
         let mut requirements = payment_config.to_requirements();
+        // x402-specification-v2.md: `asset` is the token contract address,
+        // and scheme_exact_svm.md: "`asset`: The public key of the token
+        // mint." A configured symbol goes on the wire as its mint, so a
+        // client never has to resolve a ticker (native SOL stays "SOL").
+        if let Some(mint) =
+            crate::x402::exact::try_resolve_stablecoin_mint(currency, Some(cluster))?
+        {
+            requirements.currency = mint.to_string();
+        }
         requirements.network = caip2_network_for_cluster(cluster).to_string();
         requirements.cluster = Some(cluster.to_string());
         // Apply the facilitator-fee-payer enhancement so the 402 envelope
@@ -499,6 +523,38 @@ impl X402 {
                     "memo".to_string(),
                     serde_json::Value::String(memo.to_string()),
                 );
+            }
+        }
+        Ok(requirements)
+    }
+
+    /// Build a route with absolute split carve-outs and explicit primary ATA authorization.
+    /// The sponsor must opt in with [`Self::with_split_policy`] before issuing it.
+    pub fn exact_requirements_with_splits(
+        &self,
+        amount: &str,
+        options: ExactOptions<'_>,
+        splits: &[crate::x402::exact::ExactSplit],
+        ata_creation_required: bool,
+    ) -> Result<PaymentRequirements, Error> {
+        let mut requirements = self.exact_requirements(amount, options)?;
+        let extra = requirements
+            .extra
+            .get_or_insert_with(|| serde_json::json!({}));
+        extra["splits"] =
+            serde_json::to_value(splits).map_err(|error| Error::Other(error.to_string()))?;
+        extra["ataCreationRequired"] = serde_json::json!(ata_creation_required);
+        crate::x402::exact::validate_split_policy(&requirements, self.split_policy)?;
+        if crate::x402::exact::uses_split_terms(&requirements) {
+            if crate::x402::exact::is_native_sol(&requirements.currency) {
+                return Err(Error::Other(
+                    "invalid_exact_svm_splits_invalid: SPL asset required".into(),
+                ));
+            }
+            if requirements.fee_payer_key.is_none() {
+                return Err(Error::Other(
+                    "split_ata_creation_not_authorized: missing fee payer".into(),
+                ));
             }
         }
         Ok(requirements)
@@ -871,6 +927,9 @@ impl X402 {
         // Defense in depth: even with a correct caller, this catches misuse
         // before a transaction is broadcast against the wrong destination.
         self.verify_pinned_fields(requirements)?;
+        if crate::x402::exact::uses_split_terms(requirements) {
+            crate::x402::exact::validate_split_policy(requirements, self.split_policy)?;
+        }
         self.check_payment_identifier(&envelope)?;
 
         if let Some(accepted) = &envelope.accepted {
@@ -971,7 +1030,12 @@ impl X402 {
                 }
 
                 let managed_signers = managed_signers_for_requirements(requirements)?;
-                verify_exact_versioned_transaction(&tx, requirements, &managed_signers)?;
+                crate::x402::exact::verify_exact_versioned_transaction_with_policy(
+                    &tx,
+                    requirements,
+                    &managed_signers,
+                    self.split_policy,
+                )?;
                 // The client's signature verifies over this message before
                 // the sponsor co-signs, claims or sends it (RULINGS SIG1);
                 // the sponsor's slot is still empty.
@@ -1045,11 +1109,17 @@ impl X402 {
 
     /// True if `currency` is one of the symbols this X402 instance is
     /// configured to accept (`Config.currencies`).
+    /// A configured symbol is advertised as its mint on this cluster, so a
+    /// requirement matches a configured currency by symbol or by that mint.
     fn is_accepted_currency(&self, currency: &str) -> bool {
-        self.config
-            .currencies
-            .iter()
-            .any(|c| c.currency == currency)
+        let cluster = cluster_for_caip2_network(&self.config.network)
+            .map(|_| self.config.network.as_str())
+            .unwrap_or(self.config.network.as_str());
+        self.config.currencies.iter().any(|c| {
+            c.currency == currency
+                || crate::x402::exact::resolve_stablecoin_mint(&c.currency, Some(cluster))
+                    == Some(currency)
+        })
     }
 }
 
@@ -1573,7 +1643,7 @@ mod tests {
             Some("/fortune")
         );
         assert_eq!(req.amount, "1250000");
-        assert_eq!(req.currency, "USDC");
+        assert_eq!(req.currency, crate::core::mints::USDC_DEVNET);
         assert_eq!(req.network, SOLANA_DEVNET);
         assert_eq!(req.resource, "/fortune");
     }
@@ -1853,8 +1923,14 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(envelope.accepts.len(), 2);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
-        assert_eq!(envelope.accepts[1].currency, "PYUSD");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
+        assert_eq!(
+            envelope.accepts[1].currency,
+            crate::core::mints::PYUSD_DEVNET
+        );
     }
 
     /// A credential whose `accepted` doesn't match ANY offered option must
@@ -1946,7 +2022,7 @@ mod tests {
         let matched = x402
             .find_matching_requirement(&available, &envelope)
             .expect("hint-carrying credential should match its offered option");
-        assert_eq!(matched.currency, "USDC");
+        assert_eq!(matched.currency, crate::core::mints::USDC_DEVNET);
     }
 
     /// The SINGLE-method gateway path (`exact_with_options`, called by
@@ -1962,8 +2038,14 @@ mod tests {
             .exact_with_options("1.0", ExactOptions::default())
             .unwrap();
         assert_eq!(envelope.accepts.len(), 2);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
-        assert_eq!(envelope.accepts[1].currency, "PYUSD");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
+        assert_eq!(
+            envelope.accepts[1].currency,
+            crate::core::mints::PYUSD_DEVNET
+        );
         // Distinct token programs per currency (legacy SPL for USDC,
         // Token-2022 for PYUSD).
         assert_ne!(
@@ -2008,7 +2090,10 @@ mod tests {
             .exact_with_options("1.0", ExactOptions::default())
             .unwrap();
         assert_eq!(envelope.accepts.len(), 1);
-        assert_eq!(envelope.accepts[0].currency, "USDC");
+        assert_eq!(
+            envelope.accepts[0].currency,
+            crate::core::mints::USDC_DEVNET
+        );
     }
 
     /// Tier-2 backstop for multi-currency: even if a route hand-builds
@@ -2265,6 +2350,108 @@ mod tests {
             err.to_string().to_lowercase().contains("network"),
             "got: {err:?}"
         );
+    }
+
+    #[test]
+    fn split_requirements_use_the_sponsors_explicit_capabilities() {
+        use crate::x402::exact::{payment_legs, ExactSplit, SplitPolicy};
+        let server = X402::new(Config {
+            fee_payer_key: Some(Pubkey::new_from_array([24; 32]).to_string()),
+            ..config()
+        })
+        .unwrap();
+        let splits = [ExactSplit {
+            pay_to: Pubkey::new_from_array([23; 32]).to_string(),
+            amount: "250".into(),
+            memo: Some("platform".into()),
+            ata_creation_required: false,
+        }];
+        let error = server
+            .exact_requirements_with_splits("0.001", ExactOptions::default(), &splits, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("split_count_exceeded"));
+        let server = server
+            .with_split_policy(SplitPolicy {
+                max_splits: 1,
+                ata_creation_sponsored: false,
+            })
+            .unwrap();
+        let requirements = server
+            .exact_requirements_with_splits("0.001", ExactOptions::default(), &splits, false)
+            .unwrap();
+        let legs = payment_legs(&requirements).unwrap();
+        assert_eq!(legs.len(), 2);
+        assert_eq!((legs[0].amount, legs[1].amount), (750, 250));
+        let error = server
+            .exact_requirements_with_splits("0.001", ExactOptions::default(), &splits, true)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("split_ata_creation_not_authorized"));
+        let server = server
+            .with_split_policy(SplitPolicy {
+                max_splits: 1,
+                ata_creation_sponsored: true,
+            })
+            .unwrap();
+        let requirements = server
+            .exact_requirements_with_splits("0.001", ExactOptions::default(), &splits, true)
+            .unwrap();
+        assert!(payment_legs(&requirements).unwrap()[0].ata_creation_required);
+        assert_eq!(
+            server.split_supported_extra().unwrap(),
+            serde_json::json!({"maxSplits":1,"ataCreationSponsored":true})
+        );
+    }
+
+    #[test]
+    fn split_requirements_reject_unpayable_asset_and_sponsor_combinations() {
+        use crate::x402::exact::{ExactSplit, SplitPolicy};
+        let splits = [ExactSplit {
+            pay_to: Pubkey::new_from_array([23; 32]).to_string(),
+            amount: "1".into(),
+            memo: None,
+            ata_creation_required: false,
+        }];
+        for (currency, sponsor, expected) in [
+            ("USDC", None, Some("missing fee payer")),
+            (
+                "SOL",
+                Some(Pubkey::new_from_array([24; 32]).to_string()),
+                Some("SPL asset required"),
+            ),
+            (
+                "USDC",
+                Some(Pubkey::new_from_array([24; 32]).to_string()),
+                None,
+            ),
+        ] {
+            let server = X402::new(Config {
+                currencies: vec![CurrencyConfig {
+                    currency: currency.into(),
+                    decimals: 6,
+                    token_program: None,
+                }],
+                fee_payer_key: sponsor,
+                ..config()
+            })
+            .unwrap()
+            .with_split_policy(SplitPolicy {
+                max_splits: 1,
+                ata_creation_sponsored: false,
+            })
+            .unwrap();
+            let result = server.exact_requirements_with_splits(
+                "0.001",
+                ExactOptions::default(),
+                &splits,
+                false,
+            );
+            match expected {
+                Some(reason) => assert!(result.unwrap_err().to_string().contains(reason)),
+                None => assert!(result.is_ok()),
+            }
+        }
     }
 
     fn resource_options(resource: &str) -> ExactOptions<'_> {
@@ -2672,6 +2859,62 @@ mod tests {
         });
         assert!(matches!(
             settle().await.unwrap_err(),
+            Error::SignatureConsumed
+        ));
+    }
+
+    /// A pending payment is resumed only for the route it was verified
+    /// against: `settle_exact` takes a `VerifiedExactPayment`, which a route
+    /// obtains by verifying the credential against its own requirements. The
+    /// same bytes presented to a pricier route with that route's `accepted`
+    /// are refused before the pending claim is read, and the honest retry
+    /// still settles (x402 #9: a pending reconcile keyed on the transaction
+    /// alone settled any requirements).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_payment_is_not_resumed_for_another_route() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let sponsor = memory_signer(9);
+        let mut cfg = config();
+        cfg.fee_payer_key = Some(sponsor.pubkey().to_string());
+        cfg.resource = String::new();
+        let status = Arc::new(AtomicU8::new(0));
+        let x402 = with_rpc(
+            X402::new(cfg).unwrap(),
+            accepting_rpc(status.clone(), Arc::new(AtomicBool::new(true))).await,
+        );
+        let cheap = x402
+            .exact_requirements("0.01", ExactOptions::default())
+            .unwrap();
+        let tx = exact_transaction(&cheap, &test_client(), &sponsor.pubkey());
+        let header = transaction_header(&cheap, None, &tx);
+        let verify_and_settle = |header: String, amount: &'static str| {
+            let x402 = &x402;
+            let sponsor = &sponsor;
+            async move {
+                let verified = x402
+                    .process_payment(&header, amount, ExactOptions::default())
+                    .await?;
+                x402.settle_exact(verified, sponsor.as_ref()).await
+            }
+        };
+
+        let err = verify_and_settle(header.clone(), "0.01").await.unwrap_err();
+        assert!(matches!(err, Error::SettlementPending(_)), "{err:?}");
+
+        status.store(1, Ordering::SeqCst);
+        let expensive = x402
+            .exact_requirements("100", ExactOptions::default())
+            .unwrap();
+        let replay = transaction_header(&expensive, None, &tx);
+        let err = verify_and_settle(replay, "100").await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Other(code) if code == "invalid_exact_svm_payload_amount_mismatch"),
+            "refused by verification, before the pending claim is read: {err:?}"
+        );
+
+        verify_and_settle(header.clone(), "0.01").await.unwrap();
+        assert!(matches!(
+            verify_and_settle(header, "0.01").await.unwrap_err(),
             Error::SignatureConsumed
         ));
     }

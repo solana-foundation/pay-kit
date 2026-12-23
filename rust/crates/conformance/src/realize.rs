@@ -57,7 +57,7 @@ use crate::tx::{
     decode_b64, encode_b64, memo_nonce, x402_static_layout, x402_static_layout_v1,
     x402_static_layout_v1_config, MessageFormat, StaticLayout,
 };
-use solana_pay_kit::core::tx::{accepted_versions, TxV1Mode, TxVersion, DEFAULT_ACCEPTED_VERSIONS};
+use solana_pay_kit::core::tx::{accepted_versions, TxVersion, DEFAULT_ACCEPTED_VERSIONS};
 
 static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
@@ -175,11 +175,69 @@ pub async fn realize(case: &Case) -> Result<Realized, String> {
     })
 }
 
+/// Pin the SDK's random replay nonce before mutating and re-signing a fixture.
+async fn split_verify_input(
+    id: &str,
+    base: &Value,
+    built_from: Option<&Value>,
+    mutation: Option<&crate::mutate::Mutation>,
+) -> Result<Value, String> {
+    let source = built_from.unwrap_or(base);
+    let observed = x402_build(source).await?;
+    let header = match observed {
+        Observed::Accept(output) => output.header.ok_or("split build returned no header")?,
+        other => return Err(format!("split positive build failed: {other:?}")),
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(header)
+        .map_err(|error| error.to_string())?;
+    let mut envelope: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let mut transaction = decode_b64(
+        envelope["payload"]["transaction"]
+            .as_str()
+            .ok_or("missing transaction")?,
+    )?;
+    if source["x402Offer"]["extra"]["memo"].is_null() {
+        let mut decoded = crate::tx::decompile(&transaction.message)?;
+        let memos: Vec<_> = decoded
+            .instructions
+            .iter_mut()
+            .filter(|instruction| instruction.program_id.to_string() == keys::MEMO_PROGRAM)
+            .collect();
+        assert_eq!(memos.len(), 1, "SDK split payments contain one replay memo");
+        for memo in memos {
+            memo.data = seeded_memo(id).into_bytes();
+        }
+        transaction = crate::tx::recompile(&transaction.message, &decoded)?;
+        crate::tx::sign_slots(&mut transaction, &[keys::CLIENT_SEED]);
+    }
+    if let Some(mutation) = mutation {
+        transaction = seeded(mutation).apply(&transaction, &[keys::CLIENT_SEED])?;
+    }
+    envelope["payload"]["transaction"] = json!(encode_b64(&transaction)?);
+    let header = base64::engine::general_purpose::STANDARD
+        .encode(serde_json::to_vec(&envelope).map_err(|error| error.to_string())?);
+    crate::run::judge::x402_verify_input(base, &header)
+}
+
 // ── input ──────────────────────────────────────────────────────────────────
 
 pub async fn materialize(case: &Case) -> Result<Value, String> {
     match &case.input {
         Input::Static(value) => Ok(value.clone()),
+        Input::X402Split {
+            base,
+            built_from,
+            mutation,
+        } => {
+            split_verify_input(
+                case.id.as_str(),
+                base,
+                built_from.as_ref(),
+                mutation.as_ref(),
+            )
+            .await
+        }
         Input::ChargeTransaction {
             base,
             mutation,
@@ -664,21 +722,8 @@ async fn x402_verify(input: &Value) -> Result<Observed, String> {
         .get(currency)
         .map(|m| m.decimals)
         .ok_or_else(|| format!("rpcFixtures has no mint for {currency}"))?;
-    // The kit's sponsor accepts `[0]` (`TxV1Mode::Off`) or `[0, 1]`
-    // (`TxV1Mode::On`, no gate probe); any other set is not configurable.
+    // Keep the route's advertised version set independent from the payer.
     let versions = x402_server_versions(input)?;
-    let mut set = versions.clone();
-    set.sort();
-    set.dedup();
-    let tx_v1 = match set.as_slice() {
-        [TxVersion::V0] => TxV1Mode::Off,
-        [TxVersion::V0, TxVersion::V1] => TxV1Mode::On,
-        other => {
-            return Ok(Observed::NotExpressible(format!(
-                "the kit's x402 server cannot accept exactly {other:?}"
-            )))
-        }
-    };
     let fixture = HttpFixture::start(&fixtures).map_err(|e| e.to_string())?;
     let server = X402::new(X402Config {
         recipient: recipient.to_string(),
@@ -694,16 +739,42 @@ async fn x402_verify(input: &Value) -> Result<Observed, String> {
         ..Default::default()
     })
     .map_err(|e| format!("server config: {e}"))?
-    .with_tx_v1(tx_v1);
+    .with_transaction_versions(versions.clone())
+    .map_err(|error| error.to_string())?
+    .with_split_policy(solana_pay_kit::x402::exact::SplitPolicy {
+        max_splits: input
+            .get("x402ServerMaxSplits")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .try_into()
+            .map_err(|_| "maxSplits exceeds u8")?,
+        ata_creation_sponsored: input
+            .get("x402ServerAtaCreationSponsored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+    .map_err(|error| error.to_string())?;
     let mut route = route_accepted(network, recipient, currency, amount, fee_payer, memo);
+    if let Some(extra) = input.get("x402ServerExtra") {
+        route["extra"] = extra.clone();
+    }
     // §1.5: the server copies the facilitator's value into
     // `extra.transactionVersions` as given; absent stays absent.
     if input.get("x402ServerTransactionVersions").is_some() {
         route["extra"]["transactionVersions"] = json!(versions);
     }
+    if let Some(splits) = input.get("x402ServerSplits") {
+        route["extra"]["splits"] = splits.clone();
+    }
+    if let Some(creation) = input.get("x402ServerAtaCreationRequired") {
+        route["extra"]["ataCreationRequired"] = creation.clone();
+    }
     let mut requirements: PaymentRequirements =
         serde_json::from_value(route).map_err(|e| format!("route requirements: {e}"))?;
     requirements.decimals = Some(decimals);
+    if let Some(program) = input.get("x402ServerTokenProgram").and_then(Value::as_str) {
+        requirements.token_program = Some(program.to_string());
+    }
     Ok(
         match server
             .verify_payment_signature_for_requirements(header, &requirements)
@@ -1371,6 +1442,15 @@ mod tests {
 
     fn base64_case() -> Case {
         crate::cases::canonical::canonical_bytes_utf8_base64url()
+    }
+
+    #[test]
+    fn split_fixture_nonce_and_signatures_are_repeatable() {
+        let case = crate::cases::x402_splits::x402_split_verify_accept();
+        let first = realize_blocking(&case).expect("first fixture");
+        let second = realize_blocking(&case).expect("second fixture");
+        assert_eq!(first.input, second.input);
+        assert_eq!(first.expect, second.expect);
     }
 
     #[test]

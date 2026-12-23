@@ -105,29 +105,55 @@ func TestVerifyTransfersRejectsUnknownProgramInstruction(t *testing.T) {
 	}
 }
 
-// TestVerifyTransfersAcceptsIdempotentATACreateForRecipient proves a valid
-// idempotent ATA-create funded by the fee payer for an authorized owner is
-// allowed (mirrors rust validate_create_ata_idempotent_instruction). This is
-// the fee-payer sponsorship flow where methodDetails.feePayerKey is pinned.
-func TestVerifyTransfersAcceptsIdempotentATACreateForRecipient(t *testing.T) {
+// TestVerifyTransfersATACreateOwnerPolicy proves an idempotent ATA-create
+// funded by the sponsor is accepted only for a split flagged
+// ataCreationRequired: never for the top-level recipient, and not for an
+// unmarked split under sponsorship (draft-solana-charge-00, Split Recipient
+// ATA Creation). A client paying its own rent may still create any split's.
+func TestVerifyTransfersATACreateOwnerPolicy(t *testing.T) {
+	enabled := true
 	feePayer := testutil.NewPrivateKey()
 	signer := testutil.NewPrivateKey() // transfer authority / source owner
 	recipient := testutil.NewPrivateKey().PublicKey()
+	splitOwner := testutil.NewPrivateKey().PublicKey()
 	mint := testutil.NewPrivateKey().PublicKey()
-
-	createATA, err := solanatx.BuildCreateAssociatedTokenAccount(feePayer.PublicKey(), recipient, mint, solana.TokenProgramID)
-	if err != nil {
-		t.Fatalf("build create ata: %v", err)
+	build := func(owner solana.PublicKey) *solana.Transaction {
+		createATA, err := solanatx.BuildCreateAssociatedTokenAccount(feePayer.PublicKey(), owner, mint, solana.TokenProgramID)
+		if err != nil {
+			t.Fatalf("build create ata: %v", err)
+		}
+		return newTestTransaction(t, feePayer, createATA,
+			buildSPLTransferIx(t, signer.PublicKey(), recipient, mint, 900),
+			buildSPLTransferIx(t, signer.PublicKey(), splitOwner, mint, 100))
 	}
-	transfer := buildSPLTransferIx(t, signer.PublicKey(), recipient, mint, 1000)
-	// Fee payer is the transaction payer (account 0) for sponsorship.
-	tx := newTestTransaction(t, feePayer, createATA, transfer)
-
-	err = verifyTransfersAgainstChallenge(tx, 1000, mint.String(), recipient, "", paycore.MethodDetails{
-		FeePayerKey: feePayer.PublicKey().String(),
-	})
-	if err != nil {
-		t.Fatalf("expected idempotent ATA-create to be accepted: %v", err)
+	split := func(required *bool) paycore.MethodDetails {
+		return paycore.MethodDetails{
+			FeePayer:    &enabled,
+			FeePayerKey: feePayer.PublicKey().String(),
+			Splits:      []paycore.Split{{Recipient: splitOwner.String(), Amount: "100", AtaCreationRequired: required}},
+		}
+	}
+	if err := verifyTransfersAgainstChallenge(build(splitOwner), 1000, mint.String(), recipient, "", split(&enabled)); err != nil {
+		t.Fatalf("marked split: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		owner   solana.PublicKey
+		details paycore.MethodDetails
+	}{
+		"top-level recipient": {recipient, split(&enabled)},
+		"unmarked split":      {splitOwner, split(nil)},
+	} {
+		err := verifyTransfersAgainstChallenge(build(tc.owner), 1000, mint.String(), recipient, "", tc.details)
+		if err == nil || !strings.Contains(err.Error(), "not authorized") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// Without sponsorship the transaction's own fee payer funds the rent,
+	// so it may create any split recipient's account.
+	clientPaid := split(nil)
+	clientPaid.FeePayer, clientPaid.FeePayerKey = nil, ""
+	if err := verifyTransfersAgainstChallenge(build(splitOwner), 1000, mint.String(), recipient, "", clientPaid); err != nil {
+		t.Fatalf("client-paid unmarked split: %v", err)
 	}
 }
 

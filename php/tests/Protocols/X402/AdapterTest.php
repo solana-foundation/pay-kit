@@ -7,6 +7,7 @@ namespace PayKit\Tests\Protocols\X402;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use PayKit\Config;
 use PayKit\Exception\InvalidProofException;
+use PayKit\Exception\ProtocolIncompatibleException;
 use PayKit\Gate;
 use PayKit\PayCore\Network;
 use PayKit\Operator;
@@ -30,6 +31,39 @@ final class AdapterTest extends TestCase
             x402: $x402,
             preflight: false,
         );
+    }
+
+    // x402 exact verifies one transfer of total() to payTo. A fee gate that
+    // reached the adapter directly would be verified without its fee legs, so
+    // the adapter refuses it before building an offer or reading a credential.
+    public function testFeeGateIsRefusedBeforeAnyOfferOrVerification(): void
+    {
+        $blockhashCalls = 0;
+        $adapter = new Adapter($this->makeConfig(), recentBlockhashProvider: function () use (&$blockhashCalls): string {
+            $blockhashCalls++;
+            return 'BLOCKHASH-STUB';
+        });
+        $gate = new Gate(
+            amount: Price::usd('1.00'),
+            payTo: Signer::generate()->pubkey(),
+            feeOnTop: [Signer::generate()->pubkey() => Price::usd('0.10')],
+        );
+        $req = (new Psr17Factory())->createServerRequest('GET', '/paid')
+            ->withHeader('Payment-Signature', base64_encode('{"x402Version":2}'));
+
+        foreach ([
+            fn () => $adapter->acceptsEntry($gate, $req),
+            fn () => $adapter->challengeHeaders($gate, $req),
+            fn () => $adapter->verifyPaymentHeader($gate, base64_encode('{"x402Version":2}'), '/paid'),
+            fn () => $adapter->verifyAndSettle($gate, $req),
+        ] as $call) {
+            try {
+                $call();
+                $this->fail('x402 adapter accepted a fee-bearing gate');
+            } catch (ProtocolIncompatibleException) {
+            }
+        }
+        $this->assertSame(0, $blockhashCalls);
     }
 
     public function testAcceptsEntryHasCanonicalX402Shape(): void

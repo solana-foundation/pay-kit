@@ -6,6 +6,7 @@ namespace PayKit\Protocols\X402;
 
 use PayKit\Config;
 use PayKit\Exception\InvalidProofException;
+use PayKit\Exception\ProtocolIncompatibleException;
 use PayKit\Exception\TransactionFailedException;
 use PayKit\Gate;
 use PayKit\Payment;
@@ -136,6 +137,15 @@ final class Adapter
      */
     private function offerFor(Gate $gate, ?string $resource): array
     {
+        // This adapter verifies exactly one transfer of total() to payTo, so a
+        // fee-bearing gate verified here would let the payer skip every fee
+        // leg. RequirePayment filters through Gate::accepts(); this guard keeps
+        // a direct caller of the public adapter API from failing open.
+        if ($gate->hasFees()) {
+            throw new ProtocolIncompatibleException(
+                'pay_kit: x402 exact cannot settle a fee-bearing gate (single recipient only)',
+            );
+        }
         $stablecoin = $gate->amount->primaryCoin() ?? $this->config->stablecoins[0];
         $coin = $stablecoin->value;
         // `amount` is in atomic units of the asset (RULINGS X2): scale by the

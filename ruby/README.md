@@ -213,9 +213,16 @@ Supported on the Ruby server:
 | Intent         | Status |
 |----------------|--------|
 | `charge/pull`  | ✅      |
-| `charge/push`  | ✅      |
+| `charge/push`  | Opt-in  |
 | `session`      | —      |
 | `subscription` | —      |
+
+Push mode is disabled by default. A public transaction signature can match
+more than one challenge, so another caller could redeem it first. To accept
+that risk, set `c.mpp.accept_push_mode = true` and `c.operator.fee_payer = false`
+in `PayKit.configure` or pass
+`accept_push_mode: true` to `PayKit::Protocols::Mpp::Protocol::Solana.charge`.
+Routes with a server-side fee payer always reject push mode.
 
 ---
 

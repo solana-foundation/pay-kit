@@ -21,4 +21,4 @@ cd typescript && pnpm install   # refresh the lockfile if the tarballs changed
 
 If the version changed, update the `file:` references in
 `packages/pay-kit/package.json` and the `@x402/core` override in
-`package.json` to match the new tarball filenames.
+`pnpm-workspace.yaml` to match the new tarball filenames.

@@ -2,8 +2,8 @@
 //
 // Servers can return multiple 402 challenges for the same resource (one per
 // supported currency or intent). These helpers pick the Solana session
-// challenge a client should open, filtering by network, currency, and funding
-// mode while preserving server order otherwise.
+// challenge a client should open, filtering by network and currency
+// while preserving server order otherwise.
 package client
 
 import (
@@ -13,15 +13,6 @@ import (
 	core "github.com/solana-foundation/pay-kit/go/protocols/mpp/core"
 	"github.com/solana-foundation/pay-kit/go/protocols/mpp/intents"
 )
-
-// SessionRequestModes returns the funding modes a session challenge offers.
-// An omitted or empty modes list means push-only.
-func SessionRequestModes(request intents.SessionRequest) []intents.SessionMode {
-	if len(request.Modes) > 0 {
-		return request.Modes
-	}
-	return []intents.SessionMode{intents.SessionModePush}
-}
 
 // SelectSessionChallengeOptions filters the session challenges a client is
 // willing to open. Zero-value fields do not filter.
@@ -36,11 +27,6 @@ type SelectSessionChallengeOptions struct {
 	// to pay with. A challenge matches when its currency resolves to the same
 	// mint as any entry.
 	Currencies []string
-
-	// Modes are the funding modes the client supports. When set, the selected
-	// challenge must advertise at least one of them (an omitted or empty
-	// challenge modes list advertises push only).
-	Modes []intents.SessionMode
 }
 
 // SelectedSessionChallenge is a session challenge paired with its decoded
@@ -51,7 +37,7 @@ type SelectedSessionChallenge struct {
 	Challenge core.PaymentChallenge
 
 	// Request is the challenge's session request decoded from its base64url
-	// JSON request value (currency, cap, recipient, modes, ...).
+	// JSON request value.
 	Request intents.SessionRequest
 }
 
@@ -81,25 +67,10 @@ func SelectSessionChallenge(
 		candidates = append(candidates, SelectedSessionChallenge{Challenge: challenge, Request: request})
 	}
 
-	if len(options.Modes) == 0 {
-		if len(candidates) == 0 {
-			return nil, nil
-		}
-		return &candidates[0], nil
+	if len(candidates) == 0 {
+		return nil, nil
 	}
-
-	for _, candidate := range candidates {
-		challengeModes := SessionRequestModes(candidate.Request)
-		for _, accepted := range options.Modes {
-			for _, mode := range challengeModes {
-				if mode == accepted {
-					selected := candidate
-					return &selected, nil
-				}
-			}
-		}
-	}
-	return nil, nil
+	return &candidates[0], nil
 }
 
 // SelectSessionChallengeFromHeaders parses WWW-Authenticate header values and
@@ -118,11 +89,7 @@ func matchesSessionNetwork(request intents.SessionRequest, network paycore.Solan
 	if network == "" {
 		return true
 	}
-	challengeNetwork := string(paycore.NetworkMainnet)
-	if request.Network != nil {
-		challengeNetwork = *request.Network
-	}
-	return paycore.ParseSolanaNetwork(challengeNetwork) == paycore.ParseSolanaNetwork(string(network))
+	return paycore.ParseSolanaNetwork(request.MethodDetails.Network) == paycore.ParseSolanaNetwork(string(network))
 }
 
 // matchesSessionCurrency reports whether the challenge currency resolves to
@@ -131,10 +98,7 @@ func matchesSessionCurrency(request intents.SessionRequest, currencies []string)
 	if len(currencies) == 0 {
 		return true
 	}
-	network := ""
-	if request.Network != nil {
-		network = *request.Network
-	}
+	network := request.MethodDetails.Network
 	challengeMint := paycore.ResolveMint(request.Currency, network)
 	for _, accepted := range currencies {
 		if paycore.ResolveMint(accepted, network) == challengeMint {

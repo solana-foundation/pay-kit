@@ -30,7 +30,7 @@ const MORE_THAN_ONE: &str = "X402-2f0d5ef017";
 const NOT_LESS: &str = "X402-516a2d7b57";
 const FEE_PAYER_NOT_AUTHORITY: &str = "X402-ed41478ffe";
 pub(super) const FEE_PAYER_NOT_IN_ACCOUNTS: &str = "X402-6708749c55";
-pub(super) const MEMO_ENFORCED: &str = "X402-c9a227ad88";
+pub(super) const MEMO_ENFORCED: &str = "X402-cc51c6de7a";
 const DESTINATION: &str = "X402-f45fed3f51";
 pub(super) const SPONSOR_BEFORE_SIGNING: &str = "X402-93650bf2e3";
 
@@ -298,6 +298,25 @@ crate::registry! {
     )
     .requirements(&[PROOF_IN_PAYLOAD])
     .build();
+    x402_exact_v2_build_missing_fee_payer_reject => CaseBuilder::new(
+        "x402-exact-v2-build-missing-fee-payer-reject",
+        "x402-build.json",
+        Suite::X402Exact,
+        Intent::X402Exact,
+        Mode::BuildTransaction,
+        Role::Client,
+        BugType::Defaults,
+        spec(SVM, "`PaymentRequirements` for `exact`", "In addition to the standard x402 `PaymentRequirements` fields, the `exact` scheme on Solana requires the following inside the `extra` field:"),
+        "The devnet USDC offer of x402-exact-v2-build without its required `extra.feePayer` (RULINGS S1): the client refuses it instead of paying its own fee. No sponsor is named to co-sign and broadcast the transaction, so a self-paid payment would reach a server that cannot settle it.",
+        Input::Static({
+            let mut offer = offer(DEVNET_CAIP2, "1000", MINT, 300);
+            offer["extra"].as_object_mut().unwrap().remove("feePayer");
+            build_input(Some(2), offer, MINT, json!({}))
+        }),
+        reject(RejectCode::InvalidChallenge, "the offer names no sponsor in extra.feePayer"),
+    )
+    .requirements(&[PROOF_IN_PAYLOAD])
+    .build();
     x402_exact_v1_build_devnet => build_case(
         "x402-exact-v1-build-devnet",
         "x402-v1-build.json",
@@ -481,6 +500,10 @@ crate::registry! {
         "The transaction carries no TransferChecked at all.",
         Mutation::DropTransfer { transfer: 0 },
     )
+    .also_conformant(
+        &[crate::case::Alternative::Reject(RejectCode::UnexpectedInstruction)],
+        "The remaining Memo precedes any TransferChecked, so the identity scanner may reject instruction order before reporting the absent transfer (§3.1).",
+    )
     .build();
     x402_exact_verify_two_transfers_reject => mutation_case(
         "x402-exact-verify-two-transfers-reject",
@@ -518,7 +541,7 @@ crate::registry! {
         "x402-exact-verify-memo-match-accept",
         "x402-verify-mutations.json",
         BugType::Settlement,
-        spec(SVM, "3.1 Path 1 — Static Layout Verification (standard wallets)", "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists and that its data matches extra.memo encoded as UTF-8."),
+        spec(SVM, "3.1 Path 1 — Static Layout Verification (standard wallets)", "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists"),
         &[MEMO_ENFORCED],
         "Positive control: the route sets extra.memo (input.x402ServerMemo) and the transaction's single Memo carries it.",
         header(X402Route { memo: Some("pi_conformance_0001"), ..devnet_route() }),
@@ -529,7 +552,7 @@ crate::registry! {
         "x402-exact-verify-memo-mismatch-reject",
         "x402-verify-mutations.json",
         BugType::Settlement,
-        spec(SVM, "3.1 Path 1 — Static Layout Verification (standard wallets)", "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists and that its data matches extra.memo encoded as UTF-8."),
+        spec(SVM, "3.1 Path 1 — Static Layout Verification (standard wallets)", "If extra.memo is present, the facilitator MUST verify that exactly one Memo instruction exists"),
         &[MEMO_ENFORCED],
         "The route sets extra.memo (input.x402ServerMemo) but the transaction's Memo carries other text. Mutation: memo #0 replaced with \"pi_conformance_0002\".",
         X402HeaderSpec {

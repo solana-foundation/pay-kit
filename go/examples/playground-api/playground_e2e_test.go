@@ -105,16 +105,12 @@ func TestPlaygroundSessionE2ESurfpool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate payer: %v", err)
 	}
-	response, body := playgroundRequest(t, http.MethodPost, httpServer.URL+"/api/v1/faucet/airdrop",
-		`{"address":"`+payer.PublicKey().String()+`"}`, "")
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("faucet airdrop failed: %d %s", response.StatusCode, body)
-	}
+	airdrop(t, httpServer.URL, payer.PublicKey().String())
 
 	// 1. Unauthenticated request: 402 with a session challenge carrying a
 	// recent blockhash from the sandbox.
 	streamURL := httpServer.URL + "/sessions/stream"
-	response, body = playgroundRequest(t, http.MethodGet, streamURL, "", "")
+	response, body := playgroundRequest(t, http.MethodGet, streamURL, "", "")
 	if response.StatusCode != http.StatusPaymentRequired {
 		t.Fatalf("expected 402, got %d: %s", response.StatusCode, body)
 	}
@@ -122,8 +118,9 @@ func TestPlaygroundSessionE2ESurfpool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseSessionChallenge: %v", err)
 	}
-	if request.RecentBlockhash == nil {
-		t.Fatal("challenge missing recentBlockhash")
+	blockhash, err := client.VerifyOpenBlockhash(ctx, rpcClient, request)
+	if err != nil {
+		t.Fatalf("VerifyOpenBlockhash: %v", err)
 	}
 
 	// 2. Open: the client derives the channel and partial-signs as the payer;
@@ -132,8 +129,8 @@ func TestPlaygroundSessionE2ESurfpool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEphemeralSessionSigner: %v", err)
 	}
-	opener, err := client.CreatePaymentChannelSessionOpener(request, payer, sessionSigner, "",
-		client.PaymentChannelSessionOpenOptions{})
+	opener, err := client.CreatePaymentChannelSessionOpener(request, payer, sessionSigner, blockhash,
+		client.ClientSignedOpen(1_000_000), client.PaymentChannelSessionOpenOptions{})
 	if err != nil {
 		t.Fatalf("CreatePaymentChannelSessionOpener: %v", err)
 	}
@@ -233,6 +230,31 @@ func TestPlaygroundSessionE2ESurfpool(t *testing.T) {
 
 // playgroundRequest performs one HTTP request against the playground under
 // test and returns the response plus its body.
+// airdropAttempts bounds the faucet retries. A freshly forked Surfnet
+// fetches the USDC mint from its datasource on first use; under a full
+// parallel `go test ./...` that first call can outlast the playground's
+// 8-second RPC timeout, so a timed-out airdrop is retried, never waited on
+// without limit.
+const airdropAttempts = 3
+
+// airdrop funds address through the playground's own faucet endpoint.
+func airdrop(t *testing.T, baseURL, address string) {
+	t.Helper()
+	var status int
+	var body string
+	for attempt := 1; attempt <= airdropAttempts; attempt++ {
+		var response *http.Response
+		response, body = playgroundRequest(t, http.MethodPost, baseURL+"/api/v1/faucet/airdrop",
+			`{"address":"`+address+`"}`, "")
+		status = response.StatusCode
+		if status == http.StatusOK {
+			return
+		}
+		t.Logf("faucet airdrop attempt %d/%d: %d %s", attempt, airdropAttempts, status, body)
+	}
+	t.Fatalf("faucet airdrop failed after %d attempts: %d %s", airdropAttempts, status, body)
+}
+
 func playgroundRequest(t *testing.T, method, url, body, authorization string) (*http.Response, string) {
 	t.Helper()
 	var reader io.Reader

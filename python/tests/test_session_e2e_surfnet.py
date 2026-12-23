@@ -112,7 +112,7 @@ async def test_session_lifecycle_settles_on_chain() -> None:
         assert payload is not None
 
         # 1. The server co-signs, broadcasts, confirms, and verifies the exact open.
-        open_signature = await session._handle_open(payload, challenge)
+        open_signature, _ = await session._handle_open(payload, challenge)
         Signature.from_string(open_signature)  # valid on-chain signature
         channel_id = opener.open.channel_id
         state = await session._core.store().get_channel(str(channel_id))

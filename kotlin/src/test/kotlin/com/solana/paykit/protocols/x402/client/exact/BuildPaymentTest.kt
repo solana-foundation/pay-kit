@@ -71,7 +71,7 @@ class BuildPaymentTest {
         assertEquals(Programs.TOKEN_2022_PROGRAM, defaultTokenProgramForCurrency("USDG", "devnet"))
 
         val body = """{"accepts":[{"scheme":"exact","network":"${Network.SOLANA_DEVNET}",""" +
-            """"amount":"1000","asset":"USDC","payTo":"$devnetRecipient"}]}"""
+            """"amount":"1000","asset":"USDC","payTo":"$devnetRecipient","extra":{"feePayer":"$SPONSOR"}}]}"""
         val requirement = parseX402Challenge(emptyMap(), body, ChallengeSelection())
         assertNotNull(requirement)
         // Previously threw on the symbol asset / missing token program.
@@ -86,7 +86,7 @@ class BuildPaymentTest {
         // `resource`); an offer built in code carries none.
         val body = """{"x402Version":2,"resource":{"url":"/protected","description":"report"},""" +
             """"accepts":[{"scheme":"exact","network":"${Network.SOLANA_DEVNET}",""" +
-            """"amount":"5000","asset":"SOL","payTo":"$devnetRecipient"}]}"""
+            """"amount":"5000","asset":"SOL","payTo":"$devnetRecipient","extra":{"feePayer":"$SPONSOR"}}]}"""
         val requirement = parseX402Challenge(emptyMap(), body, ChallengeSelection())
         assertNotNull(requirement)
         val envelope = Json.parseToJsonElement(
@@ -111,7 +111,7 @@ class BuildPaymentTest {
         val body = """{"accepts":[{"scheme":"exact","network":"${Network.SOLANA_DEVNET}",""" +
             """"amount":"5000","asset":"SOL","payTo":"$devnetRecipient",""" +
             """"maxTimeoutSeconds":120,"serverField":"keep-me",""" +
-            """"extra":{"customExtra":"keep-too"}}]}"""
+            """"extra":{"feePayer":"$SPONSOR","customExtra":"keep-too"}}]}"""
         val requirement = parseX402Challenge(emptyMap(), body, ChallengeSelection())
         assertNotNull(requirement)
         val header = buildPaymentHeader(signer, requirement, fixedBlockhash)
@@ -129,10 +129,15 @@ class BuildPaymentTest {
 
     private val devnetRecipient = "CXhrFZJLKqjzmP3sjYLcF4dTeXWKCy9e2SXXZ2Yo6MPY"
 
+    private companion object {
+        /** The sponsor test offers name in `extra.feePayer` (RULINGS S1). */
+        const val SPONSOR = "EwWqGE4ZFKLofuestmU4LDdK7XM1N4ALgdZccwYugwGd"
+    }
+
     private fun solOffer(
         payTo: String = devnetRecipient,
         amount: String = "1000",
-        feePayer: String? = null,
+        feePayer: String? = SPONSOR,
         memo: String? = null,
         recentBlockhash: String? = null,
     ) = X402AcceptsEntry(
@@ -152,7 +157,7 @@ class BuildPaymentTest {
         asset: String = Mints.USDC_DEVNET,
         tokenProgram: String = Programs.TOKEN_PROGRAM,
         decimals: Int = 6,
-        feePayer: String? = null,
+        feePayer: String? = SPONSOR,
         memo: String? = null,
         recentBlockhash: String? = null,
     ) = X402AcceptsEntry(
@@ -343,7 +348,7 @@ class BuildPaymentTest {
             asset = Mints.USDC_DEVNET,
             amount = "1000",
             payTo = devnetRecipient,
-            extra = X402Extra(tokenProgram = null),
+            extra = X402Extra(tokenProgram = null, feePayer = SPONSOR),
         )
         val envelope = buildPayment(signer, offer, fixedBlockhash)
         assertNotNull(envelope.payload.transaction)
@@ -352,17 +357,28 @@ class BuildPaymentTest {
     // ── Fee payer ─────────────────────────────────────────────────────────────
 
     @Test
-    fun usesOfferFeePayerWhenPresent() {
+    fun refusesAnOfferWithoutAFeePayer() {
+        // RULINGS S1: scheme_exact_svm.md requires `extra.feePayer`; without a
+        // sponsor nobody can settle the payment, so it is never self-paid.
+        val error = assertFailsWith<IllegalArgumentException> {
+            buildPayment(signer, solOffer(feePayer = null), fixedBlockhash)
+        }
+        assertTrue(error.message!!.contains("extra.feePayer"))
+
+        // Positive control: the offer naming a sponsor is built with it as
+        // the transaction fee payer (the first account key).
         val feePayer = "6AfzJJo1KfhNWKe56wa5EWszTNQ7B1W5Kfh5SY2JkRGQ"
-        val withFP = buildPayment(signer, solOffer(feePayer = feePayer), fixedBlockhash)
-        val withoutFP = buildPayment(signer, solOffer(feePayer = null), fixedBlockhash)
-        // Different fee-payer means different account layout → different bytes.
-        val rawWith = decodeTransaction(withFP.payload.transaction!!)
-        val rawWithout = decodeTransaction(withoutFP.payload.transaction!!)
-        assertTrue(
-            !rawWith.contentEquals(rawWithout),
-            "transactions with/without fee payer must differ",
+        val raw = decodeTransaction(
+            buildPayment(signer, solOffer(feePayer = feePayer), fixedBlockhash).payload.transaction!!,
         )
+        val sponsor = Base58.decode(feePayer)
+        val index = raw.indices.first { idx ->
+            idx + sponsor.size <= raw.size && raw.copyOfRange(idx, idx + sponsor.size).contentEquals(sponsor)
+        }
+        val signerIndex = raw.indices.first { idx ->
+            idx + 32 <= raw.size && raw.copyOfRange(idx, idx + 32).contentEquals(signer.publicKeyBytes)
+        }
+        assertTrue(index < signerIndex, "the sponsor is the first account key")
     }
 
     // ── Blockhash source ──────────────────────────────────────────────────────
@@ -478,7 +494,7 @@ class BuildPaymentTest {
             asset = Mints.USDC_DEVNET,
             amount = "1000",
             payTo = devnetRecipient,
-            extra = X402Extra(decimals = 6, tokenProgram = Programs.TOKEN_PROGRAM),
+            extra = X402Extra(decimals = 6, tokenProgram = Programs.TOKEN_PROGRAM, feePayer = SPONSOR),
         )
         for (offer in listOf(
             base.copy(recipient = "6AfzJJo1KfhNWKe56wa5EWszTNQ7B1W5Kfh5SY2JkRGQ"),
@@ -532,6 +548,7 @@ class BuildPaymentTest {
             payTo = devnetRecipient,
             decimals = 6,
             tokenProgram = Programs.TOKEN_PROGRAM,
+            extra = X402Extra(feePayer = SPONSOR),
         )
         val envelope = buildPayment(signer, offer, fixedBlockhash, { "0011223344556677" })
         val raw = decodeTransaction(envelope.payload.transaction!!)
@@ -589,15 +606,11 @@ class BuildPaymentTest {
             feePayerKey = facilitator,
         )
         assertNull(topLevelOffer.effectiveFeePayerKey)
-        val raw = decodeTransaction(
-            buildPayment(signer, topLevelOffer, fixedBlockhash, { "0011223344556677" }).payload.transaction!!,
-        )
-        val facilitatorBytes = Base58.decode(facilitator)
-        val found = raw.indices.any { idx ->
-            idx + facilitatorBytes.size <= raw.size &&
-                raw.copyOfRange(idx, idx + facilitatorBytes.size).contentEquals(facilitatorBytes)
+        // With no `extra.feePayer` the offer names no sponsor at all, so it is
+        // refused (RULINGS S1) rather than paid with the top-level key.
+        assertFailsWith<IllegalArgumentException> {
+            buildPayment(signer, topLevelOffer, fixedBlockhash, { "0011223344556677" })
         }
-        assertTrue(!found, "a top-level feePayerKey must not appear in the transaction")
     }
 
     @Test
