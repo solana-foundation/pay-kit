@@ -1,5 +1,6 @@
 pub mod batch_settlement;
 pub mod exact;
+pub mod stream;
 pub mod upto;
 
 /// A single currency the `exact` / `upto` server backends are willing to accept.
