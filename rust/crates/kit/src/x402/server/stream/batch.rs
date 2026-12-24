@@ -61,6 +61,11 @@ impl BatchChunkScheme {
         &self.batch
     }
 
+    /// The CAIP-2 network chunks are paid on.
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
     fn base_frame(&self, resource: Option<&str>) -> Result<PaymentRequiredFrame, Error> {
         let requirements = self.batch.requirements(&self.price)?;
         Ok(PaymentRequiredFrame {
@@ -68,6 +73,7 @@ impl BatchChunkScheme {
             resource: resource.map(|url| json!({ "url": url })),
             accepts: vec![offered(&requirements)?],
             error: None,
+            extensions: None,
         })
     }
 

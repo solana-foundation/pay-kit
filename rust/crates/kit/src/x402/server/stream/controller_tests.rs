@@ -74,6 +74,7 @@ impl ChunkScheme for FakeScheme {
             resource: None,
             accepts: vec![accepted],
             error: failure.map(|(_, error)| error.to_string()),
+            extensions: None,
         })
     }
 
@@ -127,6 +128,13 @@ struct Harness {
 }
 
 async fn open(config: StreamConfig) -> (MeteredStream<FakeScheme>, Harness) {
+    open_recorded(config, None).await
+}
+
+async fn open_recorded(
+    config: StreamConfig,
+    replay: Option<Arc<ReplayLedger>>,
+) -> (MeteredStream<FakeScheme>, Harness) {
     let scheme = Arc::new(FakeScheme::default());
     let registry: Arc<dyn StreamRegistry<u64>> = Arc::new(InMemoryStreamRegistry::new());
     let (stream, frames) = MeteredStream::open(StreamOpen {
@@ -139,6 +147,7 @@ async fn open(config: StreamConfig) -> (MeteredStream<FakeScheme>, Harness) {
         },
         accepted: requirements(PRICE),
         resource: None,
+        replay,
     })
     .await
     .unwrap();

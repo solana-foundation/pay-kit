@@ -38,6 +38,8 @@ pub struct Registration {
     pub pinned: PinnedTerms,
     /// The resource URL, echoed in refill offers.
     pub resource: Option<String>,
+    /// The chunk being delivered: 1 on open, the last paid one on resume.
+    pub chunk: u64,
 }
 
 /// Where one stream stands.
@@ -116,7 +118,7 @@ pub enum Resolution<G> {
 /// deliver resolutions across replicas; only the in-memory one exists today.
 #[async_trait]
 pub trait StreamRegistry<G: Send + 'static>: Send + Sync + 'static {
-    /// Register an open stream, active on chunk 1.
+    /// Register an open stream, active on its registration's chunk.
     async fn register(&self, registration: Registration) -> Result<(), Error>;
 
     /// The stream's registration and state, if it is open.
@@ -224,12 +226,15 @@ impl<G: Send + 'static> StreamRegistry<G> for InMemoryStreamRegistry<G> {
             return Err(Error::Other("too many open streams".into()));
         }
         let id = registration.id.clone();
+        let chunk = registration.chunk;
+        assert!(chunk >= 1, "chunks count from 1");
         let entry = Entry {
             registration,
-            state: RegistryState::Active { chunk: 1 },
+            state: RegistryState::Active { chunk },
             resolver: None,
         };
-        // A freshly minted 128-bit id colliding is a broken RNG, not bad luck.
+        // A fresh 128-bit id colliding is a broken RNG, not bad luck, and a
+        // resumed one was closed before its replay lease was released.
         assert!(entries.insert(id, entry).is_none(), "stream id collision");
         Ok(())
     }
@@ -425,6 +430,7 @@ pub(crate) mod tests {
             resource: None,
             accepts: vec![requirements("1000")],
             error: None,
+            extensions: None,
         }
     }
 
@@ -434,6 +440,7 @@ pub(crate) mod tests {
             payer: payer.to_string(),
             pinned: PinnedTerms::of(&requirements("1000")).unwrap(),
             resource: None,
+            chunk: 1,
         }
     }
 

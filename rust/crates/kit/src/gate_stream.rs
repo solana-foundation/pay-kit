@@ -11,7 +11,11 @@
 //!   [`MeteredStream`] to the producer on its own task;
 //! - a paid `POST` whose `accepted.extra.stream` names an open stream is a
 //!   refill, answered with a bare status (`204`/`402`/`409`/`410`); the
-//!   producer is never invoked for it.
+//!   producer is never invoked for it;
+//! - with [`StreamConfig::with_replay`], every `402` also carries a
+//!   `sign-in-with-x` challenge, and a `GET` with `PAYMENT-STREAM-RESUME` and a
+//!   signature over it from the paying wallet takes a paid stream up again.
+//!   This is a proposal, not yet in the x402 specification.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -30,15 +34,19 @@ use tokio::sync::mpsc;
 use crate::gate::{resource_url, PayKit};
 use crate::x402::batch_settlement::errors as batch_codes;
 use crate::x402::protocol::stream::{
-    PaymentRequiredFrame, RefillOutcome, StreamOffer, PAYMENT_STREAM_HEADER,
-    PAYMENT_STREAM_VERSION, STREAMING_NOT_SUPPORTED,
+    PaymentRequiredFrame, RefillOutcome, ResumeTarget, StreamOffer, PAYMENT_STREAM_HEADER,
+    PAYMENT_STREAM_RESUME_HEADER, PAYMENT_STREAM_VERSION, REPLAY_UNAUTHORIZED,
+    STREAMING_NOT_SUPPORTED,
 };
 use crate::x402::server::stream::{
-    handle_refill, BatchChunkScheme, ChunkScheme, InMemoryStreamRegistry, MeteredStream,
-    RefillRequest, SendStatus, StreamConfig, StreamOpen, StreamRegistry,
+    handle_refill, resume_challenge, BatchChunkScheme, ChunkScheme, InMemoryStreamRegistry,
+    MeteredStream, RefillRequest, ReplayLedger, ResumeRefusal, SendStatus, StreamConfig,
+    StreamOpen, StreamRegistry, StreamReopen, WalletProof,
 };
 use crate::x402::server::BatchOutcome;
-use crate::x402::{Error, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER};
+use crate::x402::{
+    Error, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER, SIGN_IN_WITH_X_HEADER,
+};
 
 /// The open request, as the producer sees it.
 #[derive(Debug, Clone)]
@@ -49,6 +57,17 @@ pub struct StreamRequest {
     pub uri: Uri,
     /// Headers of the open request.
     pub headers: HeaderMap,
+}
+
+impl StreamRequest {
+    fn of(request: Request) -> Self {
+        let (parts, _body) = request.into_parts();
+        Self {
+            method: parts.method,
+            uri: parts.uri,
+            headers: parts.headers,
+        }
+    }
 }
 
 /// Sell a producer's output as a metered `batch-settlement` stream at
@@ -76,6 +95,9 @@ where
         scheme: Arc::new(BatchChunkScheme::new(batch, price)?),
         registry: Arc::new(InMemoryStreamRegistry::new()),
         open_offer: config.open_offer()?,
+        replay: config
+            .replay()
+            .map(|window| ReplayLedger::new(window, config.units_per_chunk())),
         config,
         producer: Arc::new(producer),
     });
@@ -91,6 +113,8 @@ struct StreamRoute<P> {
     registry: Arc<dyn StreamRegistry<BatchOutcome>>,
     config: StreamConfig,
     open_offer: StreamOffer,
+    /// Paid streams that can be taken up again, when the route allows it.
+    replay: Option<Arc<ReplayLedger>>,
     producer: Arc<P>,
 }
 
@@ -107,6 +131,9 @@ where
             .map(str::to_string);
         let resource = resource_url(&request);
         let Some(payment) = payment else {
+            if let (Some(ledger), Some(target)) = (&self.replay, resume_target(request.headers())) {
+                return self.resume(ledger, &target, request, resource).await;
+            }
             return self.challenge(resource.as_deref(), None).await;
         };
         // A refill is a paid POST naming an open stream, whatever method
@@ -168,6 +195,7 @@ where
             first_chunk,
             accepted,
             resource,
+            replay: self.replay.clone(),
         };
         let (mut stream, frames) = match MeteredStream::open(open).await {
             Ok(opened) => opened,
@@ -177,12 +205,7 @@ where
                     .into_response();
             }
         };
-        let (parts, _body) = request.into_parts();
-        let stream_request = StreamRequest {
-            method: parts.method,
-            uri: parts.uri,
-            headers: parts.headers,
-        };
+        let stream_request = StreamRequest::of(request);
         let producer = self.producer.clone();
         tokio::spawn(async move {
             match stream.prepare().await {
@@ -194,6 +217,64 @@ where
             }
         });
         sse_response(frames)
+    }
+
+    /// Answer a request to take up a paid stream again.
+    async fn resume(
+        &self,
+        ledger: &Arc<ReplayLedger>,
+        target: &str,
+        request: Request,
+        resource: Option<String>,
+    ) -> Response {
+        let headers = request.headers();
+        let proof = headers
+            .get(SIGN_IN_WITH_X_HEADER)
+            .and_then(|value| value.to_str().ok());
+        let (Some(url), Some(proof), true) = (&resource, proof, has_stream_opt_in(headers)) else {
+            return self.refuse_resume(resource.as_deref()).await;
+        };
+        let Ok(target) = ResumeTarget::parse(target) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let proof = match WalletProof::verify(proof, url) {
+            Ok(proof) => proof,
+            Err(error) => {
+                tracing::info!(%error, "stream resume proof rejected");
+                return self.refuse_resume(Some(url)).await;
+            }
+        };
+        let resumable = match ledger.resume(&target, url, proof) {
+            Ok(resumable) => resumable,
+            Err(ResumeRefusal::Unauthorized) => return self.refuse_resume(Some(url)).await,
+            Err(ResumeRefusal::Gone) => return no_store(StatusCode::GONE),
+            Err(ResumeRefusal::Conflict) => return no_store(StatusCode::CONFLICT),
+            Err(ResumeRefusal::OutOfRange) => {
+                return no_store(StatusCode::RANGE_NOT_SATISFIABLE);
+            }
+        };
+        let reopen = StreamReopen {
+            scheme: self.scheme.clone(),
+            registry: self.registry.clone(),
+            config: self.config.clone(),
+            resumable,
+            from: target.from,
+        };
+        match MeteredStream::resume(reopen).await {
+            Ok((stream, frames)) => {
+                tokio::spawn((self.producer)(StreamRequest::of(request), stream));
+                sse_response(frames)
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "metered stream could not resume");
+                no_store(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
+    }
+
+    async fn refuse_resume(&self, resource: Option<&str>) -> Response {
+        self.challenge(resource, Some(Rejection::Code(REPLAY_UNAUTHORIZED)))
+            .await
     }
 
     async fn challenge(
@@ -219,8 +300,24 @@ where
         if let Some(Rejection::Code(code)) = rejection {
             frame.error = Some(code.to_string());
         }
+        if self.replay.is_some() {
+            frame.extensions = resource.and_then(|url| self.resume_challenge(url));
+        }
         payment_required(&frame)
     }
+
+    fn resume_challenge(&self, resource: &str) -> Option<serde_json::Value> {
+        resume_challenge(resource, self.scheme.network())
+            .inspect_err(|error| tracing::warn!(%error, "no resume challenge on this 402"))
+            .ok()
+    }
+}
+
+/// The stream a request asks to resume, not parsed yet.
+fn resume_target(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(PAYMENT_STREAM_RESUME_HEADER)?;
+    // An unreadable value is still a resume, and fails to parse as one.
+    Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
 /// Why an open is answered with a challenge.
@@ -260,6 +357,10 @@ fn payment_required(frame: &PaymentRequiredFrame) -> Response {
 fn refill_response(outcome: RefillOutcome) -> Response {
     let status = StatusCode::from_u16(outcome.http_status())
         .expect("refill outcomes map to valid status codes");
+    no_store(status)
+}
+
+fn no_store(status: StatusCode) -> Response {
     let mut response = status.into_response();
     response
         .headers_mut()

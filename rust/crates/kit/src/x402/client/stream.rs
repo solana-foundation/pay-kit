@@ -14,6 +14,10 @@
 //! 5. a refill is one `POST` with an empty body to the original URL, with
 //!    redirects disabled, never retried;
 //! 6. `x402-stream-end` returns the summary.
+//!
+//! [`StreamClient::resume`] takes up a stream that was already paid for in
+//! part, proving the paying wallet with a `sign-in-with-x` signature. This is a
+//! proposal, not yet in the x402 specification.
 
 use std::time::Duration;
 
@@ -21,13 +25,21 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+use solana_keychain::SolanaSigner;
+use url::Url;
+
 use crate::core::sse::SseDecoder;
 use crate::x402::protocol::stream::{
     OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame, PinnedTerms, RefillOutcome,
-    StreamEnd, StreamFrame, StreamId, StreamOffer, MAX_REFILL_ATTEMPTS_PER_CHUNK,
-    PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION,
+    ResumeTarget, StreamEnd, StreamFrame, StreamId, StreamOffer, StreamResume,
+    MAX_REFILL_ATTEMPTS_PER_CHUNK, PAYMENT_STREAM_HEADER, PAYMENT_STREAM_RESUME_HEADER,
+    PAYMENT_STREAM_VERSION,
 };
-use crate::x402::{Error, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER, X402_VERSION_V2};
+use crate::x402::siwx::{create_siwx_header, SiwxExtension};
+use crate::x402::{
+    Error, PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER, SIGN_IN_WITH_X_HEADER,
+    X402_VERSION_V2,
+};
 
 pub use batch::BatchStreamPayer;
 
@@ -96,6 +108,14 @@ pub enum StreamError {
     /// The resource did not offer, or did not open, a metered stream.
     #[error("stream did not open: {0}")]
     Open(String),
+    /// The server no longer replays this stream (410): its window passed, or
+    /// it never knew the stream.
+    #[error("the paid stream can no longer be replayed")]
+    ReplayGone,
+    /// The stream to resume still has a connection (409). A connection that
+    /// just closed counts until the server notices.
+    #[error("the paid stream is still playing on another connection")]
+    ReplayBusy,
     /// The connection failed or ended without `stream-end`.
     #[error("stream transport failed: {0}")]
     Transport(String),
@@ -117,6 +137,8 @@ fn abort(reason: AbortReason, detail: impl Into<String>) -> StreamError {
 /// What a finished stream cost and delivered.
 #[derive(Debug, Clone, Default)]
 pub struct StreamSummary {
+    /// Where the stream was taken up, when it was resumed.
+    pub resumed: Option<StreamResume>,
     /// The server's terminal summary.
     pub end: Option<StreamEnd>,
     /// Payments sent, chunk 1 included.
@@ -229,11 +251,57 @@ impl StreamClient {
             url,
             payer,
             sink,
-            guard: RefillGuard::new(pinned, self.limits),
+            guard: GuardState::Ready(RefillGuard::new(pinned, self.limits)),
             summary: StreamSummary {
                 payments_sent: 1,
                 ..StreamSummary::default()
             },
+        };
+        session.consume(response).await?;
+        Ok(session.summary)
+    }
+
+    /// Take up a paid stream at `target`: the server sends the paid units past
+    /// it free, then offers the next chunk, which `payer` pays as before. The
+    /// limits count only what this call pays.
+    ///
+    /// `offer` is a current 402 for `url`: it carries the challenge `wallet`,
+    /// the wallet that paid, signs, and the terms every refill must keep.
+    pub async fn resume<P, W>(
+        &self,
+        url: &str,
+        offer: &PaymentRequiredFrame,
+        target: &ResumeTarget,
+        wallet: &dyn SolanaSigner,
+        payer: &mut P,
+        sink: &mut W,
+    ) -> Result<StreamSummary, StreamError>
+    where
+        P: StreamPayer,
+        W: AsyncWrite + Unpin,
+    {
+        let terms = open_entry(offer)?;
+        let pinned = PinnedTerms::of(terms)?;
+        let proof = prove_wallet(url, offer, &terms.network, wallet).await?;
+        let send = self
+            .http
+            .get(url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION)
+            .header(PAYMENT_STREAM_RESUME_HEADER, target.to_string())
+            .header(SIGN_IN_WITH_X_HEADER, proof)
+            .send();
+        let response = self.event_stream(send).await?;
+        let mut session = Session {
+            client: self,
+            url,
+            payer,
+            sink,
+            guard: GuardState::Resuming {
+                pinned,
+                target: target.clone(),
+            },
+            summary: StreamSummary::default(),
         };
         session.consume(response).await?;
         Ok(session.summary)
@@ -270,6 +338,15 @@ impl StreamClient {
             .header(PAYMENT_SIGNATURE_HEADER, payment)
             .header(PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION)
             .send();
+        self.event_stream(send).await
+    }
+
+    /// Wait for the headers of a paid or resumed open, and refuse anything
+    /// but a stream.
+    async fn event_stream(
+        &self,
+        send: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+    ) -> Result<reqwest::Response, StreamError> {
         let response = tokio::time::timeout(self.request_timeout, send)
             .await
             .map_err(|_| {
@@ -283,6 +360,12 @@ impl StreamClient {
             .is_some_and(|value| value.starts_with("text/event-stream"));
         if response.status() == reqwest::StatusCode::OK && is_event_stream {
             return Ok(response);
+        }
+        if response.status() == reqwest::StatusCode::GONE {
+            return Err(StreamError::ReplayGone);
+        }
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Err(StreamError::ReplayBusy);
         }
         let reason = decode_payment_required(response.headers())
             .ok()
@@ -317,16 +400,74 @@ impl StreamClient {
 /// Refuse an offer that opens no metered stream. That is detected from
 /// `extra.stream`, never the media type.
 fn require_metered(offer: &PaymentRequiredFrame) -> Result<(), StreamError> {
-    let is_metered = offer.accepts.iter().any(|requirements| {
-        matches!(
-            StreamOffer::from_extra(&requirements.extra),
-            Ok(Some(StreamOffer::Open(_)))
-        )
-    });
-    if is_metered {
-        return Ok(());
+    open_entry(offer).map(|_| ())
+}
+
+/// The first entry that opens a metered stream.
+fn open_entry(offer: &PaymentRequiredFrame) -> Result<&OfferedRequirements, StreamError> {
+    offer
+        .accepts
+        .iter()
+        .find(|requirements| {
+            matches!(
+                StreamOffer::from_extra(&requirements.extra),
+                Ok(Some(StreamOffer::Open(_)))
+            )
+        })
+        .ok_or_else(|| StreamError::Open("the 402 offers no metered stream".into()))
+}
+
+/// Sign the 402's `sign-in-with-x` challenge with the paying wallet.
+///
+/// The server chooses what is signed, so only the shape a resume needs is: a
+/// challenge for this very host, on the stream's own network, with nothing
+/// free-form in it. A server cannot have a sign-in to another site signed.
+async fn prove_wallet(
+    url: &str,
+    offer: &PaymentRequiredFrame,
+    network: &str,
+    wallet: &dyn SolanaSigner,
+) -> Result<String, StreamError> {
+    let extensions = offer
+        .extensions
+        .as_ref()
+        .unwrap_or(&serde_json::Value::Null);
+    let challenge = SiwxExtension::from_extensions_value(extensions)?
+        .ok_or_else(|| StreamError::Open("the 402 carries no sign-in challenge".into()))?;
+    let asked = Url::parse(url).map_err(|e| StreamError::Open(format!("{url}: {e}")))?;
+    let signed =
+        Url::parse(&challenge.uri).map_err(|e| StreamError::Open(format!("challenge uri: {e}")))?;
+    // Behind a proxy a server may misjudge its own scheme, never its host.
+    let is_same_host = asked.host_str() == Some(challenge.domain.as_str())
+        && asked.host_str() == signed.host_str()
+        && asked.port() == signed.port();
+    let is_plain = challenge.statement.is_none()
+        && challenge.resources.is_none()
+        && challenge.request_id.is_none()
+        && challenge.nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !challenge.uri.contains(char::is_whitespace);
+    if !is_same_host || !is_plain {
+        return Err(StreamError::Open(
+            "the sign-in challenge is not for this stream".into(),
+        ));
     }
-    Err(StreamError::Open("the 402 offers no metered stream".into()))
+    let chain = challenge
+        .supported_chains
+        .iter()
+        .find(|chain| chain.chain_id == network)
+        .ok_or_else(|| StreamError::Open("the sign-in challenge is for another network".into()))?;
+    Ok(create_siwx_header(&challenge, chain, wallet).await?)
+}
+
+/// The refill checks of a connection.
+enum GuardState {
+    /// The server has yet to say which chunk was paid last; nothing may be
+    /// offered, or delivered, before it does.
+    Resuming {
+        pinned: PinnedTerms,
+        target: ResumeTarget,
+    },
+    Ready(RefillGuard),
 }
 
 struct Session<'a, P, W> {
@@ -334,7 +475,7 @@ struct Session<'a, P, W> {
     url: &'a str,
     payer: &'a mut P,
     sink: &'a mut W,
-    guard: RefillGuard,
+    guard: GuardState,
     summary: StreamSummary,
 }
 
@@ -376,7 +517,11 @@ impl<P: StreamPayer, W: AsyncWrite + Unpin> Session<'_, P, W> {
             .any(|frame| matches!(frame, StreamFrame::StreamEnd(_)));
         for frame in frames {
             match frame {
-                StreamFrame::Application { data, .. } => self.write(&data).await?,
+                StreamFrame::Application { data, .. } => {
+                    self.ready_guard()?;
+                    self.write(&data).await?;
+                }
+                StreamFrame::Resume(resume) => self.resumed(resume)?,
                 StreamFrame::PaymentRequired(offer) if !ends_in_batch => self.refill(offer).await?,
                 StreamFrame::PaymentRequired(_) | StreamFrame::UnknownControl => {}
                 StreamFrame::PaymentResponse(receipt) => {
@@ -390,6 +535,33 @@ impl<P: StreamPayer, W: AsyncWrite + Unpin> Session<'_, P, W> {
             }
         }
         Ok(false)
+    }
+
+    fn ready_guard(&mut self) -> Result<&mut RefillGuard, StreamError> {
+        match &mut self.guard {
+            GuardState::Ready(guard) => Ok(guard),
+            GuardState::Resuming { .. } => Err(abort(
+                AbortReason::MalformedControl,
+                "a resumed stream did not say where it resumes",
+            )),
+        }
+    }
+
+    fn resumed(&mut self, resume: StreamResume) -> Result<(), StreamError> {
+        let GuardState::Resuming { pinned, target } = &self.guard else {
+            return Err(abort(AbortReason::MalformedControl, "resumed twice"));
+        };
+        if resume.replay.id != target.id || resume.from != target.from || resume.chunk == 0 {
+            return Err(abort(
+                AbortReason::MalformedControl,
+                "the server resumed another stream or position",
+            ));
+        }
+        let guard =
+            RefillGuard::resumed(pinned.clone(), self.client.limits, &target.id, resume.chunk);
+        self.guard = GuardState::Ready(guard);
+        self.summary.resumed = Some(resume);
+        Ok(())
     }
 
     async fn write(&mut self, data: &str) -> Result<(), StreamError> {
@@ -411,7 +583,7 @@ impl<P: StreamPayer, W: AsyncWrite + Unpin> Session<'_, P, W> {
     }
 
     async fn refill(&mut self, offer: PaymentRequiredFrame) -> Result<(), StreamError> {
-        let accepted = self.guard.accept(&offer)?;
+        let accepted = self.ready_guard()?.accept(&offer)?;
         if accepted.is_reoffer {
             self.payer.abandon(accepted.chunk);
         }
@@ -440,6 +612,8 @@ pub struct RefillGuard {
     stream_id: Option<StreamId>,
     offered_chunk: u64,
     attempts: u32,
+    /// Chunks paid on earlier connections, which the limits do not count.
+    chunks_before: u64,
 }
 
 impl RefillGuard {
@@ -451,6 +625,21 @@ impl RefillGuard {
             stream_id: None,
             offered_chunk: 1,
             attempts: 1,
+            chunks_before: 0,
+        }
+    }
+
+    /// A guard for stream `id`, resumed after `chunk` was paid.
+    pub fn resumed(pinned: PinnedTerms, limits: StreamLimits, id: &StreamId, chunk: u64) -> Self {
+        assert!(chunk >= 1, "only a paid stream is resumed");
+        Self {
+            pinned,
+            limits,
+            stream_id: Some(id.clone()),
+            offered_chunk: chunk,
+            // The paid chunk is never offered again.
+            attempts: MAX_REFILL_ATTEMPTS_PER_CHUNK,
+            chunks_before: chunk,
         }
     }
 
@@ -527,7 +716,8 @@ impl RefillGuard {
     }
 
     fn check_limits(&self, chunk: u64) -> Result<(), StreamError> {
-        if self.limits.max_chunks.is_some_and(|max| chunk > max) {
+        let bought = chunk - self.chunks_before;
+        if self.limits.max_chunks.is_some_and(|max| bought > max) {
             return Err(abort(
                 AbortReason::MaxChunks,
                 format!("chunk {chunk} is over the limit"),
@@ -539,7 +729,7 @@ impl RefillGuard {
                 .amount()
                 .parse()
                 .map_err(|_| abort(AbortReason::InvalidOffer, "amount is not atomic units"))?;
-            let total = amount.checked_mul(chunk);
+            let total = amount.checked_mul(bought);
             if total.is_none_or(|total| total > max_total) {
                 return Err(abort(
                     AbortReason::MaxTotal,
@@ -589,6 +779,7 @@ mod tests {
             resource: None,
             accepts: vec![requirements("1000", json!({"id": id, "chunk": chunk}))],
             error: None,
+            extensions: None,
         }
     }
 
@@ -684,6 +875,72 @@ mod tests {
         });
         assert!(budget.accept(&offer(ID, 2)).is_ok());
         assert_eq!(reason(budget.accept(&offer(ID, 3))), AbortReason::MaxTotal);
+    }
+
+    #[test]
+    fn a_resumed_guard_counts_only_new_chunks() {
+        let id = StreamId::parse(ID).unwrap();
+        let open = requirements("1000", json!({"chunk": 1, "unitsPerChunk": 2}));
+        let limits = StreamLimits {
+            max_chunks: Some(2),
+            max_total: Some(2_000),
+        };
+        let pinned = PinnedTerms::of(&open).unwrap();
+        let mut guard = RefillGuard::resumed(pinned, limits, &id, 5);
+        assert_eq!(
+            reason(guard.accept(&offer(ID, 5))),
+            AbortReason::TooManyAttempts,
+            "a paid chunk is not sold twice"
+        );
+        let other = "ms_00000000000000000000000000000000";
+        assert_eq!(
+            reason(guard.accept(&offer(other, 6))),
+            AbortReason::InvalidOffer
+        );
+        assert!(guard.accept(&offer(ID, 6)).is_ok());
+        assert!(guard.accept(&offer(ID, 7)).is_ok());
+        assert_eq!(reason(guard.accept(&offer(ID, 8))), AbortReason::MaxChunks);
+    }
+
+    /// A server picks the text a wallet signs, so it must not get a sign-in to
+    /// another site, or a statement of its own, out of a resume.
+    #[tokio::test]
+    async fn only_a_plain_challenge_for_the_streams_host_is_signed() {
+        const URL: &str = "http://127.0.0.1:4570/song";
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let wallet = solana_keychain::MemorySigner::from_bytes(&key.to_keypair_bytes()).unwrap();
+        let challenge = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut info = json!({
+                "domain": "127.0.0.1", "uri": "https://127.0.0.1:4570/song", "version": "1",
+                "nonce": "abc123", "issuedAt": "2026-01-01T00:00:00Z",
+            });
+            edit(&mut info);
+            let mut frame = offer(ID, 2);
+            frame.extensions = Some(json!({"sign-in-with-x": {
+                "info": info,
+                "supportedChains": [{"chainId": "solana:devnet", "type": "ed25519"}],
+            }}));
+            frame
+        };
+        let prove = |frame: PaymentRequiredFrame| {
+            let wallet = &wallet;
+            async move { prove_wallet(URL, &frame, "solana:devnet", wallet).await }
+        };
+        assert!(prove(challenge(&|_| {})).await.is_ok(), "positive control");
+        for (field, value) in [
+            ("domain", "bank.example"),
+            ("uri", "https://bank.example/login"),
+            ("uri", "https://127.0.0.1:9999/song"),
+            ("statement", "I agree to everything"),
+            ("nonce", "a\nIssued At: never"),
+        ] {
+            let frame = challenge(&|info| info[field] = json!(value));
+            assert!(prove(frame).await.is_err(), "{field}: {value}");
+        }
+        let frame = challenge(&|_| {});
+        let elsewhere = prove_wallet(URL, &frame, "solana:mainnet", &wallet).await;
+        assert!(elsewhere.is_err(), "another network");
+        assert!(prove(offer(ID, 2)).await.is_err(), "no challenge");
     }
 
     struct FixedPayer;

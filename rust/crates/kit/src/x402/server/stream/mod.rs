@@ -12,6 +12,8 @@
 //!   chunk boundary until the refill is granted, and writes the SSE frames.
 //! - [`handle_refill`] validates and processes one refill request in the
 //!   spec's order, without ever invoking the application.
+//! - [`ReplayLedger`] lets the paying wallet have paid units again, free, and
+//!   carry on from there (a proposal, not yet in the x402 specification).
 //!
 //! Only the `authorization` payment flow is implemented: verify a chunk on
 //! refill, deliver it, settle when it closes. `upfront` and `escrow` schemes
@@ -21,20 +23,27 @@ mod batch;
 mod controller;
 mod refill;
 mod registry;
+mod replay;
 mod scheme;
 
 pub use batch::BatchChunkScheme;
-pub use controller::{MeteredStream, SendStatus, StreamOpen};
+pub use controller::{MeteredStream, SendStatus, StreamOpen, StreamReopen};
 pub use refill::{handle_refill, RefillRequest};
 pub use registry::{
     ClaimResult, InMemoryStreamRegistry, Registration, RegistryState, Resolution, Snapshot,
     StreamRegistry, MAX_OPEN_STREAMS,
 };
+pub use replay::{
+    resume_challenge, Purchase, ReplayLease, ReplayLedger, Resumable, ResumeRefusal, WalletProof,
+    REPLAYABLE_STREAMS_MAX,
+};
 pub use scheme::{ChunkRejection, ChunkScheme, ChunkSettlement, PaymentInspection, VerifiedChunk};
 
 use std::time::Duration;
 
-use crate::x402::protocol::stream::{OpenStreamOffer, StreamOffer, UNITS_PER_CHUNK_MAX};
+use crate::x402::protocol::stream::{
+    OpenStreamOffer, ReplayWindow, StreamOffer, UNITS_PER_CHUNK_MAX,
+};
 use crate::x402::Error;
 
 /// Seconds a paused stream waits for a refill by default (the TypeScript
@@ -64,6 +73,7 @@ pub struct StreamConfig {
     refill_timeout: Duration,
     keepalive_interval: Duration,
     max_paused_per_payer: u32,
+    replay: Option<ReplayWindow>,
 }
 
 impl StreamConfig {
@@ -89,6 +99,7 @@ impl StreamConfig {
             refill_timeout: DEFAULT_REFILL_TIMEOUT,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             max_paused_per_payer: DEFAULT_MAX_PAUSED_PER_PAYER,
+            replay: None,
         };
         config.open_offer()?;
         Ok(config)
@@ -112,14 +123,31 @@ impl StreamConfig {
         Ok(self)
     }
 
+    /// Let the paying wallet have paid units again for `window` after the
+    /// connection that bought them ends.
+    ///
+    /// The producer must then start at [`MeteredStream::first_unit`], and send
+    /// the same bytes for the same unit every time: for output that is made up
+    /// as it goes, that means keeping it.
+    pub fn with_replay(mut self, window: ReplayWindow) -> Self {
+        self.replay = Some(window);
+        self
+    }
+
+    /// The replay window, when replay is on.
+    pub fn replay(&self) -> Option<ReplayWindow> {
+        self.replay
+    }
+
     /// The `extra.stream` advertised on the open offer.
     pub fn open_offer(&self) -> Result<StreamOffer, Error> {
-        Ok(StreamOffer::Open(OpenStreamOffer::new(
+        let offer = OpenStreamOffer::new(
             self.unit.clone(),
             Some(self.units_per_chunk),
             self.max_chunks,
             self.refill_at,
-        )?))
+        )?;
+        Ok(StreamOffer::Open(offer.with_replay(self.replay)))
     }
 
     /// Units per chunk.

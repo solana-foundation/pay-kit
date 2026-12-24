@@ -33,6 +33,20 @@ pub const EVENT_PAYMENT_RESPONSE: &str = "x402-payment-response";
 /// SSE event name of the `stream-end` control message.
 pub const EVENT_STREAM_END: &str = "x402-stream-end";
 
+/// SSE event name of the `stream-resume` control message (replay proposal).
+pub const EVENT_STREAM_RESUME: &str = "x402-stream-resume";
+
+/// Request header naming the stream to resume and the unit to resume from
+/// (replay proposal), as [`ResumeTarget`] formats it.
+pub const PAYMENT_STREAM_RESUME_HEADER: &str = "PAYMENT-STREAM-RESUME";
+
+/// `PaymentRequired.error` for a resume without a valid wallet proof.
+pub const REPLAY_UNAUTHORIZED: &str = "replay_unauthorized";
+
+/// Longest replay window either side accepts: a year. Past it a window is a
+/// typo, and the bound keeps `now + window` far from overflow.
+pub const REPLAY_WINDOW_SECONDS_MAX: u64 = 366 * 24 * 60 * 60;
+
 /// SSE event name application frames default to.
 pub const EVENT_APPLICATION_DEFAULT: &str = "message";
 
@@ -144,6 +158,51 @@ pub struct OpenStreamOffer {
     units_per_chunk: Option<u64>,
     max_chunks: Option<u64>,
     refill_at: Option<u64>,
+    replay: Option<ReplayWindow>,
+}
+
+/// `extra.stream.replay`: for at least how long the server sends paid units
+/// again, free, to the wallet that paid for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ReplayWindowWire", into = "ReplayWindowWire")]
+pub struct ReplayWindow {
+    seconds: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayWindowWire {
+    window_seconds: u64,
+}
+
+impl ReplayWindow {
+    /// A window of `1..=REPLAY_WINDOW_SECONDS_MAX` seconds.
+    pub fn new(seconds: u64) -> Result<Self, Error> {
+        if !(1..=REPLAY_WINDOW_SECONDS_MAX).contains(&seconds) {
+            return Err(stream_err("extra.stream.replay.windowSeconds out of range"));
+        }
+        Ok(Self { seconds })
+    }
+
+    /// The window's length.
+    pub fn seconds(self) -> u64 {
+        self.seconds
+    }
+}
+
+impl TryFrom<ReplayWindowWire> for ReplayWindow {
+    type Error = Error;
+    fn try_from(wire: ReplayWindowWire) -> Result<Self, Error> {
+        Self::new(wire.window_seconds)
+    }
+}
+
+impl From<ReplayWindow> for ReplayWindowWire {
+    fn from(window: ReplayWindow) -> Self {
+        Self {
+            window_seconds: window.seconds,
+        }
+    }
 }
 
 impl OpenStreamOffer {
@@ -175,7 +234,19 @@ impl OpenStreamOffer {
             units_per_chunk,
             max_chunks,
             refill_at,
+            replay: None,
         })
+    }
+
+    /// Advertise that paid units can be replayed.
+    pub fn with_replay(mut self, replay: Option<ReplayWindow>) -> Self {
+        self.replay = replay;
+        self
+    }
+
+    /// The replay window, when the server offers one.
+    pub fn replay(&self) -> Option<ReplayWindow> {
+        self.replay
     }
 
     /// Advisory unit name (`"second"`, `"token"`, ...).
@@ -295,6 +366,8 @@ struct StreamExtraWire {
     max_chunks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refill_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay: Option<ReplayWindow>,
 }
 
 impl TryFrom<StreamExtraWire> for StreamOffer {
@@ -310,7 +383,8 @@ impl TryFrom<StreamExtraWire> for StreamOffer {
                 wire.units_per_chunk,
                 wire.max_chunks,
                 wire.refill_at,
-            )?;
+            )?
+            .with_replay(wire.replay);
             return Ok(Self::Open(open));
         };
         // A refill carries only `id` and `chunk`: metering metadata is fixed at
@@ -318,7 +392,8 @@ impl TryFrom<StreamExtraWire> for StreamOffer {
         let has_metadata = wire.unit.is_some()
             || wire.units_per_chunk.is_some()
             || wire.max_chunks.is_some()
-            || wire.refill_at.is_some();
+            || wire.refill_at.is_some()
+            || wire.replay.is_some();
         if has_metadata {
             return Err(stream_err(
                 "a refill extra.stream carries only id and chunk",
@@ -341,6 +416,7 @@ impl From<StreamOffer> for StreamExtraWire {
                 units_per_chunk: open.units_per_chunk,
                 max_chunks: open.max_chunks,
                 refill_at: open.refill_at,
+                replay: open.replay,
             },
             StreamOffer::Refill(target) => Self {
                 id: Some(target.id.0),
@@ -349,6 +425,7 @@ impl From<StreamOffer> for StreamExtraWire {
                 units_per_chunk: None,
                 max_chunks: None,
                 refill_at: None,
+                replay: None,
             },
         }
     }
@@ -467,6 +544,10 @@ pub struct PaymentRequiredFrame {
     /// Why a previous attempt was rejected, on a re-offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Protocol extensions, such as the `sign-in-with-x` challenge a resume
+    /// answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Value>,
 }
 
 /// Payload of `payment-response`: the receipt for one chunk.
@@ -479,6 +560,67 @@ pub struct PaymentResponseFrame {
     pub units_charged: u64,
     /// The scheme's `SettlementResponse`, carrying at least `success`.
     pub settlement_response: Value,
+    /// What the payer can have replayed from now on (replay proposal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayGrant>,
+}
+
+/// The replay a receipt grants: the units paid for so far on a stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayGrant {
+    /// The stream to resume.
+    pub id: StreamId,
+    /// Units paid for, from the first.
+    pub units: u64,
+    /// Unix seconds until which the server replays them, at least.
+    pub expires_at: u64,
+}
+
+/// Payload of `stream-resume`, the first message of a resumed stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamResume {
+    /// The last chunk paid for; the next offer is for the one after it.
+    pub chunk: u64,
+    /// Units delivered before this connection's first one.
+    pub from: u64,
+    /// The replay granted by the payments so far.
+    pub replay: ReplayGrant,
+}
+
+/// Where a client wants a stream resumed: `<id>;from=<units>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeTarget {
+    /// The stream.
+    pub id: StreamId,
+    /// Units to skip; 0 replays from the start.
+    pub from: u64,
+}
+
+impl ResumeTarget {
+    /// Parse a [`PAYMENT_STREAM_RESUME_HEADER`] value.
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        let (id, from) = value
+            .split_once(";from=")
+            .ok_or_else(|| stream_err("a resume names <id>;from=<units>"))?;
+        // `parse` alone would take a leading `+`.
+        if !is_atomic_amount(from) {
+            return Err(stream_err("resume position is not a number"));
+        }
+        Ok(Self {
+            id: StreamId::parse(id)?,
+            from: from
+                .parse()
+                .map_err(|_| stream_err("resume position out of range"))?,
+        })
+    }
+}
+
+impl fmt::Display for ResumeTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{};from={}", self.id, self.from)
+    }
 }
 
 impl PaymentResponseFrame {
@@ -545,6 +687,8 @@ pub enum StreamFrame {
     PaymentResponse(PaymentResponseFrame),
     /// Terminal summary.
     StreamEnd(StreamEnd),
+    /// Start of a resumed stream.
+    Resume(StreamResume),
     /// A future `x402-*` control message; clients ignore it.
     UnknownControl,
 }
@@ -570,6 +714,7 @@ impl StreamFrame {
                 }
                 Ok(Self::PaymentResponse(frame))
             }
+            EVENT_STREAM_RESUME => Ok(Self::Resume(parse_control(event, data)?)),
             EVENT_STREAM_END => {
                 let end: StreamEnd = parse_control(event, data)?;
                 if !is_atomic_amount(&end.total_charged) {
@@ -691,6 +836,43 @@ mod tests {
         assert_eq!(parsed.chunk(), 2);
         assert!(matches!(parsed, StreamOffer::Refill(_)));
         assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+    }
+
+    #[test]
+    fn a_replay_window_round_trips_and_is_bounded() {
+        let wire = json!({"chunk": 1, "unitsPerChunk": 2, "replay": {"windowSeconds": 300}});
+        let parsed = offer(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        for (seconds, ok) in [
+            (0, false),
+            (1, true),
+            (REPLAY_WINDOW_SECONDS_MAX, true),
+            (REPLAY_WINDOW_SECONDS_MAX + 1, false),
+        ] {
+            let wire = json!({"chunk": 1, "replay": {"windowSeconds": seconds}});
+            assert_eq!(offer(wire).is_ok(), ok, "{seconds}");
+        }
+        let id = "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f";
+        let refill = json!({"id": id, "chunk": 2, "replay": {"windowSeconds": 300}});
+        assert!(offer(refill).is_err(), "a refill carries no metadata");
+    }
+
+    #[test]
+    fn a_resume_target_round_trips_and_refuses_anything_else() {
+        let value = "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f;from=34";
+        let target = ResumeTarget::parse(value).unwrap();
+        assert_eq!((target.from, target.to_string().as_str()), (34, value));
+        let id = "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f";
+        for bad in [
+            id.to_string(),
+            format!("{id};from="),
+            format!("{id};from=+1"),
+            format!("{id};from=-1"),
+            format!("{id};from=18446744073709551616"),
+            "short;from=1".to_string(),
+        ] {
+            assert!(ResumeTarget::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

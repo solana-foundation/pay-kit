@@ -87,6 +87,20 @@ impl BatchStreamPayer {
         }
     }
 
+    /// Pay on from a channel an earlier stream opened; its terms are resolved
+    /// from the first offer.
+    pub fn resume(
+        signer: Arc<dyn TransactionSigner>,
+        rpc: Arc<RpcClient>,
+        channel: BatchChannel,
+        deposit_amount: u64,
+    ) -> Self {
+        Self {
+            channel: Some(channel),
+            ..Self::new(signer, rpc, deposit_amount)
+        }
+    }
+
     /// The channel, once chunk 1 was paid.
     pub fn channel(&self) -> Option<&BatchChannel> {
         self.channel.as_ref()

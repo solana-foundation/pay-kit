@@ -15,14 +15,15 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::registry::{Registration, Resolution, StreamRegistry};
+use super::replay::{Purchase, ReplayLease, ReplayLedger, Resumable};
 use super::scheme::{ChunkScheme, ChunkSettlement, VerifiedChunk};
 use super::StreamConfig;
 use crate::core::sse::{encode_event, SSE_KEEPALIVE_FRAME};
 use crate::x402::protocol::stream::{
     EndReason, OfferedRequirements, PaymentFlow, PaymentResponseFrame, PinnedTerms, RefillTarget,
-    StreamEnd, StreamId, StreamOffer, CONTROL_EVENT_PREFIX, EVENT_APPLICATION_DEFAULT,
-    EVENT_PAYMENT_REQUIRED, EVENT_PAYMENT_RESPONSE, EVENT_STREAM_END,
-    MAX_REFILL_ATTEMPTS_PER_CHUNK,
+    StreamEnd, StreamId, StreamOffer, StreamResume, CONTROL_EVENT_PREFIX,
+    EVENT_APPLICATION_DEFAULT, EVENT_PAYMENT_REQUIRED, EVENT_PAYMENT_RESPONSE, EVENT_STREAM_END,
+    EVENT_STREAM_RESUME, MAX_REFILL_ATTEMPTS_PER_CHUNK,
 };
 use crate::x402::Error;
 
@@ -50,6 +51,22 @@ pub struct StreamOpen<S: ChunkScheme> {
     pub accepted: OfferedRequirements,
     /// Resource URL echoed in refill offers.
     pub resource: Option<String>,
+    /// Where paid chunks are recorded, when the route replays them.
+    pub replay: Option<Arc<ReplayLedger>>,
+}
+
+/// Everything needed to take a paid stream up again.
+pub struct StreamReopen<S: ChunkScheme> {
+    /// The route's scheme.
+    pub scheme: Arc<S>,
+    /// Shared with the refill path.
+    pub registry: Arc<dyn StreamRegistry<S::Grant>>,
+    /// The route's metering.
+    pub config: StreamConfig,
+    /// The stream, as the replay ledger released it.
+    pub resumable: Resumable,
+    /// Units the client already has.
+    pub from: u64,
 }
 
 /// Whether a send was delivered.
@@ -70,6 +87,8 @@ pub enum SendStatus {
 pub struct MeteredStream<S: ChunkScheme> {
     id: StreamId,
     payer: String,
+    first_unit: u64,
+    units_paid: u64,
     core: Option<Core<S>>,
 }
 
@@ -89,8 +108,15 @@ impl<S: ChunkScheme> MeteredStream<S> {
             payer: payer.clone(),
             pinned: PinnedTerms::of(&open.accepted)?,
             resource: open.resource.clone(),
+            chunk: 1,
         };
         open.registry.register(registration).await?;
+        let purchase = Purchase {
+            payer: payer.clone(),
+            accepted: open.accepted.clone(),
+            resource: open.resource.clone(),
+        };
+        let replay = open.replay.and_then(|ledger| ledger.begin(&id, purchase));
         let (sink, frames) = mpsc::channel(SINK_CAPACITY_FRAMES);
         let core = Core {
             chunk_deadline: chunk_deadline(open.accepted.max_timeout_seconds),
@@ -102,6 +128,8 @@ impl<S: ChunkScheme> MeteredStream<S> {
             sink,
             chunk: 1,
             units_in_chunk: 0,
+            units_to_replay: 0,
+            replay,
             payment: ChunkPayment::Reserved(open.first_chunk.grant),
             chunk_opened_at: Instant::now(),
             pending: None,
@@ -111,10 +139,88 @@ impl<S: ChunkScheme> MeteredStream<S> {
             Self {
                 id,
                 payer,
+                first_unit: 0,
+                units_paid: 0,
                 core: Some(core),
             },
             frames,
         ))
+    }
+
+    /// Take a paid stream up again: the units from `from` to the last paid one
+    /// are free, then chunks are sold as before, under the same id and terms.
+    /// The producer starts at [`Self::first_unit`]; there is nothing to
+    /// [`prepare`](Self::prepare).
+    pub async fn resume(reopen: StreamReopen<S>) -> Result<(Self, mpsc::Receiver<String>), Error> {
+        let Resumable {
+            purchase,
+            chunk,
+            lease,
+        } = reopen.resumable;
+        let grant = lease.current();
+        let units_to_replay = grant
+            .units
+            .checked_sub(reopen.from)
+            .ok_or_else(|| Error::Other("resume position is past the paid units".into()))?;
+        let id = grant.id.clone();
+        let registration = Registration {
+            id: id.clone(),
+            payer: purchase.payer.clone(),
+            pinned: PinnedTerms::of(&purchase.accepted)?,
+            resource: purchase.resource.clone(),
+            chunk,
+        };
+        reopen.registry.register(registration).await?;
+        let (sink, frames) = mpsc::channel(SINK_CAPACITY_FRAMES);
+        let units_paid = grant.units;
+        let resume = StreamResume {
+            chunk,
+            from: reopen.from,
+            replay: grant,
+        };
+        let core = Core {
+            chunk_deadline: chunk_deadline(purchase.accepted.max_timeout_seconds),
+            id: id.clone(),
+            scheme: reopen.scheme,
+            registry: reopen.registry,
+            // The last paid chunk is behind this connection: the first unit
+            // past the replay belongs to the next one.
+            units_in_chunk: reopen.config.units_per_chunk(),
+            config: reopen.config,
+            resource: purchase.resource,
+            sink,
+            chunk,
+            units_to_replay,
+            replay: Some(lease),
+            payment: ChunkPayment::Settled,
+            chunk_opened_at: Instant::now(),
+            pending: None,
+            ledger: Ledger::default(),
+        };
+        // The receiver is held right here and the channel is empty.
+        core.write_control(EVENT_STREAM_RESUME, &resume)
+            .await
+            .map_err(|reason| Error::Other(format!("stream not resumed: {reason:?}")))?;
+        let stream = Self {
+            id,
+            payer: purchase.payer,
+            first_unit: reopen.from,
+            units_paid,
+            core: Some(core),
+        };
+        Ok((stream, frames))
+    }
+
+    /// Units the client already has: where the producer starts. 0 on a stream
+    /// that was not resumed.
+    pub fn first_unit(&self) -> u64 {
+        self.first_unit
+    }
+
+    /// Units already paid for when this connection opened, counted from the
+    /// stream's first: those before it are sent free.
+    pub fn units_paid(&self) -> u64 {
+        self.units_paid
     }
 
     /// The stream's id.
@@ -260,6 +366,10 @@ struct Core<S: ChunkScheme> {
     chunk_deadline: Duration,
     chunk: u64,
     units_in_chunk: u64,
+    /// Paid units still to be sent again, free, before anything is sold.
+    units_to_replay: u64,
+    /// Records paid chunks. Released only once the registry entry is closed.
+    replay: Option<ReplayLease>,
     payment: ChunkPayment<S::Grant>,
     chunk_opened_at: Instant,
     pending: Option<PendingRefill<S::Grant>>,
@@ -301,6 +411,7 @@ impl<S: ChunkScheme> Core<S> {
                 chunk: self.chunk,
                 units_charged: 0,
                 settlement_response: response,
+                replay: None,
             };
             self.write_control(EVENT_PAYMENT_RESPONSE, &frame).await?;
             return Err(EndReason::PaymentUnresolved);
@@ -315,7 +426,12 @@ impl<S: ChunkScheme> Core<S> {
     /// crosses first. `Err` carries the reason the stream must end.
     async fn deliver(&mut self, frame: String, units: u64) -> Result<(), EndReason> {
         let units_per_chunk = self.config.units_per_chunk();
-        let mut remaining = units;
+        let replayed = units.min(self.units_to_replay);
+        let mut remaining = units - replayed;
+        if replayed > 0 && remaining == 0 {
+            return self.deliver_replayed(frame, units).await;
+        }
+        self.units_to_replay -= replayed;
         // Each pass either finishes or completes one chunk, so a send spans at
         // most this many boundaries (plus one chunk closed at its deadline).
         let passes_max = units / units_per_chunk + 3;
@@ -335,6 +451,26 @@ impl<S: ChunkScheme> Core<S> {
             self.advance().await?;
         }
         unreachable!("a send of {units} units crossed more than {passes_max} boundaries")
+    }
+
+    /// Send units that were paid for on an earlier connection.
+    async fn deliver_replayed(&mut self, frame: String, units: u64) -> Result<(), EndReason> {
+        self.check_client()?;
+        self.drain_resolutions().await?;
+        self.write(frame).await?;
+        self.units_to_replay -= units;
+        self.ledger.units_delivered = self.ledger.units_delivered.saturating_add(units);
+        // The end of the last paid chunk is replayed: offer the next one as
+        // early as the first time round.
+        let units_per_chunk = self.config.units_per_chunk();
+        let is_due = self
+            .config
+            .refill_at
+            .is_some_and(|refill_at| self.units_to_replay <= units_per_chunk - refill_at);
+        if is_due {
+            self.maybe_prefetch().await?;
+        }
+        Ok(())
     }
 
     fn check_client(&self) -> Result<(), EndReason> {
@@ -409,10 +545,12 @@ impl<S: ChunkScheme> Core<S> {
             unreachable!("settle_current on a chunk that is already settled");
         };
         let units_per_chunk = self.config.units_per_chunk();
+        let mut replay = None;
         let (receipt, units_charged, result) = match self.scheme.settle(grant).await {
             ChunkSettlement::Settled { response, charged } => {
                 self.ledger.chunks_purchased += 1;
                 self.ledger.total_charged = self.ledger.total_charged.saturating_add(charged);
+                replay = self.replay.as_mut().map(ReplayLease::record_chunk);
                 (response, units_per_chunk, Ok(()))
             }
             ChunkSettlement::Failed { response } => (response, 0, Err(EndReason::PaymentFailed)),
@@ -424,6 +562,7 @@ impl<S: ChunkScheme> Core<S> {
             chunk: self.chunk,
             units_charged,
             settlement_response: receipt,
+            replay,
         };
         self.write_control(EVENT_PAYMENT_RESPONSE, &frame).await?;
         result
@@ -497,6 +636,7 @@ impl<S: ChunkScheme> Core<S> {
                     chunk: pending.chunk,
                     units_charged: 0,
                     settlement_response: receipt,
+                    replay: None,
                 };
                 control_frame(EVENT_PAYMENT_RESPONSE, &frame).ok()
             }
@@ -577,6 +717,8 @@ impl<S: ChunkScheme> Core<S> {
         self.cancel_pending().await;
         // An expired or failed refill already closed it; closing twice is a no-op.
         let _prior = self.registry.close(&self.id).await;
+        // Before the client hears of the end, so it can resume right away.
+        drop(self.replay.take());
         let summary = StreamEnd {
             chunks_purchased: self.ledger.chunks_purchased,
             units_delivered: self.ledger.units_delivered,

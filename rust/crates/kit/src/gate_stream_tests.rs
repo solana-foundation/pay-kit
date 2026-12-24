@@ -19,9 +19,12 @@ use crate::x402::batch_settlement::{
 };
 use crate::x402::client::batch_settlement::{resolve_terms_with_token_program, BatchChannel};
 use crate::x402::client::stream::{
-    BatchStreamPayer, DataEncoding, StreamClient, StreamError, StreamLimits,
+    BatchStreamPayer, DataEncoding, StreamClient, StreamError, StreamLimits, StreamPayer,
+    StreamSummary,
 };
-use crate::x402::protocol::stream::{EndReason, PaymentFlow, StreamFrame};
+use crate::x402::protocol::stream::{
+    EndReason, PaymentFlow, PaymentResponseFrame, ReplayGrant, ReplayWindow, StreamFrame,
+};
 use crate::x402::server::stream::SendStatus;
 
 const PRICE: &str = "0.001";
@@ -97,7 +100,7 @@ fn stream_payer(fixture: &Fixture) -> BatchStreamPayer {
 /// Serve `units` one-unit frames of `unit-<n>` bytes.
 fn song_route(fixture: &Fixture, units: u64, config: StreamConfig) -> Router {
     let producer = move |_request: StreamRequest, mut stream: MeteredStream<BatchChunkScheme>| async move {
-        for unit in 0..units {
+        for unit in stream.first_unit()..units {
             let bytes = format!("unit-{unit};");
             if let SendStatus::Ended(_) = stream.send_bytes(bytes.as_bytes(), 1).await.unwrap() {
                 return;
@@ -383,4 +386,222 @@ async fn the_open_response_is_an_unbuffered_event_stream() {
         events.iter().all(|event| event.id.is_none()),
         "no id: on any frame"
     );
+}
+
+/// Pays like the payer it wraps, and keeps the last replay a receipt granted.
+struct Recorder {
+    inner: BatchStreamPayer,
+    grant: Option<ReplayGrant>,
+}
+
+#[async_trait::async_trait]
+impl StreamPayer for Recorder {
+    async fn pay_open(
+        &mut self,
+        offer: &PaymentRequiredFrame,
+    ) -> Result<(String, crate::x402::protocol::stream::OfferedRequirements), Error> {
+        self.inner.pay_open(offer).await
+    }
+
+    async fn pay_refill(
+        &mut self,
+        chunk: u64,
+        offer: &PaymentRequiredFrame,
+    ) -> Result<String, Error> {
+        self.inner.pay_refill(chunk, offer).await
+    }
+
+    fn apply_receipt(&mut self, receipt: &PaymentResponseFrame) -> Result<(), Error> {
+        self.grant = receipt.replay.clone();
+        self.inner.apply_receipt(receipt)
+    }
+
+    fn abandon(&mut self, chunk: u64) {
+        self.inner.abandon(chunk);
+    }
+}
+
+fn limits(max_chunks: Option<u64>) -> StreamLimits {
+    StreamLimits {
+        max_chunks,
+        max_total: None,
+    }
+}
+
+fn units(range: std::ops::Range<u64>) -> String {
+    range.map(|unit| format!("unit-{unit};")).collect()
+}
+
+fn replayable(max_chunks: Option<u64>) -> StreamConfig {
+    StreamConfig::new(Some("second".into()), 2, max_chunks, Some(1))
+        .unwrap()
+        .with_replay(ReplayWindow::new(300).unwrap())
+}
+
+/// Buy two chunks of the song at `url`, then leave.
+async fn buy_two_chunks(url: &str, fixture: &Fixture) -> Recorder {
+    let mut payer = Recorder {
+        inner: stream_payer(fixture),
+        grant: None,
+    };
+    let client = StreamClient::new(limits(Some(2)), DataEncoding::Base64).unwrap();
+    let left = client.run(url, &mut payer, &mut Vec::new()).await;
+    assert!(matches!(left, Err(StreamError::Aborted { .. })));
+    assert_eq!(payer.grant.as_ref().unwrap().units, 4);
+    payer
+}
+
+/// Resume at `from`, once the server noticed the first connection is gone.
+async fn resume(
+    url: &str,
+    grant: &ReplayGrant,
+    from: u64,
+    max_chunks: Option<u64>,
+    payer: &mut BatchStreamPayer,
+) -> (Result<StreamSummary, StreamError>, String) {
+    const ATTEMPTS_MAX: u32 = 50;
+    let target = ResumeTarget {
+        id: grant.id.clone(),
+        from,
+    };
+    let client = StreamClient::new(limits(max_chunks), DataEncoding::Base64).unwrap();
+    let wallet = payer_signer();
+    for _ in 0..ATTEMPTS_MAX {
+        let offer =
+            serde_json::from_value(decode_challenge(&reqwest::get(url).await.unwrap())).unwrap();
+        let mut sink = Vec::new();
+        let result = client
+            .resume(url, &offer, &target, wallet.as_ref(), payer, &mut sink)
+            .await;
+        match result {
+            Err(StreamError::ReplayBusy) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return (result, String::from_utf8(sink).unwrap()),
+        }
+    }
+    panic!("the first connection never closed");
+}
+
+async fn charged(fixture: &Fixture) -> u64 {
+    let batch = fixture.pay.x402_batch().unwrap();
+    let state = batch.store().get_channel(&fixture.channel_id).await;
+    state.unwrap().unwrap().cumulative
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paid_stream_resumes_free_then_sells_the_rest() {
+    let fixture = fixture().await;
+    let url = serve(song_route(&fixture, 8, replayable(Some(4)))).await;
+    let mut first = buy_two_chunks(&url, &fixture).await;
+    let grant = first.grant.clone().unwrap();
+    assert_eq!(charged(&fixture).await, 2 * PRICE_ATOMIC);
+
+    let (result, heard) = resume(&url, &grant, 0, None, &mut first.inner).await;
+    let summary = result.unwrap();
+
+    assert_eq!(heard, units(0..8), "the whole song, from the start");
+    assert_eq!(summary.resumed.unwrap().chunk, 2);
+    let end = summary.end.unwrap();
+    assert_eq!(end.reason, EndReason::Complete);
+    assert_eq!((end.chunks_purchased, end.units_delivered), (2, 8));
+    assert_eq!(end.total_charged, (2 * PRICE_ATOMIC).to_string());
+    assert_eq!(charged(&fixture).await, 4 * PRICE_ATOMIC);
+
+    // All of it is paid now: hearing the end again costs nothing.
+    let (result, heard) = resume(&url, &grant, 6, Some(1), &mut first.inner).await;
+    assert_eq!(heard, units(6..8));
+    assert_eq!(result.unwrap().payments_sent, 0);
+    assert_eq!(charged(&fixture).await, 4 * PRICE_ATOMIC);
+}
+
+/// A client that kept an old watermark (it quit before the last receipt) is
+/// corrected by the server's re-offer and pays the right voucher.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_payer_with_a_stale_watermark_is_corrected() {
+    let fixture = fixture().await;
+    let url = serve(song_route(&fixture, 6, replayable(Some(3)))).await;
+    let grant = buy_two_chunks(&url, &fixture).await.grant.unwrap();
+    let mut stale = stream_payer(&fixture);
+
+    let (result, heard) = resume(&url, &grant, 4, None, &mut stale).await;
+
+    assert_eq!(result.unwrap().end.unwrap().chunks_purchased, 1);
+    assert_eq!(heard, units(4..6));
+    assert_eq!(charged(&fixture).await, 3 * PRICE_ATOMIC);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_paying_wallet_can_resume() {
+    let fixture = fixture().await;
+    let url = serve(song_route(&fixture, 6, replayable(None))).await;
+    let mut payer = buy_two_chunks(&url, &fixture).await;
+    let grant = payer.grant.clone().unwrap();
+    let offer: PaymentRequiredFrame =
+        serde_json::from_value(decode_challenge(&reqwest::get(&url).await.unwrap())).unwrap();
+    let target = ResumeTarget {
+        id: grant.id.clone(),
+        from: 0,
+    };
+    let client = StreamClient::new(StreamLimits::default(), DataEncoding::Base64).unwrap();
+    let mut heard = Vec::new();
+    let thief = test_signer();
+    let stolen = client
+        .resume(
+            &url,
+            &offer,
+            &target,
+            thief.as_ref(),
+            &mut payer.inner,
+            &mut heard,
+        )
+        .await;
+    let Err(StreamError::Open(reason)) = stolen else {
+        panic!("another wallet resumed the stream");
+    };
+    assert!(reason.contains(REPLAY_UNAUTHORIZED), "{reason}");
+    assert!(heard.is_empty());
+
+    // No proof at all is refused the same way, and says how to prove it.
+    let bare = reqwest::Client::new()
+        .get(&url)
+        .header(PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION)
+        .header(PAYMENT_STREAM_RESUME_HEADER, target.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), 402);
+    let challenge = decode_challenge(&bare);
+    assert_eq!(challenge["error"], REPLAY_UNAUTHORIZED);
+    assert!(challenge["extensions"]["sign-in-with-x"]["info"]["nonce"].is_string());
+
+    // Past what was paid, there is nothing to replay.
+    let (beyond, _) = resume(&url, &grant, 5, None, &mut payer.inner).await;
+    assert!(matches!(beyond, Err(StreamError::Open(reason)) if reason.contains("416")));
+    // An unknown stream is gone.
+    let unknown = ReplayGrant {
+        id: crate::x402::protocol::stream::StreamId::mint().unwrap(),
+        ..grant
+    };
+    let (gone, _) = resume(&url, &unknown, 0, None, &mut payer.inner).await;
+    assert!(matches!(gone, Err(StreamError::ReplayGone)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_without_replay_offers_and_grants_none() {
+    let fixture = fixture().await;
+    let config = StreamConfig::new(Some("second".into()), 2, Some(1), None).unwrap();
+    let url = serve(song_route(&fixture, 2, config)).await;
+    let challenge = decode_challenge(&reqwest::get(&url).await.unwrap());
+    assert!(challenge.get("extensions").is_none());
+    assert!(challenge["accepts"][0]["extra"]["stream"]
+        .get("replay")
+        .is_none());
+    let mut payer = Recorder {
+        inner: stream_payer(&fixture),
+        grant: None,
+    };
+    let client = StreamClient::new(StreamLimits::default(), DataEncoding::Base64).unwrap();
+    client.run(&url, &mut payer, &mut Vec::new()).await.unwrap();
+    assert!(payer.grant.is_none());
 }
