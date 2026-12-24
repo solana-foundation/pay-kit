@@ -233,6 +233,264 @@ pub fn check_transaction_size(
     Ok(size)
 }
 
+/// Solana-specific method details in the challenge request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MethodDetails {
+    /// Explicit decoded-transaction profile; never a direct-transfer extension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_charge: Option<super::channel_charge::ChannelChargeProfile>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u8>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_program: Option<String>,
+
+    /// If true, server pays transaction fees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_payer: Option<bool>,
+
+    /// Server's fee payer public key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_payer_key: Option<String>,
+
+    /// Transaction message versions the server accepts (`0`, `1`). Absent
+    /// means `[0]`. See `core::tx`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_versions: Option<Vec<crate::core::tx::TxVersion>>,
+
+    /// Additional payment splits (max `MAX_SPLITS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub splits: Option<Vec<Split>>,
+
+    /// Server-provided recent blockhash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_blockhash: Option<String>,
+
+    /// If true, the charge MUST settle as a Token-2022 confidential transfer
+    /// (the amount is encrypted on-chain). Requires a Token-2022 mint with the
+    /// Confidential Transfer extension, a `bundle` credential, and no `splits`.
+    /// An auditor is optional (mint-issuer facility). See
+    /// [`validate_confidential_charge`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<bool>,
+
+    /// Base64-encoded twisted-ElGamal public key of the mint's
+    /// confidential-transfer auditor. Optional: the auditor is the mint issuer's
+    /// compliance facility, not required for a charge (settlement is
+    /// recipient-key); only validated to be non-empty when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auditor_elgamal_pubkey: Option<String>,
+
+    /// Base64-encoded twisted-ElGamal public key of the recipient's
+    /// confidential token account, supplied as a hint to save an RPC lookup.
+    /// Clients MUST verify it against on-chain state before use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_elgamal_pubkey: Option<String>,
+}
+
+/// A payment split — additional transfer in the same asset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Split {
+    /// Base58-encoded recipient public key.
+    pub recipient: String,
+    /// Amount in base units.
+    pub amount: String,
+    /// Whether this split recipient ATA must be created idempotently before payment.
+    #[serde(
+        rename = "ataCreationRequired",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ata_creation_required: Option<bool>,
+    /// Human-readable label for the recipient (e.g. "Vendor", "Tax Authority").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional memo (max 566 bytes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+}
+
+/// Maximum number of payment splits per challenge.
+///
+/// Mirrors the upper bound enforced by the TS SDK and the wire-format
+/// guidance from the MPP spec. Single source of truth for both client-side
+/// (pre-build) and server-side (pre-broadcast) cap checks.
+pub const MAX_SPLITS: usize = 8;
+
+/// Audit #21: validate a list of payment splits at challenge issuance.
+///
+/// Single source of truth for both server entry points (`charge_with_options`
+/// and `charge_challenge_with_options`). Without this gate, malformed
+/// splits would otherwise only surface at the chain — too late for the
+/// merchant to recover and bad UX for the payer.
+///
+/// Checks (each callsite gets the same error shape):
+/// 1. `splits.len() <= MAX_SPLITS`.
+/// 2. Each `split.recipient` parses as a `Pubkey`.
+/// 3. Each `split.amount` parses as `u64`.
+/// 4. The aggregate sum fits in `u64` (`checked_sum_split_amounts` is `Some`).
+///
+/// Zero-value legs and repeated recipients are valid. Each `(recipient,
+/// memo)` pair must be unique so a repeated recipient remains a distinct,
+/// identifiable payment leg; callers must not normalize or coalesce them.
+///
+/// Application-level recipient allowlists are out of scope — an SDK
+/// shouldn't bake in domain-specific policy.
+pub fn validate_splits(splits: &[Split]) -> Result<(), crate::mpp::error::Error> {
+    use crate::mpp::error::Error;
+    use std::collections::HashSet;
+    use std::str::FromStr;
+
+    if splits.len() > MAX_SPLITS {
+        return Err(Error::TooManySplits);
+    }
+
+    let mut seen_legs: HashSet<(&str, Option<&str>)> = HashSet::with_capacity(splits.len());
+    for (idx, split) in splits.iter().enumerate() {
+        solana_pubkey::Pubkey::from_str(&split.recipient).map_err(|e| {
+            Error::InvalidConfig(format!("splits[{idx}]: invalid recipient pubkey: {e}"))
+        })?;
+        split.amount.parse::<u64>().map_err(|_| {
+            Error::InvalidConfig(format!(
+                "splits[{idx}]: amount `{}` is not a valid u64",
+                split.amount
+            ))
+        })?;
+        // Settlement omits an empty memo from the instruction, so treat it as
+        // the same leg as no memo rather than accepting a challenge the
+        // settlement path cannot reproduce.
+        let memo = split.memo.as_deref().filter(|memo| !memo.is_empty());
+        if !seen_legs.insert((split.recipient.as_str(), memo)) {
+            return Err(Error::InvalidConfig(format!(
+                "splits[{idx}]: duplicate recipient and memo"
+            )));
+        }
+    }
+
+    if checked_sum_split_amounts(splits).is_none() {
+        return Err(Error::InvalidConfig(
+            "Sum of split amounts overflows u64".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Audit #30: sum split amounts in base units with overflow detection.
+///
+/// Returns `None` if the running total would overflow `u64`. Unparseable
+/// `amount` strings are treated as 0 — strict parseability is audit #21's
+/// concern; here we only address the *arithmetic* overflow shape so a
+/// stuffed split list cannot panic (debug) or wrap (release) downstream
+/// callers that derive the primary amount via `total - splits_total`.
+pub fn checked_sum_split_amounts(splits: &[Split]) -> Option<u64> {
+    splits
+        .iter()
+        .map(|s| s.amount.parse::<u64>().unwrap_or(0))
+        .try_fold(0u64, |acc, x| acc.checked_add(x))
+}
+
+/// Validate the confidential-charge constraints from the Solana charge spec.
+///
+/// A no-op when `md.confidential` is not `Some(true)`. Otherwise enforces, per
+/// the spec's confidential profile:
+/// 1. `currency` is an SPL mint, not native SOL.
+/// 2. `token_program`, if declared, is the Token-2022 program.
+/// 3. `auditor_elgamal_pubkey`, if present, is non-empty. The auditor is the
+///    mint issuer's optional compliance facility, NOT required for a charge —
+///    the payee verifies the amount it received with its own recipient key.
+/// 4. No `splits` (combining confidential transfers with splits is out of
+///    scope for `draft-00`).
+///
+/// This is the single source of truth for both the server (challenge
+/// issuance) and the client (challenge verification before building the
+/// bundle).
+pub fn validate_confidential_charge(
+    currency: &str,
+    md: &MethodDetails,
+) -> Result<(), crate::mpp::error::Error> {
+    use crate::mpp::error::Error;
+
+    if !md.confidential.unwrap_or(false) {
+        return Ok(());
+    }
+
+    if currency.eq_ignore_ascii_case("sol") {
+        return Err(Error::InvalidConfig(
+            "confidential transfers require an SPL Token-2022 mint, not native SOL".into(),
+        ));
+    }
+
+    if let Some(tp) = md.token_program.as_deref() {
+        if tp != programs::TOKEN_2022_PROGRAM {
+            return Err(Error::InvalidConfig(
+                "confidential transfers require the Token-2022 program".into(),
+            ));
+        }
+    }
+
+    // The auditor key is the mint issuer's optional compliance facility — NOT
+    // required for a charge (the payee verifies the amount it received with its
+    // own recipient key). Only reject a present-but-empty value as malformed.
+    if matches!(md.auditor_elgamal_pubkey.as_deref(), Some("")) {
+        return Err(Error::InvalidConfig(
+            "auditorElgamalPubkey, when present, must not be empty".into(),
+        ));
+    }
+
+    if md.splits.as_ref().is_some_and(|s| !s.is_empty()) {
+        return Err(Error::InvalidConfig(
+            "confidential transfers cannot be combined with splits".into(),
+        ));
+    }
+
+    // The gateway funds every bundle transaction (fees, proof and record
+    // accounts), so a confidential charge is sponsored by construction. A
+    // challenge that says otherwise is contradictory: the server would fund a
+    // charge it declared unsponsored.
+    if md.fee_payer != Some(true) || md.fee_payer_key.as_deref().is_none_or(str::is_empty) {
+        return Err(Error::InvalidConfig(
+            "confidential charges are gateway-sponsored: feePayer must be true and feePayerKey set"
+                .into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Credential payload — what the client sends in the Authorization header.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum CredentialPayload {
+    /// Pull mode: client sends signed transaction bytes.
+    #[serde(rename = "transaction")]
+    Transaction {
+        /// Base64-encoded serialized signed transaction.
+        transaction: String,
+    },
+    /// Push mode: client sends confirmed signature.
+    #[serde(rename = "signature")]
+    Signature {
+        /// Base58-encoded transaction signature.
+        signature: String,
+    },
+    /// Confidential mode: client sends an ordered bundle of signed
+    /// transactions (proof-context setup, the confidential transfer, and
+    /// context-account cleanup). The server submits them sequentially. Used
+    /// only when `MethodDetails.confidential` is `true`.
+    #[serde(rename = "bundle")]
+    Bundle {
+        /// Ordered, non-empty list of base64-encoded serialized signed
+        /// transactions. The final element MUST contain the confidential
+        /// transfer instruction.
+        transactions: Vec<String>,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,262 +1246,4 @@ mod tests {
             "one byte over the limit must be rejected"
         );
     }
-}
-
-/// Solana-specific method details in the challenge request.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MethodDetails {
-    /// Explicit decoded-transaction profile; never a direct-transfer extension.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub channel_charge: Option<super::channel_charge::ChannelChargeProfile>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub network: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decimals: Option<u8>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token_program: Option<String>,
-
-    /// If true, server pays transaction fees.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fee_payer: Option<bool>,
-
-    /// Server's fee payer public key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fee_payer_key: Option<String>,
-
-    /// Transaction message versions the server accepts (`0`, `1`). Absent
-    /// means `[0]`. See `core::tx`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transaction_versions: Option<Vec<crate::core::tx::TxVersion>>,
-
-    /// Additional payment splits (max `MAX_SPLITS`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub splits: Option<Vec<Split>>,
-
-    /// Server-provided recent blockhash.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recent_blockhash: Option<String>,
-
-    /// If true, the charge MUST settle as a Token-2022 confidential transfer
-    /// (the amount is encrypted on-chain). Requires a Token-2022 mint with the
-    /// Confidential Transfer extension, a `bundle` credential, and no `splits`.
-    /// An auditor is optional (mint-issuer facility). See
-    /// [`validate_confidential_charge`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub confidential: Option<bool>,
-
-    /// Base64-encoded twisted-ElGamal public key of the mint's
-    /// confidential-transfer auditor. Optional: the auditor is the mint issuer's
-    /// compliance facility, not required for a charge (settlement is
-    /// recipient-key); only validated to be non-empty when present.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auditor_elgamal_pubkey: Option<String>,
-
-    /// Base64-encoded twisted-ElGamal public key of the recipient's
-    /// confidential token account, supplied as a hint to save an RPC lookup.
-    /// Clients MUST verify it against on-chain state before use.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recipient_elgamal_pubkey: Option<String>,
-}
-
-/// A payment split — additional transfer in the same asset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Split {
-    /// Base58-encoded recipient public key.
-    pub recipient: String,
-    /// Amount in base units.
-    pub amount: String,
-    /// Whether this split recipient ATA must be created idempotently before payment.
-    #[serde(
-        rename = "ataCreationRequired",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub ata_creation_required: Option<bool>,
-    /// Human-readable label for the recipient (e.g. "Vendor", "Tax Authority").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    /// Optional memo (max 566 bytes).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memo: Option<String>,
-}
-
-/// Maximum number of payment splits per challenge.
-///
-/// Mirrors the upper bound enforced by the TS SDK and the wire-format
-/// guidance from the MPP spec. Single source of truth for both client-side
-/// (pre-build) and server-side (pre-broadcast) cap checks.
-pub const MAX_SPLITS: usize = 8;
-
-/// Audit #21: validate a list of payment splits at challenge issuance.
-///
-/// Single source of truth for both server entry points (`charge_with_options`
-/// and `charge_challenge_with_options`). Without this gate, malformed
-/// splits would otherwise only surface at the chain — too late for the
-/// merchant to recover and bad UX for the payer.
-///
-/// Checks (each callsite gets the same error shape):
-/// 1. `splits.len() <= MAX_SPLITS`.
-/// 2. Each `split.recipient` parses as a `Pubkey`.
-/// 3. Each `split.amount` parses as `u64`.
-/// 4. The aggregate sum fits in `u64` (`checked_sum_split_amounts` is `Some`).
-///
-/// Zero-value legs and repeated recipients are valid. Each `(recipient,
-/// memo)` pair must be unique so a repeated recipient remains a distinct,
-/// identifiable payment leg; callers must not normalize or coalesce them.
-///
-/// Application-level recipient allowlists are out of scope — an SDK
-/// shouldn't bake in domain-specific policy.
-pub fn validate_splits(splits: &[Split]) -> Result<(), crate::mpp::error::Error> {
-    use crate::mpp::error::Error;
-    use std::collections::HashSet;
-    use std::str::FromStr;
-
-    if splits.len() > MAX_SPLITS {
-        return Err(Error::TooManySplits);
-    }
-
-    let mut seen_legs: HashSet<(&str, Option<&str>)> = HashSet::with_capacity(splits.len());
-    for (idx, split) in splits.iter().enumerate() {
-        solana_pubkey::Pubkey::from_str(&split.recipient).map_err(|e| {
-            Error::InvalidConfig(format!("splits[{idx}]: invalid recipient pubkey: {e}"))
-        })?;
-        split.amount.parse::<u64>().map_err(|_| {
-            Error::InvalidConfig(format!(
-                "splits[{idx}]: amount `{}` is not a valid u64",
-                split.amount
-            ))
-        })?;
-        // Settlement omits an empty memo from the instruction, so treat it as
-        // the same leg as no memo rather than accepting a challenge the
-        // settlement path cannot reproduce.
-        let memo = split.memo.as_deref().filter(|memo| !memo.is_empty());
-        if !seen_legs.insert((split.recipient.as_str(), memo)) {
-            return Err(Error::InvalidConfig(format!(
-                "splits[{idx}]: duplicate recipient and memo"
-            )));
-        }
-    }
-
-    if checked_sum_split_amounts(splits).is_none() {
-        return Err(Error::InvalidConfig(
-            "Sum of split amounts overflows u64".into(),
-        ));
-    }
-
-    Ok(())
-}
-
-/// Audit #30: sum split amounts in base units with overflow detection.
-///
-/// Returns `None` if the running total would overflow `u64`. Unparseable
-/// `amount` strings are treated as 0 — strict parseability is audit #21's
-/// concern; here we only address the *arithmetic* overflow shape so a
-/// stuffed split list cannot panic (debug) or wrap (release) downstream
-/// callers that derive the primary amount via `total - splits_total`.
-pub fn checked_sum_split_amounts(splits: &[Split]) -> Option<u64> {
-    splits
-        .iter()
-        .map(|s| s.amount.parse::<u64>().unwrap_or(0))
-        .try_fold(0u64, |acc, x| acc.checked_add(x))
-}
-
-/// Validate the confidential-charge constraints from the Solana charge spec.
-///
-/// A no-op when `md.confidential` is not `Some(true)`. Otherwise enforces, per
-/// the spec's confidential profile:
-/// 1. `currency` is an SPL mint, not native SOL.
-/// 2. `token_program`, if declared, is the Token-2022 program.
-/// 3. `auditor_elgamal_pubkey`, if present, is non-empty. The auditor is the
-///    mint issuer's optional compliance facility, NOT required for a charge —
-///    the payee verifies the amount it received with its own recipient key.
-/// 4. No `splits` (combining confidential transfers with splits is out of
-///    scope for `draft-00`).
-///
-/// This is the single source of truth for both the server (challenge
-/// issuance) and the client (challenge verification before building the
-/// bundle).
-pub fn validate_confidential_charge(
-    currency: &str,
-    md: &MethodDetails,
-) -> Result<(), crate::mpp::error::Error> {
-    use crate::mpp::error::Error;
-
-    if !md.confidential.unwrap_or(false) {
-        return Ok(());
-    }
-
-    if currency.eq_ignore_ascii_case("sol") {
-        return Err(Error::InvalidConfig(
-            "confidential transfers require an SPL Token-2022 mint, not native SOL".into(),
-        ));
-    }
-
-    if let Some(tp) = md.token_program.as_deref() {
-        if tp != programs::TOKEN_2022_PROGRAM {
-            return Err(Error::InvalidConfig(
-                "confidential transfers require the Token-2022 program".into(),
-            ));
-        }
-    }
-
-    // The auditor key is the mint issuer's optional compliance facility — NOT
-    // required for a charge (the payee verifies the amount it received with its
-    // own recipient key). Only reject a present-but-empty value as malformed.
-    if matches!(md.auditor_elgamal_pubkey.as_deref(), Some("")) {
-        return Err(Error::InvalidConfig(
-            "auditorElgamalPubkey, when present, must not be empty".into(),
-        ));
-    }
-
-    if md.splits.as_ref().is_some_and(|s| !s.is_empty()) {
-        return Err(Error::InvalidConfig(
-            "confidential transfers cannot be combined with splits".into(),
-        ));
-    }
-
-    // The gateway funds every bundle transaction (fees, proof and record
-    // accounts), so a confidential charge is sponsored by construction. A
-    // challenge that says otherwise is contradictory: the server would fund a
-    // charge it declared unsponsored.
-    if md.fee_payer != Some(true) || md.fee_payer_key.as_deref().is_none_or(str::is_empty) {
-        return Err(Error::InvalidConfig(
-            "confidential charges are gateway-sponsored: feePayer must be true and feePayerKey set"
-                .into(),
-        ));
-    }
-
-    Ok(())
-}
-
-/// Credential payload — what the client sends in the Authorization header.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum CredentialPayload {
-    /// Pull mode: client sends signed transaction bytes.
-    #[serde(rename = "transaction")]
-    Transaction {
-        /// Base64-encoded serialized signed transaction.
-        transaction: String,
-    },
-    /// Push mode: client sends confirmed signature.
-    #[serde(rename = "signature")]
-    Signature {
-        /// Base58-encoded transaction signature.
-        signature: String,
-    },
-    /// Confidential mode: client sends an ordered bundle of signed
-    /// transactions (proof-context setup, the confidential transfer, and
-    /// context-account cleanup). The server submits them sequentially. Used
-    /// only when `MethodDetails.confidential` is `true`.
-    #[serde(rename = "bundle")]
-    Bundle {
-        /// Ordered, non-empty list of base64-encoded serialized signed
-        /// transactions. The final element MUST contain the confidential
-        /// transfer instruction.
-        transactions: Vec<String>,
-    },
 }
