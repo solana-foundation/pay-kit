@@ -825,10 +825,10 @@ impl X402BatchSettlement {
             .rpc_url
             .clone()
             .unwrap_or_else(|| default_rpc_url(&config.cluster).to_string());
-        // Named because the client's default is `finalized`, which keeps a
-        // payer waiting some 30 more slots for a deposit the cluster has
-        // already voted in. `confirmed` is what the other schemes wait for,
-        // and it shows a payer's forced close to this server sooner.
+        // Named because the client's default is `finalized`. Alpenglow made the
+        // two all but simultaneous on Solana's clusters, but Surfpool still
+        // finalizes 31 slots later, over a minute on a slow one. `confirmed`
+        // is also what the other schemes wait for.
         let rpc = Arc::new(RpcClient::new_with_commitment(
             rpc_url,
             solana_commitment_config::CommitmentConfig::confirmed(),
@@ -5539,7 +5539,8 @@ mod tests {
         (handler, store, outcome)
     }
 
-    /// The RPC client defaults to `finalized`, some 30 slots later.
+    /// The RPC client defaults to `finalized`, which Surfpool reaches 31 slots
+    /// later.
     #[test]
     fn deposits_are_awaited_at_confirmed() {
         let (handler, _) = handler(Arc::new(MemoryChannelStore::new()));
