@@ -132,6 +132,10 @@ pub struct PayKitConfig {
     /// durable store shared by every replica. `None` keeps an in-memory store:
     /// its channels are refused after a restart and must be reopened.
     pub batch_channel_store: Option<Arc<dyn crate::core::store::ChannelStore>>,
+    /// A recent blockhash the host refreshes in the background (see
+    /// [`BlockhashCache::keep_fresh`](crate::core::blockhash::BlockhashCache::keep_fresh)),
+    /// so a 402 needs no RPC call. `None` fetches one for every challenge.
+    pub blockhash_cache: Option<crate::core::blockhash::BlockhashCache>,
 }
 
 impl Default for PayKitConfig {
@@ -152,6 +156,7 @@ impl Default for PayKitConfig {
             tx_v1: TxV1Mode::Auto,
             disable_hint: false,
             batch_channel_store: None,
+            blockhash_cache: None,
         }
     }
 }
@@ -238,6 +243,10 @@ impl PayKit {
         })
         .map_err(|e| PayKitError::Mpp(e.to_string()))?
         .with_tx_v1(config.tx_v1);
+        let mpp = match config.blockhash_cache.clone() {
+            Some(cache) => mpp.with_blockhash_cache(cache),
+            None => mpp,
+        };
 
         let x402 = X402::new(X402Config {
             recipient: config.recipient.clone(),
@@ -252,6 +261,10 @@ impl PayKit {
         // Consumed exact signatures must be visible to every replica too.
         let x402 = match config.store.clone() {
             Some(store) => x402.with_store(store),
+            None => x402,
+        };
+        let x402 = match config.blockhash_cache.clone() {
+            Some(cache) => x402.with_blockhash_cache(cache),
             None => x402,
         };
 
@@ -278,7 +291,11 @@ impl PayKit {
                     fee_payer_signer: signer.clone(),
                     receiver_authorizer_signer: None,
                 })
-                .map(|upto| Arc::new(upto.with_tx_v1(config.tx_v1)))
+                .map(|upto| upto.with_tx_v1(config.tx_v1))
+                .map(|upto| match config.blockhash_cache.clone() {
+                    Some(cache) => Arc::new(upto.with_blockhash_cache(cache)),
+                    None => Arc::new(upto),
+                })
                 .map_err(|e| PayKitError::X402(e.to_string()))
             })
             .transpose()?;
@@ -300,7 +317,11 @@ impl PayKit {
                     Some(store) => X402BatchSettlement::with_store(batch, store),
                     None => X402BatchSettlement::new(batch),
                 }
-                .map(|batch| Arc::new(batch.with_tx_v1(config.tx_v1)))
+                .map(|batch| batch.with_tx_v1(config.tx_v1))
+                .map(|batch| match config.blockhash_cache.clone() {
+                    Some(cache) => Arc::new(batch.with_blockhash_cache(cache)),
+                    None => Arc::new(batch),
+                })
                 .map_err(|e| PayKitError::X402(e.to_string()))
             })
             .transpose()?;
