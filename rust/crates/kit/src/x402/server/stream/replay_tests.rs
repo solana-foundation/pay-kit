@@ -53,9 +53,13 @@ pub(crate) fn resume_as(
     target: &ResumeTarget,
     address: &str,
 ) -> Result<Resumable, ResumeRefusal> {
+    ledger.resume(target, RESOURCE, proof(address, &unused_nonce()))
+}
+
+/// A nonce no other call returns.
+fn unused_nonce() -> String {
     static NONCES: AtomicU64 = AtomicU64::new(0);
-    let nonce = NONCES.fetch_add(1, Ordering::SeqCst);
-    ledger.resume(target, RESOURCE, proof(address, &format!("fresh{nonce}")))
+    format!("fresh{}", NONCES.fetch_add(1, Ordering::SeqCst))
 }
 
 fn ledger() -> (Arc<ReplayLedger>, TestClock) {
@@ -119,7 +123,7 @@ mod resuming {
     fn the_same_address_on_another_network_is_another_wallet() {
         let (ledger, _) = ledger();
         let id = played(&ledger, 1);
-        let mut elsewhere = proof(PAYER, "a");
+        let mut elsewhere = proof(PAYER, &unused_nonce());
         elsewhere.chain_id = "solana:other".into();
         let refused = ledger.resume(&at(&id, 0), RESOURCE, elsewhere);
         assert_eq!(refusal(refused), ResumeRefusal::Unauthorized);
@@ -129,7 +133,7 @@ mod resuming {
     fn a_stream_is_resumed_only_at_its_own_url() {
         let (ledger, _) = ledger();
         let id = played(&ledger, 1);
-        let refused = ledger.resume(&at(&id, 0), "https://host/b", proof(PAYER, "a"));
+        let refused = ledger.resume(&at(&id, 0), "https://host/b", proof(PAYER, &unused_nonce()));
         assert_eq!(refusal(refused), ResumeRefusal::Gone);
         assert!(resume_as(&ledger, &at(&id, 0), PAYER).is_ok());
     }
@@ -301,33 +305,47 @@ mod nonces {
 
     #[test]
     fn each_works_once() {
+        let first = unused_nonce();
+        let second = unused_nonce();
         let (ledger, _) = ledger();
         let id = played(&ledger, 1);
-        assert_eq!(spend(&ledger, &id, "a"), Ok(()));
-        assert_eq!(spend(&ledger, &id, "a"), Err(ResumeRefusal::Unauthorized));
-        assert_eq!(spend(&ledger, &id, "b"), Ok(()));
+        assert_eq!(spend(&ledger, &id, &first), Ok(()));
+        assert_eq!(
+            spend(&ledger, &id, &first),
+            Err(ResumeRefusal::Unauthorized)
+        );
+        assert_eq!(spend(&ledger, &id, &second), Ok(()));
     }
 
     #[test]
     fn one_seen_on_a_refused_resume_is_spent_too() {
+        let first = unused_nonce();
         let (ledger, _) = ledger();
         let id = played(&ledger, 1);
-        let beyond = ledger.resume(&at(&id, 9), RESOURCE, proof(PAYER, "a"));
+        let beyond = ledger.resume(&at(&id, 9), RESOURCE, proof(PAYER, &first));
         assert_eq!(refusal(beyond), ResumeRefusal::OutOfRange);
-        assert_eq!(spend(&ledger, &id, "a"), Err(ResumeRefusal::Unauthorized));
+        assert_eq!(
+            spend(&ledger, &id, &first),
+            Err(ResumeRefusal::Unauthorized)
+        );
     }
 
     #[test]
     fn they_are_remembered_for_as_long_as_a_proof_is_good() {
+        let first = unused_nonce();
+        let second = unused_nonce();
         let clock = TestClock::new();
         let ledger = ledger_at(&clock, 10 * PROOF_AGE_MAX.as_secs());
         let id = played(&ledger, 1);
-        spend(&ledger, &id, "a").unwrap();
+        spend(&ledger, &id, &first).unwrap();
         clock.advance(PROOF_AGE_MAX.as_secs());
-        assert_eq!(spend(&ledger, &id, "a"), Err(ResumeRefusal::Unauthorized));
+        assert_eq!(
+            spend(&ledger, &id, &first),
+            Err(ResumeRefusal::Unauthorized)
+        );
         // From here `authenticate` refuses the proof for its age.
         clock.advance(1);
-        spend(&ledger, &id, "b").unwrap();
+        spend(&ledger, &id, &second).unwrap();
         assert_eq!(
             ledger.lock()[&id].used_nonces.len(),
             1,
