@@ -244,11 +244,15 @@ pub(super) async fn reopen(
 impl Harness {
     /// The next classified frame, skipping keepalives.
     pub(super) async fn next(&mut self) -> StreamFrame {
+        // The keepalives count too: a stream left paused sends them forever.
+        tokio::time::timeout(FRAME_TIMEOUT, self.next_classified())
+            .await
+            .expect("a frame in time")
+    }
+
+    async fn next_classified(&mut self) -> StreamFrame {
         loop {
-            let raw = tokio::time::timeout(FRAME_TIMEOUT, self.frames.recv())
-                .await
-                .expect("a frame in time")
-                .expect("stream still open");
+            let raw = self.frames.recv().await.expect("stream still open");
             let mut events = self.decoder.push_chunk(raw.as_bytes()).unwrap();
             if let Some(event) = events.pop() {
                 assert!(events.is_empty(), "one event per frame");

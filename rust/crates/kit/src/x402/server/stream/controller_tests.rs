@@ -576,6 +576,25 @@ mod resumed {
         resume_as(ledger, &target, PAYER).map(|resumed| resumed.lease.current())
     }
 
+    /// The client may resume as soon as it reads the end, so the stream has to
+    /// be free before the end is sent, not after.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_is_free_before_its_client_hears_of_the_end() {
+        const UNITS: u64 = 40;
+        let ledger = ledger_at(&TestClock::new(), WINDOW);
+        let (mut stream, h) = open_recorded(config(UNITS, None), Some(ledger.clone())).await;
+        let id = stream.id().clone();
+        // Leave room for chunk 1's receipt only: writing the end then waits.
+        while h.frames.len() < SINK_CAPACITY_FRAMES - 1 {
+            stream.send_bytes(b"x", 1).await.unwrap();
+        }
+        let end = stream.end();
+        tokio::pin!(end);
+        let ended = tokio::time::timeout(Duration::from_millis(1), &mut end).await;
+        assert!(ended.is_err(), "the end is not sent yet");
+        assert!(free(&ledger, &id).is_ok());
+    }
+
     #[tokio::test]
     async fn it_first_says_where_it_starts() {
         let config = config(2, None);
