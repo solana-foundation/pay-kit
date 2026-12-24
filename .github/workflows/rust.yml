@@ -68,6 +68,10 @@ jobs:
         # Codama-generated clients under src/generated/. The harness bins and
         # the integration-tests crate do not count either.
         run: cargo llvm-cov -p solana-pay-kit -p paykit-integration-tests --ignore-filename-regex 'crates/integration-tests/|crates/harness-bins/|src/mpp/program/|src/x402/|src/generated/' --json --output-path coverage.json
+      - name: Post-quantum typed signer tests
+        # The coverage run uses default features, and the lint job only
+        # clippy-checks --all-features, so the pq unit tests never ran.
+        run: cargo test -p solana-pay-kit --features pq --lib
       - name: Enforce Rust coverage floor (>=90 cross-SDK baseline)
         run: |
           python3 - <<'PY'
