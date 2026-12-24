@@ -150,7 +150,13 @@ where
         let first_chunk = match self.scheme.verify(payment).await {
             Ok(verified) => verified,
             Err(rejection) => {
-                tracing::info!(error = %rejection.error(), "stream open payment rejected");
+                match rejection.error() {
+                    // The payment may be fine: the seller's chain access is not.
+                    error @ Error::Rpc(_) => {
+                        tracing::warn!(%error, "could not check a stream's first payment");
+                    }
+                    error => tracing::info!(%error, "stream open payment rejected"),
+                }
                 let rejection = Rejection::Payment(payment, rejection.error());
                 return self.challenge(resource.as_deref(), Some(rejection)).await;
             }

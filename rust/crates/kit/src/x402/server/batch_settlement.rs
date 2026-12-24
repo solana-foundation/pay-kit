@@ -316,15 +316,41 @@ struct FailedSubmission {
 /// the sync `RpcClient` call otherwise blocks a Tokio runtime thread for a full
 /// RPC round-trip on every stale-snapshot refresh, which under load serializes
 /// unrelated paid requests and collapses gateway throughput.
+/// Tries one verification read gets. A payer is waiting, and each try may last
+/// as long as the RPC client's 30 s timeout, so only one more.
+const READ_ATTEMPTS: u32 = 2;
+
+/// Pause before a read is tried again: long enough for a dropped connection
+/// or a rate limit to clear, short next to the round trip itself.
+const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Run an idempotent chain read, once more if it fails. A read that failed
+/// says nothing about the payment, which must not be refused over a blip.
+/// Blocking, like the reads.
+fn read_with_retry<T, E: std::fmt::Display>(
+    what: &str,
+    read: impl Fn() -> Result<T, E>,
+) -> Result<T, E> {
+    for attempt in 1..READ_ATTEMPTS {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(error) => tracing::debug!(what, attempt, %error, "chain read failed; retrying"),
+        }
+        std::thread::sleep(READ_RETRY_DELAY);
+    }
+    read()
+}
+
 fn rpc_lookup_channel(
     rpc: &RpcClient,
     channel_id: &Pubkey,
     program_id: &Pubkey,
 ) -> Result<Option<Channel>, Error> {
-    let account = rpc
-        .get_account_with_commitment(channel_id, rpc.commitment())
-        .map_err(|e| Error::Rpc(format!("channel account fetch failed: {e}")))?
-        .value;
+    let account = read_with_retry("channel", || {
+        rpc.get_account_with_commitment(channel_id, rpc.commitment())
+    })
+    .map_err(|e| Error::Rpc(format!("channel account fetch failed: {e}")))?
+    .value;
     account
         .map(|account| {
             decode_channel_account(
@@ -1675,7 +1701,10 @@ impl X402BatchSettlement {
         let addresses: Vec<Pubkey> = std::iter::once(*mint)
             .chain(destinations.iter().map(|(_, _, ata)| *ata))
             .collect();
-        let accounts = self.rpc.get_multiple_accounts(&addresses).map_err(|e| {
+        let accounts = read_with_retry("settlement accounts", || {
+            self.rpc.get_multiple_accounts(&addresses)
+        })
+        .map_err(|e| {
             batch_err(
                 codes::INVALID_SETTLEMENT_SIMULATION,
                 format!("mint and settlement ATA reads failed: {e}"),
@@ -4310,8 +4339,10 @@ fn deposit_can_land(
     let not_ready = |detail: String| batch_err(codes::INVALID_SETTLEMENT_SIMULATION, detail);
     // Two independent reads, one round trip.
     let (live, account) = std::thread::scope(|scope| {
-        let account = scope.spawn(|| rpc.get_account(ata));
-        let live = rpc.is_blockhash_valid(blockhash, rpc.commitment());
+        let account = scope.spawn(|| read_with_retry("payer balance", || rpc.get_account(ata)));
+        let live = read_with_retry("blockhash", || {
+            rpc.is_blockhash_valid(blockhash, rpc.commitment())
+        });
         (live, account.join().expect("an RPC read does not panic"))
     });
     let live = live.map_err(|e| not_ready(format!("deposit blockhash check failed: {e}")))?;
@@ -5620,6 +5651,25 @@ mod tests {
 
     /// The RPC client defaults to `finalized`, which Surfpool reaches 31 slots
     /// later.
+    #[test]
+    fn a_failed_read_is_tried_once_more_and_no_further() {
+        let reads = std::cell::Cell::new(0);
+        let read = |failures: u32| {
+            reads.set(0);
+            read_with_retry("test", || {
+                reads.set(reads.get() + 1);
+                if reads.get() > failures {
+                    Ok("answer")
+                } else {
+                    Err("unavailable")
+                }
+            })
+        };
+        assert_eq!((read(0), reads.get()), (Ok("answer"), 1));
+        assert_eq!((read(1), reads.get()), (Ok("answer"), 2));
+        assert_eq!((read(9), reads.get()), (Err("unavailable"), READ_ATTEMPTS));
+    }
+
     #[test]
     fn deposits_are_awaited_at_confirmed() {
         let (handler, _) = handler(Arc::new(MemoryChannelStore::new()));
