@@ -50,6 +50,9 @@ type ActiveSession struct {
 
 	// signer is the channel's authorizedSigner.
 	signer VoucherSigner
+
+	// recorded is the last voucher given to RecordVoucher, nil before one.
+	recorded *intents.SignedVoucher
 }
 
 // NewActiveSession creates a session tracker for an opened channel, signing
@@ -106,6 +109,10 @@ func (s *ActiveSession) PrepareVoucher(cumulativeBaseUnits uint64) (intents.Sign
 		return intents.SignedVoucher{}, fmt.Errorf(
 			"voucher cumulative %d must exceed current watermark %d", cumulativeBaseUnits, s.cumulativeBaseUnits)
 	}
+	return s.sign(cumulativeBaseUnits)
+}
+
+func (s *ActiveSession) sign(cumulativeBaseUnits uint64) (intents.SignedVoucher, error) {
 	expiresAt := s.expiresAtUnixSeconds
 	data := intents.VoucherData{
 		ChannelID:        s.ChannelIDString(),
@@ -141,6 +148,7 @@ func (s *ActiveSession) RecordVoucher(voucher intents.SignedVoucher) error {
 		return fmt.Errorf("voucher cumulative %d must exceed current watermark %d", cumulative, s.cumulativeBaseUnits)
 	}
 	s.cumulativeBaseUnits = cumulative
+	s.recorded = &voucher
 	return nil
 }
 
@@ -216,19 +224,38 @@ func (s *ActiveSession) TopUpAction(additionalBaseUnits uint64, transaction stri
 	})
 }
 
-// CloseAction builds a cooperative close of a client-signed channel. When
-// finalIncrement > 0 it signs one last voucher for the remaining balance;
-// otherwise the close carries no voucher.
+// CloseAction builds a cooperative close of a client-signed channel, which
+// always carries a voucher. A finalIncrement > 0 signs one last voucher for
+// the remaining balance; otherwise the close repeats the voucher at the
+// watermark. It fails before the first voucher.
 func (s *ActiveSession) CloseAction(finalIncrementBaseUnits uint64) (intents.SessionAction, error) {
-	payload := intents.ClosePayload{ChannelID: s.ChannelIDString()}
+	var voucher intents.SignedVoucher
+	var err error
 	if finalIncrementBaseUnits > 0 {
-		voucher, err := s.SignIncrement(finalIncrementBaseUnits)
-		if err != nil {
-			return intents.SessionAction{}, err
-		}
-		payload.Voucher = &voucher
+		voucher, err = s.SignIncrement(finalIncrementBaseUnits)
+	} else {
+		voucher, err = s.watermarkVoucher()
 	}
-	return intents.NewCloseAction(payload), nil
+	if err != nil {
+		return intents.SessionAction{}, err
+	}
+	return intents.NewCloseAction(intents.ClosePayload{ChannelID: s.ChannelIDString(), Voucher: &voucher}), nil
+}
+
+// watermarkVoucher returns the voucher at the watermark. The recorded one is
+// preferred because the server matches its signature; a resumed or reconciled
+// session has none there and signs the same amount again.
+func (s *ActiveSession) watermarkVoucher() (intents.SignedVoucher, error) {
+	if s.recorded != nil {
+		cumulative, err := s.recorded.Data.CumulativeBaseUnits()
+		if err == nil && cumulative == s.cumulativeBaseUnits {
+			return *s.recorded, nil
+		}
+	}
+	if s.cumulativeBaseUnits == 0 {
+		return intents.SignedVoucher{}, fmt.Errorf("close needs a voucher and nothing was spent on this channel yet")
+	}
+	return s.sign(s.cumulativeBaseUnits)
 }
 
 // OperatorCloseAction builds a cooperative close of an operator-signed

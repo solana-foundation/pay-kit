@@ -13,6 +13,7 @@ from solders.pubkey import Pubkey  # type: ignore[import-untyped]
 
 from solana_pay_kit._paycore.paymentchannels import OPEN_SLOT_WINDOW, find_channel_pda
 from solana_pay_kit.protocols.mpp._paymentchannels import PROGRAM_ID
+from solana_pay_kit.protocols.mpp.client.session import ActiveSession
 from solana_pay_kit.protocols.mpp.core.types import PaymentChallenge
 from solana_pay_kit.protocols.mpp.intents.session import (
     DEFAULT_SESSION_EXPIRES_AT,
@@ -414,6 +415,29 @@ async def test_close_voucher_channel_id_must_match_the_close() -> None:
         await server.process_close(ClosePayload(CHANNEL, voucher=foreign))
     state = await server.store().get_channel(CHANNEL)
     assert state is not None and state.close_requested_at is None
+
+
+@pytest.mark.parametrize("before_close", ["spent", "expiry changed", "resumed", "final increment retried"])
+async def test_client_close_without_a_new_increment(before_close: str) -> None:
+    server, _, _ = await _server()
+    signer = MemorySigner(CLIENT_SIGNER)
+    session = ActiveSession(Pubkey.from_string(CHANNEL), signer)
+    voucher = await session.prepare_increment(100)
+    await server.verify_voucher(_voucher_payload(voucher))
+    session.record_voucher(voucher)
+    if before_close == "expiry changed":
+        session.set_expires_at(session.expires_at - 1)
+    elif before_close == "resumed":
+        session = ActiveSession(session.channel_id, signer, cumulative=session.cumulative)
+    elif before_close == "final increment retried":
+        payload = (await session.close_action(final_increment=50)).close
+        assert payload is not None
+        await server.process_close(payload)
+
+    payload = (await session.close_action()).close
+    assert payload is not None
+    state = await server.process_close(payload)
+    assert state.cumulative == session.cumulative and state.close_requested_at is not None
 
 
 async def test_operator_use_requires_idempotency_and_charges_once() -> None:

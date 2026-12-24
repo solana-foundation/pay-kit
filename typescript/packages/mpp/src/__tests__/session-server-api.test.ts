@@ -29,7 +29,7 @@ import { type ClusterRpcStub, stubClusterRpc } from './cluster-rpc-stub.js';
 
 import { buildOpenPaymentChannelTransaction, createPaymentChannelSessionOpener } from '../client/PaymentChannels.js';
 import { DEFAULT_RPC_URLS } from '../constants.js';
-import { type SessionRequest, signSessionAuthentication } from '../client/Session.js';
+import { ActiveSession, type SessionRequest, signSessionAuthentication } from '../client/Session.js';
 import { createSessionServer } from '../server/Session.js';
 import {
     buildTopUpInstruction,
@@ -634,6 +634,37 @@ describe('createSessionServer voucher and close', () => {
         await expect(server.processClose({ action: 'close', channelId: k.sessionSigner.address })).rejects.toThrow(
             /client-mode close requires a voucher/,
         );
+    });
+
+    // A client with nothing new to spend closes with the voucher the server
+    // already holds: the recorded one, or the same amount signed again after a
+    // resume.
+    test.each(['spent', 'expiry changed', 'resumed'])('a client close without a new increment: %s', async before => {
+        const k = await keys();
+        const store = createMemorySessionStore();
+        const server = await serverFor(k, store);
+        const state = channel(k);
+        await seed(store, state);
+        let session = new ActiveSession(state.channelId, k.sessionSigner);
+        const voucher = await session.prepareIncrement(100n);
+        await server.verifyVoucherForAmount({ action: 'voucher', channelId: state.channelId, voucher }, 100n);
+        session.recordVoucher(voucher);
+        if (before === 'expiry changed') session.setExpiresAt(session.expiresAt - 1);
+        if (before === 'resumed') {
+            session = new ActiveSession(state.channelId, k.sessionSigner, { cumulative: session.cumulative });
+        }
+
+        const close = await session.closeAction();
+        if (close.action !== 'close') throw new Error('close action');
+        const closed = await server.processClose(close);
+        expect(closed.cumulative).toBe(100n);
+        expect(closed.closeRequestedAt).toBeDefined();
+    });
+
+    test('a client close before the first voucher fails on the client', async () => {
+        const k = await keys();
+        const session = new ActiveSession(channel(k).channelId, k.sessionSigner);
+        await expect(session.closeAction()).rejects.toThrow(/nothing was spent/);
     });
 
     test('operator mode needs the operator address', async () => {

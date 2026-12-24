@@ -45,8 +45,12 @@ func TestSigningErrorPropagates(t *testing.T) {
 	if s.Cumulative() != 0 {
 		t.Fatalf("a failed signature advanced the watermark to %d", s.Cumulative())
 	}
-	if _, err := s.CloseAction(0); err != nil {
-		t.Fatalf("a close without increment never signs: %v", err)
+	if _, err := s.CloseAction(0); err == nil {
+		t.Fatal("close before the first voucher should fail")
+	}
+	s.ReconcileSettled(5)
+	if _, err := s.CloseAction(0); err == nil {
+		t.Fatal("close at a watermark without a recorded voucher should surface the signing error")
 	}
 }
 
@@ -182,6 +186,23 @@ func TestActionsCarryTheChannel(t *testing.T) {
 	}
 	if closing.Close.Voucher == nil || closing.Close.Voucher.Data.CumulativeAmount != "10" || closing.Close.Authentication != nil {
 		t.Fatalf("close = %+v", closing.Close)
+	}
+}
+
+// A watermark moved by a settled receipt leaves the recorded voucher behind,
+// so the close signs one at the new watermark.
+func TestCloseAfterReconcileSignsAtTheWatermark(t *testing.T) {
+	s, _ := newSession(t)
+	if _, err := s.SignVoucher(10); err != nil {
+		t.Fatal(err)
+	}
+	s.ReconcileSettled(25)
+	closing, err := s.CloseAction(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closing.Close.Voucher == nil || closing.Close.Voucher.Data.CumulativeAmount != "25" || s.Cumulative() != 25 {
+		t.Fatalf("close = %+v (watermark %d)", closing.Close, s.Cumulative())
 	}
 }
 

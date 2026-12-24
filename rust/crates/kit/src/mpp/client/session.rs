@@ -65,6 +65,9 @@ pub struct ActiveSession {
 
     /// Session signing key.
     signer: Box<dyn SolanaSigner>,
+
+    /// The last voucher given to `record_voucher`.
+    recorded: Option<SignedVoucher>,
 }
 
 impl ActiveSession {
@@ -79,6 +82,7 @@ impl ActiveSession {
             cumulative: 0,
             expires_at: DEFAULT_VOUCHER_EXPIRES_AT,
             signer,
+            recorded: None,
         }
     }
 
@@ -93,6 +97,7 @@ impl ActiveSession {
             cumulative: 0,
             expires_at,
             signer,
+            recorded: None,
         }
     }
 
@@ -132,7 +137,10 @@ impl ActiveSession {
                 self.cumulative
             )));
         }
+        self.sign(cumulative).await
+    }
 
+    async fn sign(&self, cumulative: u64) -> Result<SignedVoucher> {
         let data = VoucherData {
             channel_id: self.channel_id_str(),
             cumulative_amount: cumulative.to_string(),
@@ -183,6 +191,7 @@ impl ActiveSession {
             )));
         }
         self.cumulative = cumulative;
+        self.recorded = Some(voucher.clone());
         Ok(())
     }
 
@@ -219,20 +228,40 @@ impl ActiveSession {
         }))
     }
 
-    /// Build a `SessionAction::Close` for cooperative channel close.
+    /// Build a `SessionAction::Close` for cooperative close of a client-signed
+    /// channel. An operator-signed channel needs a [`ClosePayload`] with the
+    /// payer's `authentication` and no voucher instead.
     ///
-    /// If `final_increment` is `Some(n)` and `n > 0`, signs one last voucher
-    /// for the remaining balance before closing.
+    /// The close always carries a voucher: one last voucher for the remaining
+    /// balance when `final_increment` is `Some(n)` and `n > 0`, otherwise the
+    /// voucher at the watermark. Fails before the first voucher.
     pub async fn close_action(&mut self, final_increment: Option<u64>) -> Result<SessionAction> {
         let voucher = match final_increment {
-            Some(amount) if amount > 0 => Some(self.sign_increment(amount).await?),
-            _ => None,
+            Some(amount) if amount > 0 => self.sign_increment(amount).await?,
+            _ => self.watermark_voucher().await?,
         };
         Ok(SessionAction::Close(ClosePayload {
             channel_id: self.channel_id_str(),
             authentication: None,
-            voucher,
+            voucher: Some(voucher),
         }))
+    }
+
+    // The server matches the recorded voucher's signature, so prefer it; a
+    // resumed session has none there and signs the same amount again.
+    async fn watermark_voucher(&self) -> Result<SignedVoucher> {
+        let recorded = self.recorded.as_ref().filter(|voucher| {
+            voucher.data.cumulative_amount.parse::<u64>().ok() == Some(self.cumulative)
+        });
+        if let Some(voucher) = recorded {
+            return Ok(voucher.clone());
+        }
+        if self.cumulative == 0 {
+            return Err(Error::Other(
+                "close needs a voucher and nothing was spent on this channel yet".to_string(),
+            ));
+        }
+        self.sign(self.cumulative).await
     }
 
     /// Build a `SessionAction::Open` for the payment-channels program.
@@ -984,6 +1013,21 @@ mod tests {
     use crate::mpp::protocol::solana::{mints, programs};
     use solana_keychain::MemorySigner;
 
+    // A watermark moved outside `record_voucher` leaves the recorded voucher
+    // behind, so the close signs one there; before any spend there is nothing
+    // to sign.
+    #[tokio::test]
+    async fn close_without_an_increment_signs_at_the_watermark() {
+        let mut active = ActiveSession::new(Pubkey::new_unique(), signer(1));
+        assert!(active.close_action(None).await.is_err());
+        active.sign_increment(10).await.unwrap();
+        active.cumulative = 25;
+        let SessionAction::Close(payload) = active.close_action(Some(0)).await.unwrap() else {
+            panic!("close action");
+        };
+        assert_eq!(payload.voucher.unwrap().data.cumulative_amount, "25");
+    }
+
     #[test]
     fn deployment_identity_is_explicit_and_v1_wire_is_unchanged() {
         let mut request = request(Pubkey::new_unique());
@@ -1155,10 +1199,12 @@ mod tests {
             }
             _ => panic!("close action"),
         }
-        assert!(matches!(
-            active.close_action(None).await.unwrap(),
-            SessionAction::Close(_)
-        ));
+        match active.close_action(None).await.unwrap() {
+            SessionAction::Close(payload) => {
+                assert_eq!(payload.voucher.unwrap().data.cumulative_amount, "35")
+            }
+            _ => panic!("close action"),
+        }
         assert!(matches!(
             active.topup_action(10, "topup"),
             SessionAction::TopUp(_)
