@@ -142,6 +142,7 @@ async fn open(config: StreamConfig) -> (MeteredStream<FakeScheme>, Harness) {
     })
     .await
     .unwrap();
+    assert_eq!(stream.payer(), PAYER);
     let harness = Harness {
         scheme,
         registry,

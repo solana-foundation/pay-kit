@@ -69,6 +69,7 @@ pub enum SendStatus {
 /// reaching its last line.
 pub struct MeteredStream<S: ChunkScheme> {
     id: StreamId,
+    payer: String,
     core: Option<Core<S>>,
 }
 
@@ -82,9 +83,10 @@ impl<S: ChunkScheme> MeteredStream<S> {
             ));
         }
         let id = StreamId::mint()?;
+        let payer = open.first_chunk.payer.clone();
         let registration = Registration {
             id: id.clone(),
-            payer: open.first_chunk.payer.clone(),
+            payer: payer.clone(),
             pinned: PinnedTerms::of(&open.accepted)?,
             resource: open.resource.clone(),
         };
@@ -108,6 +110,7 @@ impl<S: ChunkScheme> MeteredStream<S> {
         Ok((
             Self {
                 id,
+                payer,
                 core: Some(core),
             },
             frames,
@@ -117,6 +120,11 @@ impl<S: ChunkScheme> MeteredStream<S> {
     /// The stream's id.
     pub fn id(&self) -> &StreamId {
         &self.id
+    }
+
+    /// The account whose verified payment opened the stream.
+    pub fn payer(&self) -> &str {
+        &self.payer
     }
 
     /// Finish the slow part of the first payment (confirming its deposit)
