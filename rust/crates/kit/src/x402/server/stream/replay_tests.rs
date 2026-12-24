@@ -358,13 +358,14 @@ mod nonces {
         let clock = TestClock::new();
         let ledger = ledger_at(&clock, 10 * PROOF_AGE_MAX.as_secs());
         let id = played(&ledger, 1);
-        for nonce in 0..PROOFS_PER_STREAM_MAX {
-            spend(&ledger, &id, &nonce.to_string()).unwrap();
+        for _ in 0..PROOFS_PER_STREAM_MAX {
+            spend(&ledger, &id, &unused_nonce()).unwrap();
         }
-        let one_more = spend(&ledger, &id, "more");
+        let more = unused_nonce();
+        let one_more = spend(&ledger, &id, &more);
         assert_eq!(one_more, Err(ResumeRefusal::Unauthorized));
         clock.advance(PROOF_AGE_MAX.as_secs() + 1);
-        assert_eq!(spend(&ledger, &id, "more"), Ok(()));
+        assert_eq!(spend(&ledger, &id, &more), Ok(()));
     }
 }
 
