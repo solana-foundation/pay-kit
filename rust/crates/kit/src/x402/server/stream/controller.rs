@@ -380,14 +380,15 @@ impl<S: ChunkScheme> Core<S> {
     /// Prepare chunk 1's payment. A client that leaves meanwhile does not
     /// interrupt it: a deposit already broadcast must still be recorded.
     async fn prepare(&mut self) -> Result<(), EndReason> {
+        // A resumed stream has no first payment to wait for.
+        let ChunkPayment::Reserved(grant) = &mut self.payment else {
+            return self.check_client();
+        };
         assert_eq!(
             (self.chunk, self.units_in_chunk),
             (1, 0),
             "a stream is prepared before it delivers"
         );
-        let ChunkPayment::Reserved(grant) = &mut self.payment else {
-            return Ok(());
-        };
         let mut keepalive = tokio::time::interval(self.config.keepalive_interval);
         keepalive.tick().await;
         let prepared = {
