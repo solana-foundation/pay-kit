@@ -67,6 +67,13 @@ pub use select::{
 #[cfg(feature = "axum")]
 mod gate;
 
+/// Metered x402 streaming for axum.
+#[cfg(feature = "axum")]
+mod gate_stream;
+
+#[cfg(feature = "axum")]
+pub use gate_stream::{paid_batch_stream, StreamRequest};
+
 #[cfg(feature = "axum")]
 pub use gate::{
     paid_batch_get, paid_batch_post, paid_get, paid_post, paid_upto_get, paid_upto_post, Charge,

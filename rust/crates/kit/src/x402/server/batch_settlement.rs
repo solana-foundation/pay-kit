@@ -198,6 +198,42 @@ fn reservation_lease(max_timeout_seconds: u64) -> std::time::Duration {
 
 /// A record left behind by a released opening deposit: no escrow, no accepted
 /// voucher and no work in flight. It authorizes nothing.
+/// Apply a confirmed setup transaction to its channel's record. Idempotent.
+fn record_confirmed_deposit(
+    state: &mut ChannelState,
+    channel: &Channel,
+    rent_payer: String,
+    deposit_signature: Option<String>,
+    now: i64,
+) {
+    // A top-up only ever raises the ceiling; never let a stale read lower a
+    // deposit the chain has confirmed.
+    state.deposit = state.deposit.max(channel.deposit);
+    state.settled_on_chain = state.settled_on_chain.max(channel.settlement.settled);
+    state.distributed_on_chain = state
+        .distributed_on_chain
+        .max(channel.settlement.payout_watermark);
+    state.open_slot = Some(channel.open_slot);
+    state.set_grace_period(channel.grace_period);
+    state.rent_payer = rent_payer;
+    // `check_channel_bindings` held it open.
+    state.record_onchain_observation(
+        OnchainObservation {
+            slot: None,
+            lifecycle: ObservedLifecycle::Open,
+        },
+        now.max(0) as u64,
+    );
+    state.pending_setup = None;
+    // Marks this escrow as applied, so a retry re-uses the confirmed deposit
+    // rather than adding it again.
+    if let Some(signature) = deposit_signature {
+        if !state.processed_topup_signatures.contains(&signature) {
+            state.processed_topup_signatures.push(signature);
+        }
+    }
+}
+
 fn is_empty_tombstone(state: &ChannelState) -> bool {
     state.deposit == 0
         && state.cumulative == 0
@@ -280,15 +316,41 @@ struct FailedSubmission {
 /// the sync `RpcClient` call otherwise blocks a Tokio runtime thread for a full
 /// RPC round-trip on every stale-snapshot refresh, which under load serializes
 /// unrelated paid requests and collapses gateway throughput.
+/// Tries one verification read gets. A payer is waiting, and each try may last
+/// as long as the RPC client's 30 s timeout, so only one more.
+const READ_ATTEMPTS: u32 = 2;
+
+/// Pause before a read is tried again: long enough for a dropped connection
+/// or a rate limit to clear, short next to the round trip itself.
+const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Run an idempotent chain read, once more if it fails. A read that failed
+/// says nothing about the payment, which must not be refused over a blip.
+/// Blocking, like the reads.
+fn read_with_retry<T, E: std::fmt::Display>(
+    what: &str,
+    read: impl Fn() -> Result<T, E>,
+) -> Result<T, E> {
+    for attempt in 1..READ_ATTEMPTS {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(error) => tracing::debug!(what, attempt, %error, "chain read failed; retrying"),
+        }
+        std::thread::sleep(READ_RETRY_DELAY);
+    }
+    read()
+}
+
 fn rpc_lookup_channel(
     rpc: &RpcClient,
     channel_id: &Pubkey,
     program_id: &Pubkey,
 ) -> Result<Option<Channel>, Error> {
-    let account = rpc
-        .get_account_with_commitment(channel_id, rpc.commitment())
-        .map_err(|e| Error::Rpc(format!("channel account fetch failed: {e}")))?
-        .value;
+    let account = read_with_retry("channel", || {
+        rpc.get_account_with_commitment(channel_id, rpc.commitment())
+    })
+    .map_err(|e| Error::Rpc(format!("channel account fetch failed: {e}")))?
+    .value;
     account
         .map(|account| {
             decode_channel_account(
@@ -431,7 +493,21 @@ fn broadcast_and_confirm_deposit(
         .signatures
         .first()
         .ok_or_else(|| Error::Other("transaction has no signature slot".into()))?;
-    match deposit_signature_status(rpc, &signature) {
+    // Simulate the exact bytes before they reach the network. The static
+    // policy has already bounded what the sponsor is authorizing; this
+    // catches the rest — an unfunded payer, a frozen or wrong-owner token
+    // account, a settlement path that would not be usable later — while
+    // rejecting is still free. The status read shares its round trip and is
+    // judged first: a landed transaction fails its own simulation.
+    let (status, simulation) = std::thread::scope(|scope| {
+        let simulation = scope.spawn(|| crate::core::rpc::simulate_transaction(rpc, tx));
+        let status = deposit_signature_status(rpc, &signature);
+        (
+            status,
+            simulation.join().expect("an RPC call does not panic"),
+        )
+    });
+    match status {
         DepositSignatureStatus::Confirmed => return Ok(signature.to_string()),
         DepositSignatureStatus::Failed(error) => {
             return Err(batch_err(
@@ -441,13 +517,8 @@ fn broadcast_and_confirm_deposit(
         }
         DepositSignatureStatus::Pending => {}
     }
-    // Simulate the exact bytes before they reach the network. The static
-    // policy has already bounded what the sponsor is authorizing; this
-    // catches the rest — an unfunded payer, a frozen or wrong-owner token
-    // account, a settlement path that would not be usable later — while
-    // rejecting is still free.
-    let simulation = crate::core::rpc::simulate_transaction(rpc, tx)
-        .map_err(|e| batch_err(codes::INVALID_SETTLEMENT_SIMULATION, e.to_string()))?;
+    let simulation =
+        simulation.map_err(|e| batch_err(codes::INVALID_SETTLEMENT_SIMULATION, e.to_string()))?;
     if let Some(err) = simulation.value.err {
         let logs = simulation.value.logs.unwrap_or_default().join(" | ");
         if await_ambiguous_deposit_confirmation(rpc, &signature)? {
@@ -693,6 +764,10 @@ pub struct BatchOutcome {
     /// The store's proof that `authorization` was reserved; set only once the
     /// reservation succeeds, and required to commit.
     reservation: Option<ReservationToken>,
+    /// The co-signed setup transaction's signature, once
+    /// [`X402BatchSettlement::confirm_deposit`] confirmed and recorded it, so
+    /// the commit does not go back to the chain for it.
+    confirmed_deposit: Option<String>,
     _guard: ChannelGuard,
 }
 
@@ -730,6 +805,9 @@ pub struct X402BatchSettlement {
     store: Arc<dyn ChannelStore>,
     tx_pipeline: Arc<tokio::sync::OnceCell<TxPipeline>>,
     in_flight: InFlight,
+    /// A recent blockhash refreshed out of band, so a challenge costs no RPC
+    /// call. `None`, or a stale entry, falls back to a direct fetch.
+    blockhash_cache: Option<crate::core::blockhash::BlockhashCache>,
 }
 
 impl X402BatchSettlement {
@@ -785,7 +863,14 @@ impl X402BatchSettlement {
             .rpc_url
             .clone()
             .unwrap_or_else(|| default_rpc_url(&config.cluster).to_string());
-        let rpc = Arc::new(RpcClient::new(rpc_url));
+        // Named because the client's default is `finalized`. Alpenglow made the
+        // two all but simultaneous on Solana's clusters, but Surfpool still
+        // finalizes 31 slots later, over a minute on a slow one. `confirmed`
+        // is also what the other schemes wait for.
+        let rpc = Arc::new(RpcClient::new_with_commitment(
+            rpc_url,
+            solana_commitment_config::CommitmentConfig::confirmed(),
+        ));
         Ok(Self {
             // Version 0 only until the host opts in with `with_tx_v1`; no RPC call here.
             accepted_versions: vec![TxVersion::V0],
@@ -796,7 +881,15 @@ impl X402BatchSettlement {
             store,
             tx_pipeline: Arc::new(tokio::sync::OnceCell::new()),
             in_flight: InFlight::default(),
+            blockhash_cache: None,
         })
+    }
+
+    /// Embed the blockhash of `cache`, which the host refreshes in the
+    /// background, in challenges instead of fetching one for each.
+    pub fn with_blockhash_cache(mut self, cache: crate::core::blockhash::BlockhashCache) -> Self {
+        self.blockhash_cache = Some(cache);
+        self
     }
 
     /// Choose whether version-1 transactions are accepted, advertised and used
@@ -944,13 +1037,14 @@ impl X402BatchSettlement {
                     .then_some(V1_MAX_CLAIM_CHANNELS as u32),
                 max_settle_channels: (self.tx_version() == TxVersion::V1)
                     .then_some(V1_MAX_SETTLE_CHANNELS as u32),
+                stream: None,
             },
         })
     }
 
     /// Build the full 402 challenge.
     ///
-    /// One `getLatestBlockhash` supplies both hints: its response context
+    /// One `getLatestBlockhash`, or the blockhash cache, supplies both hints: its response context
     /// carries the slot, which the client uses as `channelConfig.openSlot`. Both
     /// are construction conveniences — a client may ignore them and fetch its
     /// own, and neither is part of the signed voucher.
@@ -964,9 +1058,14 @@ impl X402BatchSettlement {
         resource: Option<&str>,
     ) -> Result<BatchRequiredEnvelope, Error> {
         let mut requirement = self.requirements(amount)?;
-        let hint =
-            crate::core::blockhash::fetch_blockhash_with_slot(&self.rpc, self.rpc.commitment())
-                .map_err(|e| Error::Rpc(format!("failed to fetch recent blockhash: {e}")))?;
+        let cached = self.blockhash_cache.as_ref().and_then(|cache| cache.get());
+        let hint = match cached {
+            Some(hint) => hint,
+            None => {
+                crate::core::blockhash::fetch_blockhash_with_slot(&self.rpc, self.rpc.commitment())
+                    .map_err(|e| Error::Rpc(format!("failed to fetch recent blockhash: {e}")))?
+            }
+        };
         requirement.extra.recent_blockhash = Some(hint.blockhash);
         requirement.extra.recent_slot = Some(hint.slot);
         Ok(self.envelope(requirement, None, resource))
@@ -1184,6 +1283,7 @@ impl X402BatchSettlement {
                     opens_channel: false,
                     authorization: None,
                     reservation: None,
+                    confirmed_deposit: None,
                     _guard: guard,
                 })
             }
@@ -1262,6 +1362,7 @@ impl X402BatchSettlement {
                     opens_channel: false,
                     authorization: Some(authorization),
                     reservation: None,
+                    confirmed_deposit: None,
                     _guard: guard,
                 })
             }
@@ -1287,19 +1388,7 @@ impl X402BatchSettlement {
                 // here lost it (a restart over an in-memory store, a fresh
                 // replica): the vouchers it accepted lived only in that record,
                 // so seeding a zero watermark would serve them again.
-                let onchain_without_record = match &stored {
-                    Some(_) => None,
-                    None => Some(self.lookup_channel(&channel_id).await?.is_some()),
-                };
-                if onchain_without_record == Some(true) {
-                    return Err(batch_err(
-                        codes::INVALID_CHANNEL_STATE,
-                        format!(
-                            "channel {channel_b58} is open onchain but has no record in this \
-                             store; its accepted vouchers are unknown, so open a new channel"
-                        ),
-                    ));
-                }
+                // That read is `unrecorded`, joined with the others below.
                 let deposit_amount = deposit.amount()?;
                 let form = setup_form_from_transaction(&deposit.transaction, &program_id)?;
                 if let Some(state) = &stored {
@@ -1317,24 +1406,14 @@ impl X402BatchSettlement {
                         max_claimable,
                         charge,
                     )?,
-                    None => {
-                        if max_claimable != charge {
-                            return Err(batch_err(
-                                codes::INVALID_CUMULATIVE_AMOUNT_MISMATCH,
-                                format!(
-                                    "first voucher must authorize exactly {charge}, got {max_claimable}"
-                                ),
-                            ));
-                        }
-                        false
-                    }
+                    // Its amount is checked below, once the chain has said
+                    // that the channel is new.
+                    None => false,
                 };
                 let mint = self.mint()?;
                 let token_program = self.token_program()?;
                 let receiver = pc::parse_pubkey(&requirements.pay_to)?;
-                self.check_mint_owner(&mint, &token_program)?;
                 let payer = pc::parse_pubkey(&config.payer)?;
-                self.check_settlement_accounts(&mint, &token_program, &receiver, &payer)?;
                 let expectations = TransactionExpectations {
                     program_id: &program_id,
                     fee_payer: &self.fee_payer,
@@ -1353,28 +1432,74 @@ impl X402BatchSettlement {
                 // the payer has already escrowed into. A landed `open` is
                 // recognized by the confirmed channel, or by the pending-setup
                 // record this server wrote before broadcasting.
-                let carried_signature =
-                    payer_signature(&pc::decode_transaction(&deposit.transaction)?);
+                let carried = pc::decode_transaction(&deposit.transaction)?;
+                let carried_signature = payer_signature(&carried);
                 let retrying = stored
                     .as_ref()
                     .and_then(|s| s.pending_setup.as_ref())
                     .is_some_and(|setup| {
                         Some(setup.payer_signature.as_str()) == carried_signature.as_deref()
                     })
-                    || match onchain_without_record {
-                        Some(landed) => landed,
-                        None => self.lookup_channel(&channel_id).await?.is_some(),
-                    };
-                let recent_slot = (matches!(form, SetupForm::Open) && !retrying)
-                    .then(|| {
-                        crate::core::blockhash::fetch_blockhash_with_slot(
-                            &self.rpc,
-                            self.rpc.commitment(),
+                    || (stored.is_some() && self.lookup_channel(&channel_id).await?.is_some());
+                // The payer waits for these reads before anything is served, and
+                // none needs another's answer, so they share one round trip.
+                // Their verdicts are still taken in order, below.
+                let (unrecorded, settlement, recent_slot, can_land) = tokio::join!(
+                    async {
+                        match &stored {
+                            Some(_) => Ok(None),
+                            None => self.lookup_channel(&channel_id).await,
+                        }
+                    },
+                    self.check_settlement_accounts_off_runtime(
+                        mint,
+                        token_program,
+                        receiver,
+                        payer
+                    ),
+                    async {
+                        if matches!(form, SetupForm::Open) && !retrying {
+                            self.current_slot().await
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        // The deposit is broadcast only after the handler runs,
+                        // so a transaction that cannot land must be refused now.
+                        // One this server already recorded may be in flight or
+                        // committed, and its funds already moved.
+                        if deposit_already_recorded(stored.as_ref(), carried_signature.as_deref()) {
+                            return Ok(());
+                        }
+                        self.check_deposit_can_land(
+                            &carried,
+                            &payer,
+                            &mint,
+                            &token_program,
+                            deposit_amount,
                         )
-                        .ok()
-                        .map(|hint| hint.slot)
-                    })
-                    .flatten();
+                        .await
+                    },
+                );
+                if unrecorded?.is_some() {
+                    return Err(batch_err(
+                        codes::INVALID_CHANNEL_STATE,
+                        format!(
+                            "channel {channel_b58} is open onchain but has no record in this \
+                             store; its accepted vouchers are unknown, so open a new channel"
+                        ),
+                    ));
+                }
+                if stored.is_none() && max_claimable != charge {
+                    return Err(batch_err(
+                        codes::INVALID_CUMULATIVE_AMOUNT_MISMATCH,
+                        format!(
+                            "first voucher must authorize exactly {charge}, got {max_claimable}"
+                        ),
+                    ));
+                }
+                settlement?;
                 let validated =
                     crate::x402::protocol::schemes::batch_settlement::validate_setup_transaction(
                         &deposit.transaction,
@@ -1384,20 +1509,9 @@ impl X402BatchSettlement {
                         recent_slot,
                     )?;
                 let deposit_signature = payer_signature(&validated.transaction);
-                // The deposit is broadcast only after the handler runs, so a
-                // transaction that cannot land must be refused now. One this
-                // server already recorded may be in flight or committed, and
-                // its funds already moved.
-                if !deposit_already_recorded(stored.as_ref(), deposit_signature.as_deref()) {
-                    self.check_deposit_can_land(
-                        &validated.transaction,
-                        &payer,
-                        &mint,
-                        &token_program,
-                        deposit_amount,
-                    )
-                    .await?;
-                }
+                // What was checked is what was validated.
+                assert_eq!(deposit_signature, carried_signature);
+                can_land?;
                 let deposit_after = Self::deposit_ceiling(
                     stored.as_ref(),
                     deposit_amount,
@@ -1419,6 +1533,7 @@ impl X402BatchSettlement {
                     opens_channel: matches!(form, SetupForm::Open),
                     authorization: Some(authorization),
                     reservation: None,
+                    confirmed_deposit: None,
                     _guard: guard,
                 })
             }
@@ -1548,29 +1663,6 @@ impl X402BatchSettlement {
         Ok(())
     }
 
-    /// Confirm the advertised token program really owns the mint.
-    ///
-    /// The ATA derivations in the setup transaction depend on it, so a token
-    /// program that disagrees with the chain would have the sponsor validate
-    /// accounts the program will never touch.
-    fn check_mint_owner(&self, mint: &Pubkey, token_program: &Pubkey) -> Result<(), Error> {
-        let account = self
-            .rpc
-            .get_account(mint)
-            .map_err(|e| Error::Rpc(format!("mint fetch failed: {e}")))?;
-        if pc::from_address(&account.owner) != *token_program {
-            return Err(batch_err(
-                codes::INVALID_TOKEN_PROGRAM,
-                format!(
-                    "tokenProgram {} does not own mint {}",
-                    pc::pubkey_string(token_program),
-                    pc::pubkey_string(mint)
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     /// Ensure a channel can later distribute its settled funds before the
     /// sponsor co-signs the escrow transaction.
     ///
@@ -1578,6 +1670,14 @@ impl X402BatchSettlement {
     /// the role that will receive the payout: an uninitialized, frozen,
     /// wrong-mint or wrong-owner account would fail `distribute` only after the
     /// escrow is already locked and the request already served.
+    ///
+    /// The advertised token program must really own the mint too: the account
+    /// addresses here and in the setup transaction derive from it, so one that
+    /// disagrees with the chain would have the sponsor validate accounts the
+    /// program will never touch.
+    ///
+    /// All of them are read in one request: a payer waits for this before
+    /// anything is served, and one round trip also sees them at one slot.
     fn check_settlement_accounts(
         &self,
         mint: &Pubkey,
@@ -1585,7 +1685,7 @@ impl X402BatchSettlement {
         receiver: &Pubkey,
         payer: &Pubkey,
     ) -> Result<(), Error> {
-        for (role, owner) in [
+        let destinations = [
             ("payee", self.fee_payer),
             ("treasury", self.treasury_owner()),
             ("receiver", *receiver),
@@ -1593,33 +1693,101 @@ impl X402BatchSettlement {
             // pays `deposit - settled` back through it, so an unusable one
             // would strand the remainder of an escrow this server sponsored.
             ("payer", *payer),
-        ] {
+        ]
+        .map(|(role, owner)| {
             let (ata, _) = pc::find_associated_token_address(&owner, mint, token_program);
+            (role, owner, ata)
+        });
+        let addresses: Vec<Pubkey> = std::iter::once(*mint)
+            .chain(destinations.iter().map(|(_, _, ata)| *ata))
+            .collect();
+        let accounts = read_with_retry("settlement accounts", || {
+            self.rpc.get_multiple_accounts(&addresses)
+        })
+        .map_err(|e| {
+            batch_err(
+                codes::INVALID_SETTLEMENT_SIMULATION,
+                format!("mint and settlement ATA reads failed: {e}"),
+            )
+        })?;
+        // A short answer must never pass as "every account is fine".
+        if accounts.len() != addresses.len() {
+            return Err(batch_err(
+                codes::INVALID_SETTLEMENT_SIMULATION,
+                format!(
+                    "mint and settlement ATA reads returned {} of {} accounts",
+                    accounts.len(),
+                    addresses.len()
+                ),
+            ));
+        }
+        let mint_account = accounts[0]
+            .as_ref()
+            .ok_or_else(|| Error::Rpc(format!("mint {mint} does not exist")))?;
+        if pc::from_address(&mint_account.owner) != *token_program {
+            return Err(batch_err(
+                codes::INVALID_TOKEN_PROGRAM,
+                format!("tokenProgram {token_program} does not own mint {mint}"),
+            ));
+        }
+        for ((role, owner, ata), account) in destinations.iter().zip(&accounts[1..]) {
+            let problem = match account {
+                None => Some("does not exist".to_string()),
+                Some(account) => unusable_settlement_account(
+                    &pc::from_address(&account.owner),
+                    &account.data,
+                    owner,
+                    mint,
+                    token_program,
+                ),
+            };
             // Spec §7: "setup or settlement-readiness simulation/checks failed
             // before accepting the deposit".
-            let reject = |detail: String| {
-                Err(batch_err(
+            if let Some(problem) = problem {
+                return Err(batch_err(
                     codes::INVALID_SETTLEMENT_SIMULATION,
-                    format!("{role} settlement ATA {ata} {detail}"),
-                ))
-            };
-            let account = self.rpc.get_account(&ata).map_err(|e| {
-                batch_err(
-                    codes::INVALID_SETTLEMENT_SIMULATION,
-                    format!("{role} settlement ATA {ata} is unavailable: {e}"),
-                )
-            })?;
-            if let Some(problem) = unusable_settlement_account(
-                &pc::from_address(&account.owner),
-                &account.data,
-                &owner,
-                mint,
-                token_program,
-            ) {
-                return reject(problem);
+                    format!("{role} settlement ATA {ata} {problem}"),
+                ));
             }
         }
         Ok(())
+    }
+
+    /// [`Self::check_settlement_accounts`] on a blocking thread.
+    async fn check_settlement_accounts_off_runtime(
+        &self,
+        mint: Pubkey,
+        token_program: Pubkey,
+        receiver: Pubkey,
+        payer: Pubkey,
+    ) -> Result<(), Error> {
+        let server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            server.check_settlement_accounts(&mint, &token_program, &receiver, &payer)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("settlement account task failed: {e}")))?
+    }
+
+    /// The chain's current slot, for the open-slot window. `None` when it
+    /// cannot be read: the program enforces the window itself.
+    async fn current_slot(&self) -> Option<u64> {
+        let rpc = Arc::clone(&self.rpc);
+        let read = tokio::task::spawn_blocking(move || {
+            crate::core::blockhash::fetch_blockhash_with_slot(&rpc, rpc.commitment())
+        })
+        .await;
+        match read {
+            Ok(Ok(hint)) => Some(hint.slot),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "no slot for the open window check");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "slot read task failed");
+                None
+            }
+        }
     }
 
     /// The checks a deposit transaction must pass before the handler runs,
@@ -2232,6 +2400,69 @@ impl X402BatchSettlement {
         Ok(())
     }
 
+    /// Broadcast and record a carried deposit now, before the resource is
+    /// served, instead of leaving it to [`Self::finish_commit`].
+    ///
+    /// For a resource whose delivery overlaps its settlement (a metered
+    /// stream), where confirming the escrow mid-delivery would stall it.
+    /// Nothing is charged: the voucher is still committed, or released, by
+    /// the caller. A released outcome leaves the escrow on the channel's
+    /// record, spendable by its next voucher.
+    ///
+    /// A no-op without a deposit or once confirmed, and safe to call again
+    /// after a failure: a landed transaction is re-confirmed, not re-sent.
+    pub async fn confirm_deposit(&self, outcome: &mut BatchOutcome) -> Result<(), Error> {
+        self.reservation_of(outcome)?;
+        let BatchPayload::Deposit { deposit, .. } = &outcome.payload else {
+            return Ok(());
+        };
+        if outcome.confirmed_deposit.is_some() {
+            return Ok(());
+        }
+        let (signature, channel) = self
+            .broadcast_deposit(outcome, &deposit.transaction)
+            .await?;
+        let deposit_signature = outcome.deposit_signature.clone();
+        let rent_payer = self.fee_payer();
+        let now = now_unix() as i64;
+        self.store
+            .mutate_channel(
+                &outcome.channel_id,
+                None,
+                Box::new(move |state| {
+                    record_confirmed_deposit(state, &channel, rent_payer, deposit_signature, now);
+                    Ok(())
+                }),
+            )
+            .await
+            .map_err(|e| Error::Other(format!("store error: {e}")))?;
+        outcome.confirmed_deposit = Some(signature);
+        Ok(())
+    }
+
+    /// Broadcast `outcome`'s setup transaction, wait for it to confirm, and
+    /// check the channel it left behind.
+    async fn broadcast_deposit(
+        &self,
+        outcome: &BatchOutcome,
+        transaction: &str,
+    ) -> Result<(String, Channel), Error> {
+        let signature = self.broadcast_client_transaction(transaction).await?;
+        let channel = self
+            .fetch_channel(&pc::parse_pubkey(&outcome.channel_id)?)
+            .await?;
+        self.check_channel_bindings(
+            &channel,
+            outcome.payload.channel_config(),
+            &outcome.requirements.pay_to,
+            // The escrow must cover what this voucher authorizes: that is what
+            // the program enforces at `settle`, and it stays true when a retry
+            // re-confirms a deposit that landed.
+            outcome.max_claimable,
+        )?;
+        Ok((signature, channel))
+    }
+
     /// Finish committing an authorization whose handler succeeded: broadcast
     /// any carried setup transaction, advance the voucher watermark, and store
     /// the response returned for it.
@@ -2249,24 +2480,17 @@ impl X402BatchSettlement {
             .clone();
 
         // The escrow is broadcast only now, after the handler succeeded: the
-        // scheme puts the deposit transaction in the post-handler settle.
-        let (transaction, amount, confirmed) = match &outcome.payload {
-            BatchPayload::Deposit { deposit, .. } => {
-                let signature = self
-                    .broadcast_client_transaction(&deposit.transaction)
+        // scheme puts the deposit transaction in the post-handler settle. A
+        // caller that already ran `confirm_deposit` has it recorded.
+        let (transaction, amount, confirmed) = match (&outcome.payload, &outcome.confirmed_deposit)
+        {
+            (BatchPayload::Deposit { deposit, .. }, Some(signature)) => {
+                (signature.clone(), deposit.amount.clone(), None)
+            }
+            (BatchPayload::Deposit { deposit, .. }, None) => {
+                let (signature, channel) = self
+                    .broadcast_deposit(outcome, &deposit.transaction)
                     .await?;
-                let channel = self
-                    .fetch_channel(&pc::parse_pubkey(&outcome.channel_id)?)
-                    .await?;
-                self.check_channel_bindings(
-                    &channel,
-                    outcome.payload.channel_config(),
-                    &outcome.requirements.pay_to,
-                    // The escrow must cover what this voucher authorizes: that
-                    // is what the program enforces at `settle`, and it stays
-                    // true when a retry re-confirms a deposit that landed.
-                    outcome.max_claimable,
-                )?;
                 (signature, deposit.amount.clone(), Some(channel))
             }
             _ => (String::new(), String::new(), None),
@@ -2288,33 +2512,13 @@ impl X402BatchSettlement {
                 None,
                 Box::new(move |state| {
                     if let Some(channel) = &confirmed {
-                        // A top-up only ever raises the ceiling; never let a
-                        // stale read lower a deposit the chain has confirmed.
-                        state.deposit = state.deposit.max(channel.deposit);
-                        state.settled_on_chain =
-                            state.settled_on_chain.max(channel.settlement.settled);
-                        state.distributed_on_chain = state
-                            .distributed_on_chain
-                            .max(channel.settlement.payout_watermark);
-                        state.open_slot = Some(channel.open_slot);
-                        state.set_grace_period(channel.grace_period);
-                        state.rent_payer = rent_payer;
-                        // `check_channel_bindings` held it open.
-                        state.record_onchain_observation(
-                            OnchainObservation {
-                                slot: None,
-                                lifecycle: ObservedLifecycle::Open,
-                            },
-                            now.max(0) as u64,
+                        record_confirmed_deposit(
+                            state,
+                            channel,
+                            rent_payer,
+                            deposit_signature,
+                            now,
                         );
-                        state.pending_setup = None;
-                        // Marks this escrow as applied, so a retry re-uses the
-                        // confirmed deposit rather than adding it again.
-                        if let Some(signature) = deposit_signature {
-                            if !state.processed_topup_signatures.contains(&signature) {
-                                state.processed_topup_signatures.push(signature);
-                            }
-                        }
                     }
                     // Completed before the reservation; never adopted here,
                     // after the handler has already been served.
@@ -4133,17 +4337,22 @@ fn deposit_can_land(
     deposit_amount: u64,
 ) -> Result<(), Error> {
     let not_ready = |detail: String| batch_err(codes::INVALID_SETTLEMENT_SIMULATION, detail);
-    let live = rpc
-        .is_blockhash_valid(blockhash, rpc.commitment())
-        .map_err(|e| not_ready(format!("deposit blockhash check failed: {e}")))?;
+    // Two independent reads, one round trip.
+    let (live, account) = std::thread::scope(|scope| {
+        let account = scope.spawn(|| read_with_retry("payer balance", || rpc.get_account(ata)));
+        let live = read_with_retry("blockhash", || {
+            rpc.is_blockhash_valid(blockhash, rpc.commitment())
+        });
+        (live, account.join().expect("an RPC read does not panic"))
+    });
+    let live = live.map_err(|e| not_ready(format!("deposit blockhash check failed: {e}")))?;
     if !live {
         return Err(not_ready(format!(
             "deposit transaction blockhash {blockhash} is not live"
         )));
     }
-    let account = rpc
-        .get_account(ata)
-        .map_err(|e| not_ready(format!("payer token account {ata} is unavailable: {e}")))?;
+    let account =
+        account.map_err(|e| not_ready(format!("payer token account {ata} is unavailable: {e}")))?;
     let balance = account
         .data
         .get(64..72)
@@ -4614,6 +4823,7 @@ mod tests {
                 max_idle_secs: None,
                 max_claim_channels: None,
                 max_settle_channels: None,
+                stream: None,
             },
         };
         let (_, config, channel) = client(&fee_payer, &requirements);
@@ -5345,6 +5555,7 @@ mod tests {
                     &requirements,
                 )),
                 reservation: None,
+                confirmed_deposit: None,
                 _guard: handler.in_flight.acquire(&channel_b58).unwrap(),
             }
         };
@@ -5372,6 +5583,237 @@ mod tests {
             state.pending_setup.map(|setup| setup.payer_signature),
             Some("topup-fresh".to_string())
         );
+    }
+
+    /// A handler whose chain confirms every deposit and holds the opened
+    /// channel, with a reserved opening deposit.
+    async fn reserved_open() -> (X402BatchSettlement, Arc<MemoryChannelStore>, BatchOutcome) {
+        let store = Arc::new(MemoryChannelStore::new());
+        let key = SigningKey::from_bytes(&[21; 32]);
+        let mut keypair = [0u8; 64];
+        keypair[..32].copy_from_slice(key.as_bytes());
+        keypair[32..].copy_from_slice(key.verifying_key().as_bytes());
+        let signer = solana_keychain::MemorySigner::from_bytes(&keypair).unwrap();
+        let fee_payer = signer.pubkey();
+        let mut config = BatchConfig::new(PAY_TO, "localnet", Arc::new(signer));
+        config.withdraw_delay = 3600;
+        let handler = X402BatchSettlement::with_store(config, store.clone()).unwrap();
+        let requirements = handler.requirements("0.001").unwrap();
+        let (key, config, channel) = client(&fee_payer, &requirements);
+        let landed = onchain_channel(&config, &fee_payer, 5_000);
+        let handler = handler.with_rpc_client(chain_with(Some(&landed)));
+        let channel_b58 = pc::pubkey_string(&channel);
+        let first_voucher = voucher(&key, &channel, 1_000);
+        let authorization = authorization_for(&channel_b58, &first_voucher, 1_000, &requirements);
+        let tx = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::default()],
+            message: solana_message::VersionedMessage::V0(
+                solana_message::v0::Message::try_compile(
+                    &fee_payer,
+                    &[],
+                    &[],
+                    solana_hash::Hash::new_unique(),
+                )
+                .unwrap(),
+            ),
+        };
+        let mut outcome = BatchOutcome {
+            serve: true,
+            replay: false,
+            channel_id: channel_b58.clone(),
+            payer: config.payer.clone(),
+            charged_amount: 1_000,
+            payload: BatchPayload::Deposit {
+                channel_config: config,
+                voucher: Some(first_voucher),
+                deposit: crate::x402::protocol::schemes::batch_settlement::BatchDeposit {
+                    amount: "5000".to_string(),
+                    transaction: crate::core::tx::encode(&tx).unwrap(),
+                },
+                authorization: None,
+            },
+            requirements,
+            max_claimable: 1_000,
+            deposit_signature: Some("opener".to_string()),
+            opens_channel: true,
+            authorization: Some(authorization.clone()),
+            reservation: None,
+            confirmed_deposit: None,
+            _guard: handler.in_flight.acquire(&channel_b58).unwrap(),
+        };
+        let reserved = handler.reserve(&outcome, &authorization).await.unwrap();
+        let BatchReservation::Reserved(token) = reserved else {
+            panic!("the opening voucher reserves, got {reserved:?}");
+        };
+        outcome.reservation = Some(token);
+        (handler, store, outcome)
+    }
+
+    /// The RPC client defaults to `finalized`, which Surfpool reaches 31 slots
+    /// later.
+    #[test]
+    fn a_failed_read_is_tried_once_more_and_no_further() {
+        let reads = std::cell::Cell::new(0);
+        let read = |failures: u32| {
+            reads.set(0);
+            read_with_retry("test", || {
+                reads.set(reads.get() + 1);
+                if reads.get() > failures {
+                    Ok("answer")
+                } else {
+                    Err("unavailable")
+                }
+            })
+        };
+        assert_eq!((read(0), reads.get()), (Ok("answer"), 1));
+        assert_eq!((read(1), reads.get()), (Ok("answer"), 2));
+        assert_eq!((read(9), reads.get()), (Err("unavailable"), READ_ATTEMPTS));
+    }
+
+    #[test]
+    fn deposits_are_awaited_at_confirmed() {
+        let (handler, _) = handler(Arc::new(MemoryChannelStore::new()));
+        assert_eq!(
+            handler.rpc.commitment(),
+            solana_commitment_config::CommitmentConfig::confirmed()
+        );
+    }
+
+    #[test]
+    fn a_cached_blockhash_makes_a_challenge_without_an_rpc_call() {
+        let offline = || {
+            let (handler, _) = handler(Arc::new(MemoryChannelStore::new()));
+            handler.with_rpc_client(RpcClient::new_mock("fails".to_string()))
+        };
+        let cache = crate::core::blockhash::BlockhashCache::new();
+        // An empty cache is no answer: the challenge still asks the chain.
+        assert!(offline()
+            .with_blockhash_cache(cache.clone())
+            .challenge("0.001", None)
+            .is_err());
+        cache.set("11111111111111111111111111111111".into(), 1_000, 42);
+        let challenge = offline()
+            .with_blockhash_cache(cache)
+            .challenge("0.001", None)
+            .unwrap();
+        let extra = &challenge.accepts[0].extra;
+        assert_eq!(
+            extra.recent_blockhash.as_deref(),
+            Some("11111111111111111111111111111111")
+        );
+        assert_eq!(extra.recent_slot, Some(42));
+    }
+
+    #[test]
+    fn settlement_accounts_are_each_checked_in_one_read() {
+        use base64::Engine as _;
+        let (unread, _) = handler(Arc::new(MemoryChannelStore::new()));
+        let (mint, token_program) = (unread.mint().unwrap(), unread.token_program().unwrap());
+        let (receiver, payer) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let account = |data: &[u8], owner: &Pubkey| {
+            serde_json::json!({
+                "lamports": 1_000_000,
+                "data": [base64::engine::general_purpose::STANDARD.encode(data), "base64"],
+                "owner": pc::pubkey_string(owner),
+                "executable": false,
+                "rentEpoch": 0,
+                "space": data.len(),
+            })
+        };
+        let token_account = |owner: &Pubkey| {
+            let mut data = vec![0u8; 165];
+            data[..32].copy_from_slice(mint.as_ref());
+            data[32..64].copy_from_slice(owner.as_ref());
+            data[108] = 1;
+            account(&data, &token_program)
+        };
+        let healthy = vec![
+            account(&[0; 82], &token_program),
+            token_account(&unread.fee_payer),
+            token_account(&unread.treasury_owner()),
+            token_account(&receiver),
+            token_account(&payer),
+        ];
+        let check = |accounts: Vec<serde_json::Value>| {
+            let (handler, _) = handler(Arc::new(MemoryChannelStore::new()));
+            let mut mocks = std::collections::HashMap::new();
+            // The only answer available: a second read would not find it.
+            mocks.insert(
+                solana_rpc_client_api::request::RpcRequest::GetMultipleAccounts,
+                serde_json::json!({ "context": { "slot": 1 }, "value": accounts }),
+            );
+            handler
+                .with_rpc_client(RpcClient::new_mock_with_mocks("fails".to_string(), mocks))
+                .check_settlement_accounts(&mint, &token_program, &receiver, &payer)
+                .map_err(|e| e.to_string())
+        };
+        check(healthy.clone()).unwrap();
+
+        let stranger = token_account(&Pubkey::new_unique());
+        for (index, role) in [(1, "payee"), (2, "treasury"), (3, "receiver"), (4, "payer")] {
+            for bad in [serde_json::Value::Null, stranger.clone()] {
+                let mut accounts = healthy.clone();
+                accounts[index] = bad;
+                let error = check(accounts).unwrap_err();
+                assert!(
+                    error.contains(codes::INVALID_SETTLEMENT_SIMULATION),
+                    "{error}"
+                );
+                assert!(error.contains(&format!("{role} settlement ATA")), "{error}");
+            }
+        }
+        let mut wrong_program = healthy.clone();
+        wrong_program[0] = account(&[0; 82], &Pubkey::new_unique());
+        let error = check(wrong_program).unwrap_err();
+        assert!(error.contains(codes::INVALID_TOKEN_PROGRAM), "{error}");
+        let mut no_mint = healthy.clone();
+        no_mint[0] = serde_json::Value::Null;
+        assert!(check(no_mint).is_err());
+        assert!(check(healthy[..4].to_vec()).is_err(), "a short answer");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_deposit_is_recorded_uncharged_and_committed_off_chain() {
+        let (handler, store, mut outcome) = reserved_open().await;
+        let channel = outcome.channel_id.clone();
+
+        handler.confirm_deposit(&mut outcome).await.unwrap();
+        let state = store.get_channel(&channel).await.unwrap().unwrap();
+        assert_eq!((state.deposit, state.cumulative), (5_000, 0));
+        assert!(state.pending_setup.is_none());
+
+        // An empty chain: a second confirmation or a commit that went back to
+        // it for the channel would fail here.
+        let handler = handler.with_rpc_client(chain_with(None));
+        handler.confirm_deposit(&mut outcome).await.unwrap();
+        let response = handler.finish_commit(&outcome).await.unwrap();
+        assert!(response.success);
+        assert!(!response.transaction.is_empty(), "the deposit's signature");
+        assert_eq!(response.amount, "5000");
+        let state = store.get_channel(&channel).await.unwrap().unwrap();
+        assert_eq!((state.deposit, state.cumulative), (5_000, 1_000));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_without_a_prior_confirmation_still_broadcasts_the_deposit() {
+        let (handler, store, outcome) = reserved_open().await;
+        let response = handler.finish_commit(&outcome).await.unwrap();
+        assert_eq!(response.amount, "5000");
+        let state = store.get_channel(&outcome.channel_id).await.unwrap();
+        let state = state.unwrap();
+        assert_eq!((state.deposit, state.cumulative), (5_000, 1_000));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn releasing_a_confirmed_open_keeps_its_escrow_on_record() {
+        let (handler, store, mut outcome) = reserved_open().await;
+        let channel = outcome.channel_id.clone();
+        handler.confirm_deposit(&mut outcome).await.unwrap();
+        handler.release_authorization(outcome).await.unwrap();
+        let state = store.get_channel(&channel).await.unwrap().unwrap();
+        assert_eq!((state.deposit, state.cumulative), (5_000, 0));
+        assert!(state.pending_deliveries.is_empty());
+        assert!(!is_empty_tombstone(&state));
     }
 
     #[tokio::test]
@@ -5421,6 +5863,7 @@ mod tests {
             opens_channel: true,
             authorization: Some(authorization),
             reservation: Some(token_a),
+            confirmed_deposit: None,
             _guard: handler.in_flight.acquire(&channel_b58).unwrap(),
         };
 
@@ -6492,6 +6935,28 @@ mod tests {
     /// the already-accepted first voucher again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_replayed_open_for_an_unrecorded_onchain_channel_is_refused() {
+        use base64::Engine as _;
+        // Recognizable as an open, and nothing more: the refusal must come
+        // before the transaction's own validation.
+        let open = |fee_payer: &Pubkey| {
+            let message = solana_message::v0::Message::try_compile(
+                fee_payer,
+                &[solana_instruction::Instruction {
+                    program_id: pc::default_program_id(),
+                    accounts: vec![],
+                    data: vec![1],
+                }],
+                &[],
+                solana_hash::Hash::new_unique(),
+            )
+            .unwrap();
+            let transaction = VersionedTransaction {
+                signatures: vec![solana_signature::Signature::default()],
+                message: solana_message::VersionedMessage::V0(message),
+            };
+            base64::engine::general_purpose::STANDARD
+                .encode(bincode::serialize(&transaction).unwrap())
+        };
         let deposit_header = |handler: &X402BatchSettlement, fee_payer: &Pubkey| {
             let requirements = handler.requirements("0.001").unwrap();
             let (key, config, channel) = client(fee_payer, &requirements);
@@ -6500,7 +6965,7 @@ mod tests {
                 voucher: Some(voucher(&key, &channel, 1_000)),
                 deposit: crate::x402::protocol::schemes::batch_settlement::BatchDeposit {
                     amount: "5000".to_string(),
-                    transaction: "b64".to_string(),
+                    transaction: open(fee_payer),
                 },
                 authorization: None,
             };
@@ -6531,7 +6996,7 @@ mod tests {
         let err = fresh
             .verify_payment(&request, "0.001")
             .await
-            .expect_err("the placeholder transaction does not decode");
+            .expect_err("a bare open does not validate");
         assert!(!err.to_string().contains("has no record"), "{err}");
     }
 

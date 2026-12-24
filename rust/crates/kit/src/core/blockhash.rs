@@ -27,6 +27,10 @@ use solana_rpc_client_api::response::{Response, RpcBlockhash};
 /// blockhash can get without ever serving an expired one.
 const MAX_AGE: Duration = Duration::from_secs(45);
 
+/// Time between refreshes in [`BlockhashCache::keep_fresh`]: a few tries fit
+/// in [`MAX_AGE`], and a gate's idle cost stays at a few calls a minute.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
 /// A recent blockhash plus the block height past which it can no longer be
 /// used. Mirrors `RpcClient::get_latest_blockhash_with_commitment`, plus the
 /// slot observed at the same refresh so challenges can embed the `recentSlot`
@@ -82,6 +86,32 @@ impl BlockhashCache {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let (entry, stamped_at) = guard.as_ref()?;
         (stamped_at.elapsed() < MAX_AGE).then(|| entry.clone())
+    }
+
+    /// Refresh this cache from `rpc` until the returned future is dropped.
+    /// Spawn it beside the server whose challenges read the cache.
+    ///
+    /// A failed refresh is logged and tried again: the entry ages out at
+    /// [`MAX_AGE`] and readers go back to fetching their own.
+    pub async fn keep_fresh(self, rpc: Arc<RpcClient>) {
+        loop {
+            let reader = Arc::clone(&rpc);
+            // The entry is stamped when it is stored, so it is as old as the
+            // answer took: well within the slack between `MAX_AGE` and a
+            // blockhash's life.
+            let fetched = tokio::task::spawn_blocking(move || {
+                fetch_blockhash_with_slot(&reader, CommitmentConfig::confirmed())
+            })
+            .await;
+            match fetched {
+                Ok(Ok(entry)) => {
+                    self.set(entry.blockhash, entry.last_valid_block_height, entry.slot);
+                }
+                Ok(Err(error)) => tracing::debug!(%error, "blockhash refresh failed"),
+                Err(error) => tracing::warn!(%error, "blockhash refresh task failed"),
+            }
+            tokio::time::sleep(REFRESH_INTERVAL).await;
+        }
     }
 }
 

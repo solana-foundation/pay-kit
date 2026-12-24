@@ -30,6 +30,7 @@ pub mod rpc;
 pub mod session;
 pub mod settlement;
 pub mod signing;
+pub mod sse;
 pub mod store;
 pub mod tx;
 pub mod tx_pipeline;

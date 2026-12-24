@@ -132,6 +132,10 @@ pub struct PayKitConfig {
     /// durable store shared by every replica. `None` keeps an in-memory store:
     /// its channels are refused after a restart and must be reopened.
     pub batch_channel_store: Option<Arc<dyn crate::core::store::ChannelStore>>,
+    /// A recent blockhash the host refreshes in the background (see
+    /// [`BlockhashCache::keep_fresh`](crate::core::blockhash::BlockhashCache::keep_fresh)),
+    /// so a 402 needs no RPC call. `None` fetches one for every challenge.
+    pub blockhash_cache: Option<crate::core::blockhash::BlockhashCache>,
 }
 
 impl Default for PayKitConfig {
@@ -152,6 +156,7 @@ impl Default for PayKitConfig {
             tx_v1: TxV1Mode::Auto,
             disable_hint: false,
             batch_channel_store: None,
+            blockhash_cache: None,
         }
     }
 }
@@ -238,6 +243,10 @@ impl PayKit {
         })
         .map_err(|e| PayKitError::Mpp(e.to_string()))?
         .with_tx_v1(config.tx_v1);
+        let mpp = match config.blockhash_cache.clone() {
+            Some(cache) => mpp.with_blockhash_cache(cache),
+            None => mpp,
+        };
 
         let x402 = X402::new(X402Config {
             recipient: config.recipient.clone(),
@@ -252,6 +261,10 @@ impl PayKit {
         // Consumed exact signatures must be visible to every replica too.
         let x402 = match config.store.clone() {
             Some(store) => x402.with_store(store),
+            None => x402,
+        };
+        let x402 = match config.blockhash_cache.clone() {
+            Some(cache) => x402.with_blockhash_cache(cache),
             None => x402,
         };
 
@@ -278,7 +291,11 @@ impl PayKit {
                     fee_payer_signer: signer.clone(),
                     receiver_authorizer_signer: None,
                 })
-                .map(|upto| Arc::new(upto.with_tx_v1(config.tx_v1)))
+                .map(|upto| upto.with_tx_v1(config.tx_v1))
+                .map(|upto| match config.blockhash_cache.clone() {
+                    Some(cache) => Arc::new(upto.with_blockhash_cache(cache)),
+                    None => Arc::new(upto),
+                })
                 .map_err(|e| PayKitError::X402(e.to_string()))
             })
             .transpose()?;
@@ -300,7 +317,11 @@ impl PayKit {
                     Some(store) => X402BatchSettlement::with_store(batch, store),
                     None => X402BatchSettlement::new(batch),
                 }
-                .map(|batch| Arc::new(batch.with_tx_v1(config.tx_v1)))
+                .map(|batch| batch.with_tx_v1(config.tx_v1))
+                .map(|batch| match config.blockhash_cache.clone() {
+                    Some(cache) => Arc::new(batch.with_blockhash_cache(cache)),
+                    None => Arc::new(batch),
+                })
                 .map_err(|e| PayKitError::X402(e.to_string()))
             })
             .transpose()?;
@@ -1590,7 +1611,7 @@ fn batch_challenge_response<'a>(
 /// authorizes is bound to the channel and the price, never to this string.
 /// The browser hint also echoes this untrusted context. Proxies must sanitize
 /// `Host` and `x-forwarded-proto` if deployment-canonical URLs are required.
-fn resource_url(req: &Request) -> Option<String> {
+pub(crate) fn resource_url(req: &Request) -> Option<String> {
     let uri = external_uri(req);
     if uri.authority().is_some() {
         return Some(uri.to_string());
@@ -1973,7 +1994,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::{Body, HttpBody};
     use axum::Router;
@@ -2512,7 +2533,7 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
     }
 
-    fn test_signer() -> Arc<dyn TransactionSigner> {
+    pub(crate) fn test_signer() -> Arc<dyn TransactionSigner> {
         let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let mut kp = [0u8; 64];
         kp[..32].copy_from_slice(sk.as_bytes());
@@ -3042,7 +3063,10 @@ mod tests {
         assert!(!upto.is_in_flight(&channel));
     }
 
-    fn batch_channel_state(channel_id: &str, payer: &str) -> crate::core::store::ChannelState {
+    pub(crate) fn batch_channel_state(
+        channel_id: &str,
+        payer: &str,
+    ) -> crate::core::store::ChannelState {
         crate::core::store::ChannelState {
             channel_id: channel_id.to_string(),
             authorized_signer: payer.to_string(),
@@ -4040,7 +4064,9 @@ mod tests {
     }
 
     /// Minimal JSON-RPC node: confirms every broadcast unless `reject_sends`.
-    async fn mock_rpc(reject_sends: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    pub(crate) async fn mock_rpc(
+        reject_sends: bool,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let sends = Arc::new(AtomicUsize::new(0));
         let counter = sends.clone();
@@ -4112,7 +4138,10 @@ mod tests {
         Arc::new(crate::mpp::solana_keychain::MemorySigner::from_bytes(&keypair).unwrap())
     }
 
-    fn exact_paykit(rpc_url: String, fee_payer: Option<Arc<dyn TransactionSigner>>) -> PayKit {
+    pub(crate) fn exact_paykit(
+        rpc_url: String,
+        fee_payer: Option<Arc<dyn TransactionSigner>>,
+    ) -> PayKit {
         PayKit::new(PayKitConfig {
             recipient: TEST_RECIPIENT.to_string(),
             challenge_binding_secret: Some(TEST_SECRET.to_string()),
