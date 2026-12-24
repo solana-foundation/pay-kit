@@ -25,7 +25,9 @@ use crate::x402::client::stream::{
 use crate::x402::protocol::stream::{
     EndReason, PaymentFlow, PaymentResponseFrame, ReplayGrant, ReplayWindow, StreamFrame,
 };
+use crate::x402::server::stream::replay_tests::{ledger_at, TestClock};
 use crate::x402::server::stream::SendStatus;
+use crate::x402::siwx::{create_siwx_header, SiwxExtension, SupportedChain};
 
 const PRICE: &str = "0.001";
 const PRICE_ATOMIC: u64 = 1_000;
@@ -36,6 +38,8 @@ struct Fixture {
     pay: PayKit,
     channel_id: String,
     config: BatchChannelConfig,
+    /// Dates the route's challenges, proofs and replay windows.
+    clock: TestClock,
 }
 
 /// A PayKit with a mock RPC and a channel already open for the payer.
@@ -76,6 +80,7 @@ async fn fixture() -> Fixture {
         pay,
         channel_id,
         config,
+        clock: TestClock::new(),
     }
 }
 
@@ -108,7 +113,10 @@ fn song_route(fixture: &Fixture, units: u64, config: StreamConfig) -> Router {
         }
         stream.end().await;
     };
-    let route = paid_batch_stream(producer, PRICE, config, &fixture.pay).unwrap();
+    let replay = config
+        .replay()
+        .map(|window| ledger_at(&fixture.clock, window.seconds()));
+    let route = stream_route(producer, PRICE, config, &fixture.pay, replay).unwrap();
     Router::new().route("/song", route)
 }
 
@@ -604,4 +612,192 @@ async fn a_route_without_replay_offers_and_grants_none() {
     let client = StreamClient::new(StreamLimits::default(), DataEncoding::Base64).unwrap();
     client.run(&url, &mut payer, &mut Vec::new()).await.unwrap();
     assert!(payer.grant.is_none());
+}
+
+/// Asks to resume by hand, for what pay-kit's own client never sends.
+struct Resume<'a> {
+    url: &'a str,
+    target: String,
+    proof: Option<String>,
+    opts_in: bool,
+}
+
+impl<'a> Resume<'a> {
+    /// The request of a client that does everything right.
+    async fn of(url: &'a str, grant: &ReplayGrant, from: u64) -> Self {
+        let target = ResumeTarget {
+            id: grant.id.clone(),
+            from,
+        };
+        Self {
+            url,
+            target: target.to_string(),
+            proof: Some(proof_for(url).await),
+            opts_in: true,
+        }
+    }
+
+    /// Send it, waiting out a first connection that is still closing.
+    async fn send(&self) -> reqwest::Response {
+        const ATTEMPTS_MAX: u32 = 50;
+        for _ in 0..ATTEMPTS_MAX {
+            let mut request = reqwest::Client::new()
+                .get(self.url)
+                .header(PAYMENT_STREAM_RESUME_HEADER, &self.target);
+            if let Some(proof) = &self.proof {
+                request = request.header(SIGN_IN_WITH_X_HEADER, proof);
+            }
+            if self.opts_in {
+                request = request.header(PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION);
+            }
+            let response = request.send().await.unwrap();
+            if response.status() != StatusCode::CONFLICT {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the stream never became free");
+    }
+}
+
+/// The payer's signature over the challenge `url` sends now.
+async fn proof_for(url: &str) -> String {
+    let challenge = decode_challenge(&reqwest::get(url).await.unwrap());
+    let extension = SiwxExtension::from_extensions_value(&challenge["extensions"])
+        .unwrap()
+        .expect("a sign-in challenge");
+    let network = challenge["accepts"][0]["network"].as_str().unwrap();
+    let chain = SupportedChain::solana(network);
+    create_siwx_header(&extension, &chain, payer_signer().as_ref())
+        .await
+        .unwrap()
+}
+
+/// A resume refused for want of a good proof says so, and how to give one.
+fn assert_unauthorized(response: &reqwest::Response) {
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    let challenge = decode_challenge(response);
+    assert_eq!(challenge["error"], REPLAY_UNAUTHORIZED);
+    assert!(challenge["extensions"]["sign-in-with-x"]["info"]["nonce"].is_string());
+}
+
+/// A song with two chunks sold, and what the last receipt granted.
+async fn two_chunks_sold() -> (Fixture, String, ReplayGrant) {
+    let fixture = fixture().await;
+    let url = serve(song_route(&fixture, 6, replayable(None))).await;
+    let grant = buy_two_chunks(&url, &fixture).await.grant.unwrap();
+    (fixture, url, grant)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_is_an_unbuffered_event_stream_that_first_says_where_it_starts() {
+    let (_fixture, url, grant) = two_chunks_sold().await;
+    let mut response = Resume::of(&url, &grant, 1).await.send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(
+        response.headers()["cache-control"],
+        "no-store, no-transform"
+    );
+    let first = response.chunk().await.unwrap().unwrap();
+    let first = String::from_utf8_lossy(&first).into_owned();
+    assert!(first.starts_with("event: x402-stream-resume"), "{first}");
+    assert!(first.contains(r#""from":1"#), "{first}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_works_once_over_http() {
+    let (_fixture, url, grant) = two_chunks_sold().await;
+    let resume = Resume::of(&url, &grant, 0).await;
+    drop(resume.send().await.error_for_status().unwrap());
+    // Past the 409s of the connection that just closed, its proof is spent.
+    assert_unauthorized(&resume.send().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_signed_too_long_ago_is_refused() {
+    let (fixture, url, grant) = two_chunks_sold().await;
+    let resume = Resume::of(&url, &grant, 0).await;
+    let issued_at = fixture.clock.now();
+    fixture.clock.advance(300);
+    assert_unauthorized(&resume.send().await);
+    fixture.clock.set(issued_at + 299);
+    assert_eq!(resume.send().await.status(), StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_is_gone_after_its_window() {
+    let (fixture, url, grant) = two_chunks_sold().await;
+    fixture.clock.advance(299);
+    let in_time = Resume::of(&url, &grant, 0).await.send().await;
+    assert_eq!(in_time.status(), StatusCode::OK);
+    drop(in_time);
+    fixture.clock.advance(10 * 300);
+    let late = Resume::of(&url, &grant, 0).await.send().await;
+    assert_eq!(late.status(), StatusCode::GONE);
+    assert_eq!(late.headers()["cache-control"], "no-store");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_position_is_a_bad_request() {
+    let (_fixture, url, grant) = two_chunks_sold().await;
+    for target in ["", "song", &format!("{};from=-1", grant.id)] {
+        let mut resume = Resume::of(&url, &grant, 0).await;
+        resume.target = target.to_string();
+        let refused = resume.send().await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{target:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_needs_a_proof_and_the_stream_opt_in() {
+    let (_fixture, url, grant) = two_chunks_sold().await;
+    let mut silent = Resume::of(&url, &grant, 0).await;
+    silent.opts_in = false;
+    assert_unauthorized(&silent.send().await);
+    let mut forged = Resume::of(&url, &grant, 0).await;
+    forged.proof = Some("e30=".into());
+    assert_unauthorized(&forged.send().await);
+    // None of it used up the stream.
+    let right = Resume::of(&url, &grant, 0).await.send().await;
+    assert_eq!(right.status(), StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_without_replay_takes_a_resume_for_an_unpaid_request() {
+    let fixture = fixture().await;
+    let config = StreamConfig::new(Some("second".into()), 2, None, None).unwrap();
+    let url = serve(song_route(&fixture, 2, config)).await;
+    let response = reqwest::Client::new()
+        .get(&url)
+        .header(PAYMENT_STREAM_RESUME_HEADER, "anything")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(decode_challenge(&response).get("error").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_must_accept_the_offer_as_it_was_made() {
+    let fixture = fixture().await;
+    let config = StreamConfig::new(Some("second".into()), 2, None, None).unwrap();
+    let url = serve(song_route(&fixture, 1, config)).await;
+    let cheaper = StreamConfig::new(Some("second".into()), 200, None, None).unwrap();
+    for payment in [
+        forged_open(&fixture, &cheaper.open_offer().unwrap()),
+        "garbage".to_string(),
+    ] {
+        let response = reqwest::Client::new()
+            .get(&url)
+            .header(PAYMENT_SIGNATURE_HEADER, payment)
+            .header(PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        let error = decode_challenge(&response)["error"].clone();
+        assert!(error.as_str().is_some_and(|code| !code.is_empty()));
+    }
+    assert_eq!(charged(&fixture).await, 0);
 }

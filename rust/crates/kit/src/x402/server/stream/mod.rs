@@ -25,6 +25,10 @@ mod refill;
 mod registry;
 mod replay;
 mod scheme;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+pub(crate) use replay::tests as replay_tests;
 
 pub use batch::BatchChunkScheme;
 pub use controller::{MeteredStream, SendStatus, StreamOpen, StreamReopen};
@@ -34,7 +38,7 @@ pub use registry::{
     StreamRegistry, MAX_OPEN_STREAMS,
 };
 pub use replay::{
-    resume_challenge, Purchase, ReplayLease, ReplayLedger, Resumable, ResumeRefusal, WalletProof,
+    Purchase, ReplayLease, ReplayLedger, Resumable, ResumeRefusal, WalletProof,
     REPLAYABLE_STREAMS_MAX,
 };
 pub use scheme::{ChunkRejection, ChunkScheme, ChunkSettlement, PaymentInspection, VerifiedChunk};

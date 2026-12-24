@@ -39,9 +39,9 @@ use crate::x402::protocol::stream::{
     STREAMING_NOT_SUPPORTED,
 };
 use crate::x402::server::stream::{
-    handle_refill, resume_challenge, BatchChunkScheme, ChunkScheme, InMemoryStreamRegistry,
-    MeteredStream, RefillRequest, ReplayLedger, ResumeRefusal, SendStatus, StreamConfig,
-    StreamOpen, StreamRegistry, StreamReopen, WalletProof,
+    handle_refill, BatchChunkScheme, ChunkScheme, InMemoryStreamRegistry, MeteredStream,
+    RefillRequest, ReplayLedger, ResumeRefusal, SendStatus, StreamConfig, StreamOpen,
+    StreamRegistry, StreamReopen,
 };
 use crate::x402::server::BatchOutcome;
 use crate::x402::{
@@ -88,6 +88,31 @@ where
     Fut: Future<Output = ()> + Send + 'static,
     S: Clone + Send + Sync + 'static,
 {
+    let replay = config
+        .replay()
+        .map(|window| ReplayLedger::new(window, config.units_per_chunk()));
+    stream_route(producer, price, config, pay, replay)
+}
+
+/// [`paid_batch_stream`] with the ledger of paid streams given, so tests can
+/// give one whose clock they move.
+fn stream_route<P, Fut, S>(
+    producer: P,
+    price: &str,
+    config: StreamConfig,
+    pay: &PayKit,
+    replay: Option<Arc<ReplayLedger>>,
+) -> Result<MethodRouter<S>, Error>
+where
+    P: Fn(StreamRequest, MeteredStream<BatchChunkScheme>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    assert_eq!(
+        replay.is_some(),
+        config.replay().is_some(),
+        "a route replays exactly when its offer says so"
+    );
     let batch = pay.x402_batch().cloned().ok_or_else(|| {
         Error::Other("batch-settlement streams require a fee_payer_signer".into())
     })?;
@@ -95,9 +120,7 @@ where
         scheme: Arc::new(BatchChunkScheme::new(batch, price)?),
         registry: Arc::new(InMemoryStreamRegistry::new()),
         open_offer: config.open_offer()?,
-        replay: config
-            .replay()
-            .map(|window| ReplayLedger::new(window, config.units_per_chunk())),
+        replay,
         config,
         producer: Arc::new(producer),
     });
@@ -237,7 +260,7 @@ where
         let Ok(target) = ResumeTarget::parse(target) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        let proof = match WalletProof::verify(proof, url) {
+        let proof = match ledger.authenticate(proof, url) {
             Ok(proof) => proof,
             Err(error) => {
                 tracing::info!(%error, "stream resume proof rejected");
@@ -300,16 +323,13 @@ where
         if let Some(Rejection::Code(code)) = rejection {
             frame.error = Some(code.to_string());
         }
-        if self.replay.is_some() {
-            frame.extensions = resource.and_then(|url| self.resume_challenge(url));
+        if let (Some(ledger), Some(url)) = (&self.replay, resource) {
+            frame.extensions = ledger
+                .challenge(url, self.scheme.network())
+                .inspect_err(|error| tracing::warn!(%error, "no resume challenge on this 402"))
+                .ok();
         }
         payment_required(&frame)
-    }
-
-    fn resume_challenge(&self, resource: &str) -> Option<serde_json::Value> {
-        resume_challenge(resource, self.scheme.network())
-            .inspect_err(|error| tracing::warn!(%error, "no resume challenge on this 402"))
-            .ok()
     }
 }
 

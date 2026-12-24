@@ -63,61 +63,12 @@ pub enum ResumeRefusal {
 }
 
 /// A wallet that signed a current challenge for this resource. Only
-/// [`WalletProof::verify`] constructs one, and resuming consumes it.
+/// [`ReplayLedger::authenticate`] constructs one, and resuming consumes it.
 #[derive(Debug)]
 pub struct WalletProof {
     address: String,
     chain_id: String,
     nonce: String,
-}
-
-impl WalletProof {
-    /// Verify a `SIGN-IN-WITH-X` header against the resource it was sent to.
-    pub fn verify(header: &str, resource: &str) -> Result<Self, Error> {
-        if header.len() > PROOF_HEADER_BYTES_MAX {
-            return Err(Error::Other("wallet proof too large".into()));
-        }
-        let payload = parse_siwx_header(header)?;
-        let options = SiwxMessageValidationOptions {
-            max_age: PROOF_AGE_MAX,
-            ..SiwxMessageValidationOptions::default()
-        };
-        validate_siwx_message(&payload, resource, &options)?;
-        if !verify_siwx_payload(&payload)? {
-            return Err(Error::Other("siwx_invalid_signature".into()));
-        }
-        Ok(Self {
-            address: payload.address,
-            chain_id: payload.chain_id,
-            nonce: payload.nonce,
-        })
-    }
-}
-
-/// The `extensions` value of a 402 whose stream can be resumed: a fresh
-/// `sign-in-with-x` challenge for `resource`.
-pub fn resume_challenge(resource: &str, network: &str) -> Result<Value, Error> {
-    let url =
-        Url::parse(resource).map_err(|e| Error::Other(format!("resource {resource:?}: {e}")))?;
-    let domain = url
-        .host_str()
-        .ok_or_else(|| Error::Other("a resource without a host".into()))?;
-    let mut nonce = [0u8; NONCE_BYTES];
-    getrandom::fill(&mut nonce).map_err(|e| Error::Other(format!("nonce entropy: {e}")))?;
-    let now = unix_now();
-    let info = SiwxExtensionInfo {
-        domain: domain.to_string(),
-        uri: resource.to_string(),
-        statement: None,
-        version: SIWS_VERSION.to_string(),
-        nonce: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
-        issued_at: rfc3339(now)?,
-        expiration_time: Some(rfc3339(now + PROOF_AGE_MAX.as_secs())?),
-        not_before: None,
-        request_id: None,
-        resources: None,
-    };
-    SiwxExtension::new(info, vec![SupportedChain::solana(network)]).as_extensions_value()
 }
 
 fn rfc3339(unix_seconds: u64) -> Result<String, Error> {
@@ -128,7 +79,11 @@ fn rfc3339(unix_seconds: u64) -> Result<String, Error> {
         .map_err(|e| Error::Other(e.to_string()))
 }
 
-fn unix_now() -> u64 {
+/// Tells the time, in Unix seconds. One clock dates challenges, proofs and
+/// replay windows, so they agree, and tests can move it.
+pub(crate) type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is past 1970")
@@ -167,6 +122,7 @@ struct Entry {
 pub struct ReplayLedger {
     window: ReplayWindow,
     units_per_chunk: u64,
+    clock: Clock,
     entries: Mutex<HashMap<StreamId, Entry>>,
 }
 
@@ -183,11 +139,68 @@ pub struct Resumable {
 impl ReplayLedger {
     /// A ledger for streams of `units_per_chunk`, replayable for `window`.
     pub fn new(window: ReplayWindow, units_per_chunk: u64) -> Arc<Self> {
+        Self::with_clock(window, units_per_chunk, Arc::new(system_clock))
+    }
+
+    pub(crate) fn with_clock(
+        window: ReplayWindow,
+        units_per_chunk: u64,
+        clock: Clock,
+    ) -> Arc<Self> {
         assert!(units_per_chunk > 0, "StreamConfig rejects empty chunks");
         Arc::new(Self {
             window,
             units_per_chunk,
+            clock,
             entries: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The `extensions` value of a 402 whose stream can be resumed: a fresh
+    /// `sign-in-with-x` challenge for `resource`.
+    pub fn challenge(&self, resource: &str, network: &str) -> Result<Value, Error> {
+        let url = Url::parse(resource)
+            .map_err(|e| Error::Other(format!("resource {resource:?}: {e}")))?;
+        let domain = url
+            .host_str()
+            .ok_or_else(|| Error::Other("a resource without a host".into()))?;
+        let mut nonce = [0u8; NONCE_BYTES];
+        getrandom::fill(&mut nonce).map_err(|e| Error::Other(format!("nonce entropy: {e}")))?;
+        let now = (self.clock)();
+        let info = SiwxExtensionInfo {
+            domain: domain.to_string(),
+            uri: resource.to_string(),
+            statement: None,
+            version: SIWS_VERSION.to_string(),
+            nonce: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
+            issued_at: rfc3339(now)?,
+            expiration_time: Some(rfc3339(now + PROOF_AGE_MAX.as_secs())?),
+            not_before: None,
+            request_id: None,
+            resources: None,
+        };
+        SiwxExtension::new(info, vec![SupportedChain::solana(network)]).as_extensions_value()
+    }
+
+    /// Verify a `SIGN-IN-WITH-X` header against the resource it was sent to.
+    pub fn authenticate(&self, header: &str, resource: &str) -> Result<WalletProof, Error> {
+        if header.len() > PROOF_HEADER_BYTES_MAX {
+            return Err(Error::Other("wallet proof too large".into()));
+        }
+        let payload = parse_siwx_header(header)?;
+        let options = SiwxMessageValidationOptions {
+            now: UNIX_EPOCH + Duration::from_secs((self.clock)()),
+            max_age: PROOF_AGE_MAX,
+            expected_nonce: None,
+        };
+        validate_siwx_message(&payload, resource, &options)?;
+        if !verify_siwx_payload(&payload)? {
+            return Err(Error::Other("siwx_invalid_signature".into()));
+        }
+        Ok(WalletProof {
+            address: payload.address,
+            chain_id: payload.chain_id,
+            nonce: payload.nonce,
         })
     }
 
@@ -197,15 +210,7 @@ impl ReplayLedger {
         id: &StreamId,
         purchase: Purchase,
     ) -> Option<ReplayLease> {
-        self.begin_at(id, purchase, unix_now())
-    }
-
-    fn begin_at(
-        self: &Arc<Self>,
-        id: &StreamId,
-        purchase: Purchase,
-        now: u64,
-    ) -> Option<ReplayLease> {
+        let now = (self.clock)();
         let mut entries = self.lock();
         if entries.len() >= REPLAYABLE_STREAMS_MAX {
             entries.retain(|_, entry| entry.is_kept(now));
@@ -234,16 +239,7 @@ impl ReplayLedger {
         resource: &str,
         proof: WalletProof,
     ) -> Result<Resumable, ResumeRefusal> {
-        self.resume_at(target, resource, proof, unix_now())
-    }
-
-    fn resume_at(
-        self: &Arc<Self>,
-        target: &ResumeTarget,
-        resource: &str,
-        proof: WalletProof,
-        now: u64,
-    ) -> Result<Resumable, ResumeRefusal> {
+        let now = (self.clock)();
         let mut entries = self.lock();
         entries.retain(|_, entry| entry.is_kept(now));
         let entry = entries.get_mut(&target.id).ok_or(ResumeRefusal::Gone)?;
@@ -277,6 +273,11 @@ impl ReplayLedger {
             id: id.clone(),
             has_bought: false,
         }
+    }
+
+    /// When a replay window starting now ends.
+    fn window_end(&self) -> u64 {
+        (self.clock)() + self.window.seconds()
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<StreamId, Entry>> {
@@ -315,7 +316,7 @@ impl ReplayLease {
     /// The next chunk was paid. Returns the replay to put on its receipt.
     pub(super) fn record_chunk(&mut self) -> ReplayGrant {
         self.has_bought = true;
-        let expires_at = unix_now() + self.ledger.window.seconds();
+        let expires_at = self.ledger.window_end();
         let mut entries = self.ledger.lock();
         let entry = entries.get_mut(&self.id).expect("a held entry is kept");
         entry.chunks += 1;
@@ -343,13 +344,14 @@ impl ReplayLease {
 /// so a listener who paused has all of it; a replay on its own extends nothing.
 impl Drop for ReplayLease {
     fn drop(&mut self) {
+        let window_end = self.ledger.window_end();
         let mut entries = self.ledger.lock();
         let Some(entry) = entries.get_mut(&self.id) else {
             return;
         };
         entry.connection = Connection::None;
         if self.has_bought {
-            entry.expires_at = unix_now() + self.ledger.window.seconds();
+            entry.expires_at = window_end;
         }
         if entry.chunks == 0 {
             entries.remove(&self.id);
@@ -358,132 +360,5 @@ impl Drop for ReplayLease {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::x402::server::stream::registry::tests::requirements;
-
-    const RESOURCE: &str = "https://host/song";
-    const WINDOW: u64 = 300;
-    const UNITS_PER_CHUNK: u64 = 2;
-
-    fn ledger() -> Arc<ReplayLedger> {
-        ReplayLedger::new(ReplayWindow::new(WINDOW).unwrap(), UNITS_PER_CHUNK)
-    }
-
-    fn purchase() -> Purchase {
-        Purchase {
-            payer: "payer".into(),
-            accepted: requirements("1000"),
-            resource: Some(RESOURCE.into()),
-        }
-    }
-
-    fn proof(address: &str, nonce: &str) -> WalletProof {
-        WalletProof {
-            address: address.into(),
-            chain_id: requirements("1000").network,
-            nonce: nonce.into(),
-        }
-    }
-
-    /// A stream that bought `chunks` and closed.
-    fn played(ledger: &Arc<ReplayLedger>, chunks: u64) -> StreamId {
-        let id = StreamId::mint().unwrap();
-        let mut lease = ledger.begin(&id, purchase()).unwrap();
-        for _ in 0..chunks {
-            lease.record_chunk();
-        }
-        id
-    }
-
-    fn at(id: &StreamId, from: u64) -> ResumeTarget {
-        ResumeTarget {
-            id: id.clone(),
-            from,
-        }
-    }
-
-    fn refusal(result: Result<Resumable, ResumeRefusal>) -> ResumeRefusal {
-        result.err().expect("the resume is refused")
-    }
-
-    #[test]
-    fn only_the_paying_wallet_resumes_and_each_proof_works_once() {
-        let ledger = ledger();
-        let id = played(&ledger, 3);
-        let resume =
-            |who: &str, nonce: &str| ledger.resume(&at(&id, 0), RESOURCE, proof(who, nonce));
-        assert_eq!(refusal(resume("other", "a")), ResumeRefusal::Unauthorized);
-        let resumed = resume("payer", "a").expect("another wallet's try burns nothing");
-        assert_eq!(resumed.chunk, 3);
-        assert_eq!(resumed.lease.current().units, 6);
-        drop(resumed);
-        assert_eq!(refusal(resume("payer", "a")), ResumeRefusal::Unauthorized);
-        assert!(resume("payer", "b").is_ok());
-        let mut elsewhere = proof("payer", "c");
-        elsewhere.chain_id = "solana:other".into();
-        let other_chain = ledger.resume(&at(&id, 0), RESOURCE, elsewhere);
-        assert_eq!(refusal(other_chain), ResumeRefusal::Unauthorized);
-        let other_song = ledger.resume(&at(&id, 0), "https://host/b", proof("payer", "d"));
-        assert_eq!(refusal(other_song), ResumeRefusal::Gone);
-    }
-
-    #[test]
-    fn a_stream_has_one_connection_at_a_time() {
-        let ledger = ledger();
-        let id = StreamId::mint().unwrap();
-        let mut playing = ledger.begin(&id, purchase()).unwrap();
-        playing.record_chunk();
-        let resume = |nonce: &str| ledger.resume(&at(&id, 0), RESOURCE, proof("payer", nonce));
-        assert_eq!(refusal(resume("a")), ResumeRefusal::Conflict);
-        drop(playing);
-        let resumed = resume("b").unwrap();
-        assert_eq!(refusal(resume("c")), ResumeRefusal::Conflict);
-        drop(resumed);
-        assert!(resume("d").is_ok());
-    }
-
-    #[test]
-    fn positions_reach_exactly_what_was_paid() {
-        let ledger = ledger();
-        let id = played(&ledger, 3);
-        let resume =
-            |from: u64, nonce: &str| ledger.resume(&at(&id, from), RESOURCE, proof("payer", nonce));
-        assert_eq!(refusal(resume(7, "a")), ResumeRefusal::OutOfRange);
-        assert!(resume(6, "b").is_ok());
-    }
-
-    #[test]
-    fn the_window_ends_and_a_replay_does_not_extend_it() {
-        let ledger = ledger();
-        let id = played(&ledger, 1);
-        let expires_at = ledger.lock()[&id].expires_at;
-        let resume = |nonce: &str, now: u64| {
-            ledger.resume_at(&at(&id, 0), RESOURCE, proof("payer", nonce), now)
-        };
-        drop(resume("a", expires_at - 1).expect("the window's last second"));
-        assert_eq!(ledger.lock()[&id].expires_at, expires_at);
-        assert_eq!(refusal(resume("b", expires_at)), ResumeRefusal::Gone);
-        assert!(ledger.lock().is_empty(), "an expired stream is forgotten");
-    }
-
-    #[test]
-    fn a_stream_that_paid_nothing_is_forgotten() {
-        let ledger = ledger();
-        let id = played(&ledger, 0);
-        let resumed = ledger.resume(&at(&id, 0), RESOURCE, proof("payer", "a"));
-        assert_eq!(refusal(resumed), ResumeRefusal::Gone);
-    }
-
-    #[test]
-    fn a_full_ledger_drops_expired_streams_only() {
-        let ledger = ledger();
-        for _ in 0..REPLAYABLE_STREAMS_MAX {
-            played(&ledger, 1);
-        }
-        let id = StreamId::mint().unwrap();
-        assert!(ledger.begin(&id, purchase()).is_none());
-        let later = unix_now() + WINDOW + 1;
-        assert!(ledger.begin_at(&id, purchase(), later).is_some());
-    }
-}
+#[path = "replay_tests.rs"]
+pub(crate) mod tests;

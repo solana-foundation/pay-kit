@@ -221,3 +221,7 @@ impl<S: ChunkScheme> ClaimedRefill<S> {
             .await;
     }
 }
+
+#[cfg(test)]
+#[path = "refill_tests.rs"]
+mod tests;
