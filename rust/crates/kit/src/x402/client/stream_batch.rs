@@ -9,6 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use solana_hash::Hash;
 use solana_keychain::TransactionSigner;
+use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::RpcClient;
 
 use super::StreamPayer;
@@ -16,8 +17,10 @@ use crate::x402::batch_settlement::{
     BatchPayload, BatchRequirements, BatchSettlementResponse, BatchVoucher, BATCH_SETTLEMENT_SCHEME,
 };
 use crate::x402::client::batch_settlement::{
-    build_deposit, build_top_up, encode_payment_header, resolve_terms, BatchChannel, BatchTerms,
+    build_deposit, build_top_up, encode_payment_header, resolve_terms,
+    resolve_terms_with_token_program, BatchChannel, BatchTerms,
 };
+use crate::x402::exact::{default_token_program_for_currency, stablecoin_symbol};
 use crate::x402::protocol::stream::{
     OfferedRequirements, PaymentRequiredFrame, PaymentResponseFrame, MAX_REFILL_ATTEMPTS_PER_CHUNK,
 };
@@ -99,14 +102,26 @@ impl BatchStreamPayer {
         if let Some(terms) = &self.terms {
             return Ok(terms.clone());
         }
-        let rpc = self.rpc()?;
-        let owned = requirements.clone();
-        // The token program is confirmed against the mint's onchain owner.
-        let terms = tokio::task::spawn_blocking(move || resolve_terms(&rpc, &owned, None))
-            .await
-            .map_err(|e| Error::Other(format!("terms task failed: {e}")))??;
+        let terms = match known_token_program(&requirements.asset)? {
+            Some(token_program) => {
+                resolve_terms_with_token_program(requirements, token_program, None)?
+            }
+            None => self.terms_from_chain(requirements).await?,
+        };
         self.terms = Some(terms.clone());
         Ok(terms)
+    }
+
+    /// Terms whose token program is confirmed against the mint's onchain owner.
+    async fn terms_from_chain(
+        &self,
+        requirements: &BatchRequirements,
+    ) -> Result<BatchTerms, Error> {
+        let rpc = self.rpc()?;
+        let owned = requirements.clone();
+        tokio::task::spawn_blocking(move || resolve_terms(&rpc, &owned, None))
+            .await
+            .map_err(|e| Error::Other(format!("terms task failed: {e}")))?
     }
 
     async fn latest_blockhash(&self, hint: Option<&str>) -> Result<Hash, Error> {
@@ -200,6 +215,19 @@ impl BatchStreamPayer {
     }
 }
 
+/// The token program of a stablecoin this kit knows: a mint never changes
+/// owner, so the chain need not be asked. `None` for any other mint. The
+/// server's own claim is still checked against the answer.
+fn known_token_program(asset: &str) -> Result<Option<Pubkey>, Error> {
+    if stablecoin_symbol(asset).is_none() {
+        return Ok(None);
+    }
+    let program = default_token_program_for_currency(asset, None);
+    Pubkey::from_str(program)
+        .map(Some)
+        .map_err(|e| Error::Other(format!("token program: {e}")))
+}
+
 /// The client-signed `batch-settlement` entry of an offer, typed.
 fn batch_requirements(offer: &PaymentRequiredFrame) -> Result<BatchRequirements, Error> {
     let entry = offer
@@ -275,5 +303,25 @@ impl StreamPayer for BatchStreamPayer {
 
     fn abandon(&mut self, chunk: u64) {
         self.unreceipted.remove(&chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::x402::protocol::schemes::exact::{mints, programs};
+
+    #[test]
+    fn only_known_stablecoins_skip_the_mint_read() {
+        for (mint, program) in [
+            (mints::USDC_MAINNET, programs::TOKEN_PROGRAM),
+            (mints::USDC_DEVNET, programs::TOKEN_PROGRAM),
+            (mints::PYUSD_MAINNET, programs::TOKEN_2022_PROGRAM),
+        ] {
+            let known = known_token_program(mint).unwrap().map(|p| p.to_string());
+            assert_eq!(known.as_deref(), Some(program), "{mint}");
+        }
+        let unknown = Pubkey::new_unique().to_string();
+        assert_eq!(known_token_program(&unknown).unwrap(), None);
     }
 }

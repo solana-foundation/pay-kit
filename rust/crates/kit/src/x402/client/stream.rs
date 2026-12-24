@@ -202,7 +202,26 @@ impl StreamClient {
         W: AsyncWrite + Unpin,
     {
         let offer = self.fetch_open_offer(url).await?;
-        let (payment, accepted) = payer.pay_open(&offer).await?;
+        self.run_from_offer(url, &offer, payer, sink).await
+    }
+
+    /// [`Self::run`] for a caller that already holds the 402's `offer`, for
+    /// example to have it approved: asking for it again would only add a
+    /// round trip. The offer's blockhash expires about a minute after it was
+    /// issued, so an older one must be fetched again.
+    pub async fn run_from_offer<P, W>(
+        &self,
+        url: &str,
+        offer: &PaymentRequiredFrame,
+        payer: &mut P,
+        sink: &mut W,
+    ) -> Result<StreamSummary, StreamError>
+    where
+        P: StreamPayer,
+        W: AsyncWrite + Unpin,
+    {
+        require_metered(offer)?;
+        let (payment, accepted) = payer.pay_open(offer).await?;
         let pinned = PinnedTerms::of(&accepted)?;
         let response = self.open(url, &payment).await?;
         let mut session = Session {
@@ -236,16 +255,7 @@ impl StreamClient {
             )));
         }
         let offer = decode_payment_required(response.headers())?;
-        // Metered streaming is detected from extra.stream, never mimeType.
-        let is_metered = offer.accepts.iter().any(|requirements| {
-            matches!(
-                StreamOffer::from_extra(&requirements.extra),
-                Ok(Some(StreamOffer::Open(_)))
-            )
-        });
-        if !is_metered {
-            return Err(StreamError::Open("the 402 offers no metered stream".into()));
-        }
+        require_metered(&offer)?;
         Ok(offer)
     }
 
@@ -302,6 +312,21 @@ impl StreamClient {
             }
         }
     }
+}
+
+/// Refuse an offer that opens no metered stream. That is detected from
+/// `extra.stream`, never the media type.
+fn require_metered(offer: &PaymentRequiredFrame) -> Result<(), StreamError> {
+    let is_metered = offer.accepts.iter().any(|requirements| {
+        matches!(
+            StreamOffer::from_extra(&requirements.extra),
+            Ok(Some(StreamOffer::Open(_)))
+        )
+    });
+    if is_metered {
+        return Ok(());
+    }
+    Err(StreamError::Open("the 402 offers no metered stream".into()))
 }
 
 struct Session<'a, P, W> {
@@ -659,5 +684,66 @@ mod tests {
         });
         assert!(budget.accept(&offer(ID, 2)).is_ok());
         assert_eq!(reason(budget.accept(&offer(ID, 3))), AbortReason::MaxTotal);
+    }
+
+    struct FixedPayer;
+
+    #[async_trait]
+    impl StreamPayer for FixedPayer {
+        async fn pay_open(
+            &mut self,
+            offer: &PaymentRequiredFrame,
+        ) -> Result<(String, OfferedRequirements), Error> {
+            Ok(("paid".into(), offer.accepts[0].clone()))
+        }
+
+        async fn pay_refill(
+            &mut self,
+            _chunk: u64,
+            _offer: &PaymentRequiredFrame,
+        ) -> Result<String, Error> {
+            unreachable!("the server refuses the open")
+        }
+
+        fn apply_receipt(&mut self, _receipt: &PaymentResponseFrame) -> Result<(), Error> {
+            unreachable!("the server refuses the open")
+        }
+
+        fn abandon(&mut self, _chunk: u64) {}
+    }
+
+    #[tokio::test]
+    async fn a_held_offer_is_paid_without_asking_again() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/song", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let length = socket.read(&mut request).await.unwrap();
+            let refusal = b"HTTP/1.1 402 Payment Required\r\ncontent-length: 0\r\n\r\n";
+            socket.write_all(refusal).await.unwrap();
+            String::from_utf8_lossy(&request[..length]).to_lowercase()
+        });
+        let client = StreamClient::new(StreamLimits::default(), DataEncoding::Base64).unwrap();
+        let mut open = offer("ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f", 2);
+        // A refill offer opens nothing, and never reaches the server.
+        let refused = client
+            .run_from_offer(&url, &open, &mut FixedPayer, &mut Vec::new())
+            .await;
+        assert!(matches!(refused, Err(StreamError::Open(_))));
+
+        open.accepts = vec![requirements(
+            "1000",
+            serde_json::json!({"chunk": 1, "unitsPerChunk": 2}),
+        )];
+        let opened = client
+            .run_from_offer(&url, &open, &mut FixedPayer, &mut Vec::new())
+            .await;
+        assert!(matches!(opened, Err(StreamError::Open(_))));
+        // The first request the server ever saw was already paid.
+        let first = server.await.unwrap();
+        let header = PAYMENT_SIGNATURE_HEADER.to_lowercase();
+        assert!(first.contains(&format!("{header}: paid")), "{first}");
     }
 }
