@@ -291,7 +291,13 @@ impl StreamClient {
             .header(PAYMENT_STREAM_RESUME_HEADER, target.to_string())
             .header(SIGN_IN_WITH_X_HEADER, proof)
             .send();
-        let response = self.event_stream(send).await?;
+        let response = self.headers(send).await?;
+        match response.status() {
+            reqwest::StatusCode::GONE => return Err(StreamError::ReplayGone),
+            reqwest::StatusCode::CONFLICT => return Err(StreamError::ReplayBusy),
+            _ => {}
+        }
+        let response = event_stream(response)?;
         let mut session = Session {
             client: self,
             url,
@@ -338,43 +344,20 @@ impl StreamClient {
             .header(PAYMENT_SIGNATURE_HEADER, payment)
             .header(PAYMENT_STREAM_HEADER, PAYMENT_STREAM_VERSION)
             .send();
-        self.event_stream(send).await
+        event_stream(self.headers(send).await?)
     }
 
-    /// Wait for the headers of a paid or resumed open, and refuse anything
-    /// but a stream.
-    async fn event_stream(
+    /// Wait for the headers of a paid or resumed open.
+    async fn headers(
         &self,
         send: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>,
     ) -> Result<reqwest::Response, StreamError> {
-        let response = tokio::time::timeout(self.request_timeout, send)
+        tokio::time::timeout(self.request_timeout, send)
             .await
             .map_err(|_| {
                 StreamError::Transport("no response headers before the request timeout".into())
             })?
-            .map_err(|e| StreamError::Transport(e.to_string()))?;
-        let is_event_stream = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"));
-        if response.status() == reqwest::StatusCode::OK && is_event_stream {
-            return Ok(response);
-        }
-        if response.status() == reqwest::StatusCode::GONE {
-            return Err(StreamError::ReplayGone);
-        }
-        if response.status() == reqwest::StatusCode::CONFLICT {
-            return Err(StreamError::ReplayBusy);
-        }
-        let reason = decode_payment_required(response.headers())
-            .ok()
-            .and_then(|offer| offer.error)
-            .unwrap_or_default();
-        Err(StreamError::Open(format!(
-            "paid open answered {} {reason}",
-            response.status()
-        )))
+            .map_err(|e| StreamError::Transport(e.to_string()))
     }
 
     /// One refill: an empty-body POST to the original URL, never retried.
@@ -395,6 +378,26 @@ impl StreamClient {
             }
         }
     }
+}
+
+/// Refuse anything but a stream.
+fn event_stream(response: reqwest::Response) -> Result<reqwest::Response, StreamError> {
+    let is_event_stream = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if response.status() == reqwest::StatusCode::OK && is_event_stream {
+        return Ok(response);
+    }
+    let reason = decode_payment_required(response.headers())
+        .ok()
+        .and_then(|offer| offer.error)
+        .unwrap_or_default();
+    Err(StreamError::Open(format!(
+        "paid open answered {} {reason}",
+        response.status()
+    )))
 }
 
 /// Refuse an offer that opens no metered stream. That is detected from
@@ -758,249 +761,5 @@ fn decode_payment_required(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    const ID: &str = "ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f";
-
-    fn requirements(amount: &str, stream: serde_json::Value) -> OfferedRequirements {
-        serde_json::from_value(json!({
-            "scheme": "batch-settlement", "network": "solana:devnet", "amount": amount,
-            "asset": "mint", "payTo": "receiver", "maxTimeoutSeconds": 300,
-            "extra": {"stream": stream},
-        }))
-        .unwrap()
-    }
-
-    fn offer(id: &str, chunk: u64) -> PaymentRequiredFrame {
-        PaymentRequiredFrame {
-            x402_version: 2,
-            resource: None,
-            accepts: vec![requirements("1000", json!({"id": id, "chunk": chunk}))],
-            error: None,
-            extensions: None,
-        }
-    }
-
-    fn guard(limits: StreamLimits) -> RefillGuard {
-        let open = requirements("1000", json!({"chunk": 1, "unitsPerChunk": 2}));
-        RefillGuard::new(PinnedTerms::of(&open).unwrap(), limits)
-    }
-
-    fn reason(result: Result<AcceptedOffer, StreamError>) -> AbortReason {
-        match result {
-            Err(StreamError::Aborted { reason, .. }) => reason,
-            other => panic!("expected an abort, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn chunks_must_arrive_in_order_with_at_most_two_attempts() {
-        let mut guard = guard(StreamLimits::default());
-        assert_eq!(
-            reason(guard.accept(&offer(ID, 3))),
-            AbortReason::InvalidOffer
-        );
-        let first = guard.accept(&offer(ID, 2)).unwrap();
-        assert_eq!(
-            first,
-            AcceptedOffer {
-                chunk: 2,
-                is_reoffer: false
-            }
-        );
-        assert!(guard.accept(&offer(ID, 2)).unwrap().is_reoffer);
-        assert_eq!(
-            reason(guard.accept(&offer(ID, 2))),
-            AbortReason::TooManyAttempts
-        );
-        assert!(!guard.accept(&offer(ID, 3)).unwrap().is_reoffer);
-        assert_eq!(
-            reason(guard.accept(&offer(ID, 2))),
-            AbortReason::InvalidOffer,
-            "no going back"
-        );
-    }
-
-    #[test]
-    fn the_stream_id_and_pinned_terms_cannot_change() {
-        let mut guard = guard(StreamLimits::default());
-        guard.accept(&offer(ID, 2)).unwrap();
-        let other = "ms_00000000000000000000000000000000";
-        assert_eq!(
-            reason(guard.accept(&offer(other, 3))),
-            AbortReason::InvalidOffer
-        );
-        let mut repriced = offer(ID, 3);
-        repriced.accepts[0].amount = "1001".into();
-        assert_eq!(
-            reason(guard.accept(&repriced)),
-            AbortReason::PinnedTermsChanged
-        );
-        let mut moved = offer(ID, 3);
-        moved.accepts[0].pay_to = "attacker".into();
-        assert_eq!(
-            reason(guard.accept(&moved)),
-            AbortReason::PinnedTermsChanged
-        );
-        assert!(guard.accept(&offer(ID, 3)).is_ok(), "positive control");
-    }
-
-    #[test]
-    fn entries_must_agree_and_carry_a_refill_target() {
-        let mut guard = guard(StreamLimits::default());
-        let mut split = offer(ID, 2);
-        split.accepts.push(offer(ID, 3).accepts.remove(0));
-        assert_eq!(reason(guard.accept(&split)), AbortReason::InvalidOffer);
-        let mut open_again = offer(ID, 2);
-        open_again.accepts[0].extra = requirements("1000", json!({"chunk": 1})).extra;
-        assert_eq!(reason(guard.accept(&open_again)), AbortReason::InvalidOffer);
-        let mut v1 = offer(ID, 2);
-        v1.x402_version = 1;
-        assert_eq!(reason(guard.accept(&v1)), AbortReason::InvalidOffer);
-    }
-
-    #[test]
-    fn spend_caps_stop_the_next_chunk() {
-        let mut capped = guard(StreamLimits {
-            max_chunks: Some(2),
-            max_total: None,
-        });
-        assert!(capped.accept(&offer(ID, 2)).is_ok());
-        assert_eq!(reason(capped.accept(&offer(ID, 3))), AbortReason::MaxChunks);
-        let mut budget = guard(StreamLimits {
-            max_chunks: None,
-            max_total: Some(2_500),
-        });
-        assert!(budget.accept(&offer(ID, 2)).is_ok());
-        assert_eq!(reason(budget.accept(&offer(ID, 3))), AbortReason::MaxTotal);
-    }
-
-    #[test]
-    fn a_resumed_guard_counts_only_new_chunks() {
-        let id = StreamId::parse(ID).unwrap();
-        let open = requirements("1000", json!({"chunk": 1, "unitsPerChunk": 2}));
-        let limits = StreamLimits {
-            max_chunks: Some(2),
-            max_total: Some(2_000),
-        };
-        let pinned = PinnedTerms::of(&open).unwrap();
-        let mut guard = RefillGuard::resumed(pinned, limits, &id, 5);
-        assert_eq!(
-            reason(guard.accept(&offer(ID, 5))),
-            AbortReason::TooManyAttempts,
-            "a paid chunk is not sold twice"
-        );
-        let other = "ms_00000000000000000000000000000000";
-        assert_eq!(
-            reason(guard.accept(&offer(other, 6))),
-            AbortReason::InvalidOffer
-        );
-        assert!(guard.accept(&offer(ID, 6)).is_ok());
-        assert!(guard.accept(&offer(ID, 7)).is_ok());
-        assert_eq!(reason(guard.accept(&offer(ID, 8))), AbortReason::MaxChunks);
-    }
-
-    /// A server picks the text a wallet signs, so it must not get a sign-in to
-    /// another site, or a statement of its own, out of a resume.
-    #[tokio::test]
-    async fn only_a_plain_challenge_for_the_streams_host_is_signed() {
-        const URL: &str = "http://127.0.0.1:4570/song";
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let wallet = solana_keychain::MemorySigner::from_bytes(&key.to_keypair_bytes()).unwrap();
-        let challenge = |edit: &dyn Fn(&mut serde_json::Value)| {
-            let mut info = json!({
-                "domain": "127.0.0.1", "uri": "https://127.0.0.1:4570/song", "version": "1",
-                "nonce": "abc123", "issuedAt": "2026-01-01T00:00:00Z",
-            });
-            edit(&mut info);
-            let mut frame = offer(ID, 2);
-            frame.extensions = Some(json!({"sign-in-with-x": {
-                "info": info,
-                "supportedChains": [{"chainId": "solana:devnet", "type": "ed25519"}],
-            }}));
-            frame
-        };
-        let prove = |frame: PaymentRequiredFrame| {
-            let wallet = &wallet;
-            async move { prove_wallet(URL, &frame, "solana:devnet", wallet).await }
-        };
-        assert!(prove(challenge(&|_| {})).await.is_ok(), "positive control");
-        for (field, value) in [
-            ("domain", "bank.example"),
-            ("uri", "https://bank.example/login"),
-            ("uri", "https://127.0.0.1:9999/song"),
-            ("statement", "I agree to everything"),
-            ("nonce", "a\nIssued At: never"),
-        ] {
-            let frame = challenge(&|info| info[field] = json!(value));
-            assert!(prove(frame).await.is_err(), "{field}: {value}");
-        }
-        let frame = challenge(&|_| {});
-        let elsewhere = prove_wallet(URL, &frame, "solana:mainnet", &wallet).await;
-        assert!(elsewhere.is_err(), "another network");
-        assert!(prove(offer(ID, 2)).await.is_err(), "no challenge");
-    }
-
-    struct FixedPayer;
-
-    #[async_trait]
-    impl StreamPayer for FixedPayer {
-        async fn pay_open(
-            &mut self,
-            offer: &PaymentRequiredFrame,
-        ) -> Result<(String, OfferedRequirements), Error> {
-            Ok(("paid".into(), offer.accepts[0].clone()))
-        }
-
-        async fn pay_refill(
-            &mut self,
-            _chunk: u64,
-            _offer: &PaymentRequiredFrame,
-        ) -> Result<String, Error> {
-            unreachable!("the server refuses the open")
-        }
-
-        fn apply_receipt(&mut self, _receipt: &PaymentResponseFrame) -> Result<(), Error> {
-            unreachable!("the server refuses the open")
-        }
-
-        fn abandon(&mut self, _chunk: u64) {}
-    }
-
-    #[tokio::test]
-    async fn a_held_offer_is_paid_without_asking_again() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/song", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let length = socket.read(&mut request).await.unwrap();
-            let refusal = b"HTTP/1.1 402 Payment Required\r\ncontent-length: 0\r\n\r\n";
-            socket.write_all(refusal).await.unwrap();
-            String::from_utf8_lossy(&request[..length]).to_lowercase()
-        });
-        let client = StreamClient::new(StreamLimits::default(), DataEncoding::Base64).unwrap();
-        let mut open = offer("ms_9f3c7e2a81b44d0e9c6f1a2b3c4d5e6f", 2);
-        // A refill offer opens nothing, and never reaches the server.
-        let refused = client
-            .run_from_offer(&url, &open, &mut FixedPayer, &mut Vec::new())
-            .await;
-        assert!(matches!(refused, Err(StreamError::Open(_))));
-
-        open.accepts = vec![requirements(
-            "1000",
-            serde_json::json!({"chunk": 1, "unitsPerChunk": 2}),
-        )];
-        let opened = client
-            .run_from_offer(&url, &open, &mut FixedPayer, &mut Vec::new())
-            .await;
-        assert!(matches!(opened, Err(StreamError::Open(_))));
-        // The first request the server ever saw was already paid.
-        let first = server.await.unwrap();
-        let header = PAYMENT_SIGNATURE_HEADER.to_lowercase();
-        assert!(first.contains(&format!("{header}: paid")), "{first}");
-    }
-}
+#[path = "stream_tests.rs"]
+mod tests;
