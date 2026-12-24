@@ -321,21 +321,5 @@ impl StreamPayer for BatchStreamPayer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::x402::protocol::schemes::exact::{mints, programs};
-
-    #[test]
-    fn only_known_stablecoins_skip_the_mint_read() {
-        for (mint, program) in [
-            (mints::USDC_MAINNET, programs::TOKEN_PROGRAM),
-            (mints::USDC_DEVNET, programs::TOKEN_PROGRAM),
-            (mints::PYUSD_MAINNET, programs::TOKEN_2022_PROGRAM),
-        ] {
-            let known = known_token_program(mint).unwrap().map(|p| p.to_string());
-            assert_eq!(known.as_deref(), Some(program), "{mint}");
-        }
-        let unknown = Pubkey::new_unique().to_string();
-        assert_eq!(known_token_program(&unknown).unwrap(), None);
-    }
-}
+#[path = "stream_batch_tests.rs"]
+mod tests;
