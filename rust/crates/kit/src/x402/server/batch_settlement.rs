@@ -825,7 +825,14 @@ impl X402BatchSettlement {
             .rpc_url
             .clone()
             .unwrap_or_else(|| default_rpc_url(&config.cluster).to_string());
-        let rpc = Arc::new(RpcClient::new(rpc_url));
+        // Named because the client's default is `finalized`, which keeps a
+        // payer waiting some 30 more slots for a deposit the cluster has
+        // already voted in. `confirmed` is what the other schemes wait for,
+        // and it shows a payer's forced close to this server sooner.
+        let rpc = Arc::new(RpcClient::new_with_commitment(
+            rpc_url,
+            solana_commitment_config::CommitmentConfig::confirmed(),
+        ));
         Ok(Self {
             // Version 0 only until the host opts in with `with_tx_v1`; no RPC call here.
             accepted_versions: vec![TxVersion::V0],
@@ -1375,7 +1382,6 @@ impl X402BatchSettlement {
                 let mint = self.mint()?;
                 let token_program = self.token_program()?;
                 let receiver = pc::parse_pubkey(&requirements.pay_to)?;
-                self.check_mint_owner(&mint, &token_program)?;
                 let payer = pc::parse_pubkey(&config.payer)?;
                 self.check_settlement_accounts(&mint, &token_program, &receiver, &payer)?;
                 let expectations = TransactionExpectations {
@@ -1592,29 +1598,6 @@ impl X402BatchSettlement {
         Ok(())
     }
 
-    /// Confirm the advertised token program really owns the mint.
-    ///
-    /// The ATA derivations in the setup transaction depend on it, so a token
-    /// program that disagrees with the chain would have the sponsor validate
-    /// accounts the program will never touch.
-    fn check_mint_owner(&self, mint: &Pubkey, token_program: &Pubkey) -> Result<(), Error> {
-        let account = self
-            .rpc
-            .get_account(mint)
-            .map_err(|e| Error::Rpc(format!("mint fetch failed: {e}")))?;
-        if pc::from_address(&account.owner) != *token_program {
-            return Err(batch_err(
-                codes::INVALID_TOKEN_PROGRAM,
-                format!(
-                    "tokenProgram {} does not own mint {}",
-                    pc::pubkey_string(token_program),
-                    pc::pubkey_string(mint)
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     /// Ensure a channel can later distribute its settled funds before the
     /// sponsor co-signs the escrow transaction.
     ///
@@ -1622,6 +1605,14 @@ impl X402BatchSettlement {
     /// the role that will receive the payout: an uninitialized, frozen,
     /// wrong-mint or wrong-owner account would fail `distribute` only after the
     /// escrow is already locked and the request already served.
+    ///
+    /// The advertised token program must really own the mint too: the account
+    /// addresses here and in the setup transaction derive from it, so one that
+    /// disagrees with the chain would have the sponsor validate accounts the
+    /// program will never touch.
+    ///
+    /// All of them are read in one request: a payer waits for this before
+    /// anything is served, and one round trip also sees them at one slot.
     fn check_settlement_accounts(
         &self,
         mint: &Pubkey,
@@ -1629,7 +1620,7 @@ impl X402BatchSettlement {
         receiver: &Pubkey,
         payer: &Pubkey,
     ) -> Result<(), Error> {
-        for (role, owner) in [
+        let destinations = [
             ("payee", self.fee_payer),
             ("treasury", self.treasury_owner()),
             ("receiver", *receiver),
@@ -1637,30 +1628,58 @@ impl X402BatchSettlement {
             // pays `deposit - settled` back through it, so an unusable one
             // would strand the remainder of an escrow this server sponsored.
             ("payer", *payer),
-        ] {
+        ]
+        .map(|(role, owner)| {
             let (ata, _) = pc::find_associated_token_address(&owner, mint, token_program);
+            (role, owner, ata)
+        });
+        let addresses: Vec<Pubkey> = std::iter::once(*mint)
+            .chain(destinations.iter().map(|(_, _, ata)| *ata))
+            .collect();
+        let accounts = self.rpc.get_multiple_accounts(&addresses).map_err(|e| {
+            batch_err(
+                codes::INVALID_SETTLEMENT_SIMULATION,
+                format!("mint and settlement ATA reads failed: {e}"),
+            )
+        })?;
+        // A short answer must never pass as "every account is fine".
+        if accounts.len() != addresses.len() {
+            return Err(batch_err(
+                codes::INVALID_SETTLEMENT_SIMULATION,
+                format!(
+                    "mint and settlement ATA reads returned {} of {} accounts",
+                    accounts.len(),
+                    addresses.len()
+                ),
+            ));
+        }
+        let mint_account = accounts[0]
+            .as_ref()
+            .ok_or_else(|| Error::Rpc(format!("mint {mint} does not exist")))?;
+        if pc::from_address(&mint_account.owner) != *token_program {
+            return Err(batch_err(
+                codes::INVALID_TOKEN_PROGRAM,
+                format!("tokenProgram {token_program} does not own mint {mint}"),
+            ));
+        }
+        for ((role, owner, ata), account) in destinations.iter().zip(&accounts[1..]) {
+            let problem = match account {
+                None => Some("does not exist".to_string()),
+                Some(account) => unusable_settlement_account(
+                    &pc::from_address(&account.owner),
+                    &account.data,
+                    owner,
+                    mint,
+                    token_program,
+                ),
+            };
             // Spec §7: "setup or settlement-readiness simulation/checks failed
             // before accepting the deposit".
-            let reject = |detail: String| {
-                Err(batch_err(
+            if let Some(problem) = problem {
+                return Err(batch_err(
                     codes::INVALID_SETTLEMENT_SIMULATION,
-                    format!("{role} settlement ATA {ata} {detail}"),
-                ))
-            };
-            let account = self.rpc.get_account(&ata).map_err(|e| {
-                batch_err(
-                    codes::INVALID_SETTLEMENT_SIMULATION,
-                    format!("{role} settlement ATA {ata} is unavailable: {e}"),
-                )
-            })?;
-            if let Some(problem) = unusable_settlement_account(
-                &pc::from_address(&account.owner),
-                &account.data,
-                &owner,
-                mint,
-                token_program,
-            ) {
-                return reject(problem);
+                    format!("{role} settlement ATA {ata} {problem}"),
+                ));
             }
         }
         Ok(())
@@ -5518,6 +5537,84 @@ mod tests {
         };
         outcome.reservation = Some(token);
         (handler, store, outcome)
+    }
+
+    /// The RPC client defaults to `finalized`, some 30 slots later.
+    #[test]
+    fn deposits_are_awaited_at_confirmed() {
+        let (handler, _) = handler(Arc::new(MemoryChannelStore::new()));
+        assert_eq!(
+            handler.rpc.commitment(),
+            solana_commitment_config::CommitmentConfig::confirmed()
+        );
+    }
+
+    #[test]
+    fn settlement_accounts_are_each_checked_in_one_read() {
+        use base64::Engine as _;
+        let (unread, _) = handler(Arc::new(MemoryChannelStore::new()));
+        let (mint, token_program) = (unread.mint().unwrap(), unread.token_program().unwrap());
+        let (receiver, payer) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let account = |data: &[u8], owner: &Pubkey| {
+            serde_json::json!({
+                "lamports": 1_000_000,
+                "data": [base64::engine::general_purpose::STANDARD.encode(data), "base64"],
+                "owner": pc::pubkey_string(owner),
+                "executable": false,
+                "rentEpoch": 0,
+                "space": data.len(),
+            })
+        };
+        let token_account = |owner: &Pubkey| {
+            let mut data = vec![0u8; 165];
+            data[..32].copy_from_slice(mint.as_ref());
+            data[32..64].copy_from_slice(owner.as_ref());
+            data[108] = 1;
+            account(&data, &token_program)
+        };
+        let healthy = vec![
+            account(&[0; 82], &token_program),
+            token_account(&unread.fee_payer),
+            token_account(&unread.treasury_owner()),
+            token_account(&receiver),
+            token_account(&payer),
+        ];
+        let check = |accounts: Vec<serde_json::Value>| {
+            let (handler, _) = handler(Arc::new(MemoryChannelStore::new()));
+            let mut mocks = std::collections::HashMap::new();
+            // The only answer available: a second read would not find it.
+            mocks.insert(
+                solana_rpc_client_api::request::RpcRequest::GetMultipleAccounts,
+                serde_json::json!({ "context": { "slot": 1 }, "value": accounts }),
+            );
+            handler
+                .with_rpc_client(RpcClient::new_mock_with_mocks("fails".to_string(), mocks))
+                .check_settlement_accounts(&mint, &token_program, &receiver, &payer)
+                .map_err(|e| e.to_string())
+        };
+        check(healthy.clone()).unwrap();
+
+        let stranger = token_account(&Pubkey::new_unique());
+        for (index, role) in [(1, "payee"), (2, "treasury"), (3, "receiver"), (4, "payer")] {
+            for bad in [serde_json::Value::Null, stranger.clone()] {
+                let mut accounts = healthy.clone();
+                accounts[index] = bad;
+                let error = check(accounts).unwrap_err();
+                assert!(
+                    error.contains(codes::INVALID_SETTLEMENT_SIMULATION),
+                    "{error}"
+                );
+                assert!(error.contains(&format!("{role} settlement ATA")), "{error}");
+            }
+        }
+        let mut wrong_program = healthy.clone();
+        wrong_program[0] = account(&[0; 82], &Pubkey::new_unique());
+        let error = check(wrong_program).unwrap_err();
+        assert!(error.contains(codes::INVALID_TOKEN_PROGRAM), "{error}");
+        let mut no_mint = healthy.clone();
+        no_mint[0] = serde_json::Value::Null;
+        assert!(check(no_mint).is_err());
+        assert!(check(healthy[..4].to_vec()).is_err(), "a short answer");
     }
 
     #[tokio::test(flavor = "multi_thread")]
