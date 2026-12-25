@@ -1,5 +1,6 @@
 import { generateKeyPairSigner, type KeyPairSigner } from '@solana/kit';
 import { Challenge, resolveStablecoinMint } from '@solana/mpp/client';
+import type { BeforePaymentCreationHook } from '@x402/core/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // `createPayKitClient` binds `globalThis.fetch` into a module-level `nativeFetch`
@@ -15,9 +16,32 @@ import { ClientPermissions, createPayKitClient, PermissionDeniedError } from '..
 import { ConfigurationError } from '../errors.js';
 
 const RPC_URL = 'http://127.0.0.1:8899';
+const SOLANA_DEVNET = 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1';
+const USDC_DEVNET = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
 
 function response(status: number, headers: Record<string, string> = {}): Response {
     return new Response(null, { headers, status });
+}
+
+function x402PaymentRequiredHeader(payTo: string): string {
+    return Buffer.from(
+        JSON.stringify({
+            x402Version: 2,
+            resource: { url: 'http://api.test/joke' },
+            accepts: [
+                {
+                    scheme: 'exact',
+                    network: SOLANA_DEVNET,
+                    amount: '1000',
+                    asset: USDC_DEVNET,
+                    payTo,
+                    maxTimeoutSeconds: 300,
+                    extra: { feePayer: payTo },
+                },
+            ],
+        }),
+        'utf8',
+    ).toString('base64');
 }
 
 describe('createPayKitClient', () => {
@@ -40,6 +64,37 @@ describe('createPayKitClient', () => {
         const result = await client.fetch('http://api.test/joke');
 
         expect(result).toBe(ok);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('exposes the x402 before-payment-creation hook before signing or retrying', async () => {
+        // KeyPairSigner.signTransactions is non-configurable, so vi.spyOn cannot
+        // wrap the generated signer. Count through a proxy instead.
+        const signTransactions = vi.fn(signer.signTransactions.bind(signer));
+        const countingSigner = new Proxy(signer, {
+            get(target, property, receiver) {
+                if (property === 'signTransactions') return signTransactions;
+                return Reflect.get(target, property, receiver);
+            },
+        });
+        const onBeforeX402PaymentCreation = vi.fn(async () => ({ abort: true as const, reason: 'policy denied' }));
+        mockFetch.mockResolvedValue(
+            response(402, { 'payment-required': x402PaymentRequiredHeader(countingSigner.address) }),
+        );
+
+        // A devnet challenge, so PayKit's default permissions (pinned to the
+        // client's network) authorize it and the hook is what refuses.
+        const client = await createPayKitClient({
+            accept: ['x402'],
+            network: 'devnet',
+            onBeforeX402PaymentCreation,
+            rpcUrl: RPC_URL,
+            signer: countingSigner,
+        });
+
+        await expect(client.fetch('http://api.test/joke')).rejects.toThrow('Payment creation aborted: policy denied');
+        expect(onBeforeX402PaymentCreation).toHaveBeenCalledTimes(1);
+        expect(signTransactions).not.toHaveBeenCalled();
         expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
@@ -735,6 +790,40 @@ describe('createPayKitClient', () => {
             expect(() => createPayKitClient({ accept: accept as never, rpcUrl: RPC_URL, signer })).toThrow(
                 ConfigurationError,
             );
+        });
+
+        // The hook only sees x402, so its refusal has to end the request: handing
+        // the 402 to MPP would pay the seller the caller just refused.
+        it.each([
+            ['aborts', () => Promise.resolve({ abort: true as const, reason: 'policy denied' }), 'policy denied'],
+            ['throws', () => Promise.reject(new Error('lookup failed')), 'lookup failed'],
+        ])('does not pay over MPP when the x402 hook %s', async (_name, onBeforeX402PaymentCreation, message) => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            const client = await createPayKitClient({
+                onBeforeX402PaymentCreation,
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            await expect(client.fetch('https://api.test/paid')).rejects.toThrow(message);
+            expect(sent).toHaveLength(1);
+        });
+
+        it('pays over x402 when the x402 hook does not abort', async () => {
+            const sent = serve(await dualOffer(), () => Promise.resolve(response(200)));
+            // Typed as the core hook: one written for `@x402/core` must fit the option.
+            const onBeforeX402PaymentCreation = vi.fn<BeforePaymentCreationHook>(() => Promise.resolve());
+            const client = await createPayKitClient({
+                onBeforeX402PaymentCreation,
+                permissions: false,
+                rpcUrl: RPC_URL,
+                signer,
+            });
+
+            expect((await client.fetch('https://api.test/paid')).status).toBe(200);
+            expect(paidRail(sent)).toBe('x402');
+            expect(onBeforeX402PaymentCreation).toHaveBeenCalledTimes(1);
         });
 
         // Once the x402 credential is sent the server may settle it even when
