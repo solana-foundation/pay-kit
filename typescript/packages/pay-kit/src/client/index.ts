@@ -69,6 +69,33 @@ type PaymentAttempt = {
 /** Capture the caller's fetch implementation once for challenge probes and retries. */
 const nativeFetch: typeof fetch = globalThis.fetch.bind(globalThis);
 
+/** One x402 offer; a legacy v1 offer carries `maxAmountRequired` in place of `amount`. */
+export type X402PaymentOffer = {
+    amount: string;
+    asset: string;
+    extra: Record<string, unknown>;
+    maxTimeoutSeconds: number;
+    network: `${string}:${string}`;
+    payTo: string;
+    scheme: string;
+};
+
+/**
+ * Called with the x402 offer about to be paid. The shape is `@x402/core`'s
+ * `BeforePaymentCreationHook`, declared here because the published types must
+ * not import the bundled `@x402/core`.
+ */
+export type BeforeX402PaymentCreationHook = (context: {
+    paymentRequired: {
+        accepts: X402PaymentOffer[];
+        error?: string;
+        extensions?: Record<string, unknown>;
+        resource: { description?: string; mimeType?: string; url: string };
+        x402Version: number;
+    };
+    selectedRequirements: X402PaymentOffer;
+}) => Promise<{ abort: true; reason: string } | void>;
+
 /** Options for {@link createPayKitClient}. */
 export type PayKitClientOptions = {
     /**
@@ -88,6 +115,13 @@ export type PayKitClientOptions = {
     readonly maxTransactionVersion?: 0 | 1;
     /** Solana cluster used to pin default permissions. Defaults to `mainnet`. */
     readonly network?: SolanaNetwork;
+    /**
+     * Called before x402 creates or signs a payment. Return
+     * `{ abort: true, reason }` to refuse. A refusal, or an error thrown by the
+     * hook, rejects the request: MPP is not tried instead. MPP payments do not
+     * call this hook; pass `accept: ['x402']` when every payment must.
+     */
+    readonly onBeforeX402PaymentCreation?: BeforeX402PaymentCreationHook;
     /** Progress callback, forwarded to the MPP charge/subscription methods. */
     readonly onProgress?: (event: unknown) => void;
     /** Payment permissions. Pass `false` to allow every supported payment. */
@@ -284,6 +318,20 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
         const exactV1 = new ExactSvmSchemeV1(options.signer, svm);
         for (const v1Network of X402_V1_NETWORKS) client.registerV1(v1Network as Network, exactV1);
         client.registerExtension(paymentIdentifierExtension);
+        const beforePayment = options.onBeforeX402PaymentCreation;
+        if (beforePayment) {
+            client.onBeforePaymentCreation(async context => {
+                const result = await Promise.resolve(context)
+                    .then(beforePayment)
+                    .catch((error: unknown) => {
+                        throw new X402HookRefusal(error);
+                    });
+                if (result && 'abort' in result && result.abort) {
+                    throw new X402HookRefusal(new Error(`Payment creation aborted: ${result.reason}`));
+                }
+                return result;
+            });
+        }
         http = new x402HTTPClient(client);
     }
 
@@ -508,6 +556,8 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
                     : withPaymentIdentifier(created, permittedRequired, paymentIdentifier);
             payHeaders = http.encodePaymentSignatureHeader(payload);
         } catch (error) {
+            // The caller refused this payment, so no other rail may make it.
+            if (error instanceof X402HookRefusal) throw error.cause;
             // Nothing was sent: the next rail may answer (RULINGS PAY1).
             recordUnpaid(attempt, error);
             return undefined;
@@ -528,6 +578,13 @@ export function createPayKitClient(options: PayKitClientOptions): Promise<PayKit
     }
 
     return Promise.resolve({ fetch: payFetch });
+}
+
+/** Carries a refusal by the caller's x402 hook past the rail fallback; `cause` is what the caller sees. */
+class X402HookRefusal extends Error {
+    constructor(cause: unknown) {
+        super('x402 payment refused by onBeforeX402PaymentCreation', { cause });
+    }
 }
 
 /**
