@@ -5,9 +5,13 @@ import {
     createSignableMessage,
     createSolanaRpc,
     getBase58Decoder,
+    isSolanaError,
     isTransactionPartialSigner,
     type MessagePartialSigner,
     type Signature,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_NODE_UNHEALTHY,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+    SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED,
     type TransactionPartialSigner,
     type TransactionSigner,
 } from '@solana/kit';
@@ -44,19 +48,22 @@ import { advertisedTransactionVersions, type TransactionVersion } from '../utils
 import { coSignBase64Transaction } from '../utils/transactions.js';
 import { createLifecycle, type Lifecycle } from './session/lifecycle.js';
 import {
+    type ChannelAccountRpc,
     deriveChannelAddress,
+    isChannelPaidOut,
     OPEN_SLOT_WINDOW,
     PAYMENT_CHANNELS_PROGRAM_ID,
     type SettleRpc,
+    type SignatureStatus,
     submitOpenTx,
     submitSettleAndDistribute,
-    type SubmitSettleAndDistributeResult,
     submitTopUpTx,
     transactionSignatureFromWire,
     treasuryOwnerForNetwork,
     verifyOpenTx,
     type VerifyOpenTxExpected,
     verifyTopUpTx,
+    waitForSignatureConfirmation,
 } from './session/on-chain.js';
 import {
     CHANNEL_STATE_SCHEMA_VERSION,
@@ -64,11 +71,12 @@ import {
     type CommittedDelivery,
     createMemorySessionStore,
     type PendingDelivery,
+    type PendingSettlement,
     type ProcessedUse,
     type SessionStore,
 } from './session/store.js';
 import { verifyVoucherForChannel, type VoucherVerifyResult } from './session/voucher.js';
-import { buildAndSignWireTransaction } from './session/wire-tx.js';
+import { type RpcWithBlockhash, signWireTransaction } from './session/wire-tx.js';
 
 /** Default forced-close grace period, in seconds. Mirrors Rust `payment_channels::DEFAULT_GRACE_PERIOD_SECONDS`. */
 const DEFAULT_GRACE_PERIOD_SECONDS = 900;
@@ -188,6 +196,8 @@ export function session(parameters: session.Parameters) {
                     // failure the same way Charge does for simulation
                     // errors so operators can see why a settle didn't land.
                     console.warn(`[solana-mpp] idle-close settle failed for ${channelId}:`, error);
+                    // The lifecycle drives the close again.
+                    throw error;
                 }
             },
             idleTimeoutSeconds * 1_000,
@@ -1758,8 +1768,12 @@ async function handleClose(args: HandleCloseArgs): Promise<Receipt.Receipt> {
             splits: config.distributionSplits?.map(split => ({ bps: split.shareBps, recipient: split.recipient })),
             store: config.store,
             tokenProgram: config.tokenProgram,
+        }).catch((error: unknown) => {
+            // The payer may not come back for a retry: the lifecycle does.
+            args.lifecycle?.retryClose(channelId);
+            throw error;
         });
-        onChainSignature = closed?.signature as unknown as string | undefined;
+        onChainSignature = closed;
     }
 
     args.lifecycle?.removeChannel(channelId);
@@ -2002,17 +2016,36 @@ interface CloseAndSettleArgs {
     readonly tokenProgram: string;
 }
 
+/** Blocks a blockhash stays valid for after the one it was fetched at (agave `MAX_PROCESSING_AGE`). */
+const BLOCKHASH_VALIDITY_BLOCKS = 150n;
+
 /**
  * Build + submit settle_and_seal (+ optional Ed25519 precompile) +
  * distribute IXs for a channel that has already flipped to
- * `closeRequestedAt`. Marks the channel as sealed on success.
+ * `closeRequestedAt`, and mark the channel sealed once that transaction is
+ * confirmed. Returns its signature.
  *
- * Returns `undefined` when the channel cannot be settled (e.g. no
- * highest voucher recorded — nothing to settle).
+ * The signature is stored before the transaction is sent, so a settlement
+ * whose answer or confirmation was lost is found again by the next close.
+ * Only one settlement is outstanding at a time: while the stored one can
+ * still land, this throws and sends nothing.
+ *
+ * Returns `undefined` when the channel is not in the store.
  */
-async function closeAndSettleChannel(args: CloseAndSettleArgs): Promise<SubmitSettleAndDistributeResult | undefined> {
-    const state = await args.store.getChannel(args.channelId);
+async function closeAndSettleChannel(args: CloseAndSettleArgs): Promise<string | undefined> {
+    const { channelId, store } = args;
+    const rpc = args.rpc as unknown as ChannelAccountRpc & RpcWithBlockhash & SettleRpc & SignatureHistoryRpc;
+    const state = await store.getChannel(channelId);
     if (!state) return undefined;
+    if (state.sealed) return state.settledSignature;
+
+    if (state.pendingSettlement) {
+        const { signature } = state.pendingSettlement;
+        const outcome = await settlementOutcome(rpc, state.pendingSettlement);
+        if (outcome === 'landed') return await sealChannel(store, channelId, signature);
+        if (outcome === 'unknown') throw new Error(`Settlement ${signature} of channel ${channelId} is in progress`);
+        await clearPendingSettlement(store, channelId, signature);
+    }
 
     let voucher: { authorizedSigner: string; signed: SignedVoucher } | undefined;
     if (state.highestVoucherSignature && state.highestVoucherExpiresAt !== undefined && state.cumulative > 0n) {
@@ -2031,41 +2064,144 @@ async function closeAndSettleChannel(args: CloseAndSettleArgs): Promise<SubmitSe
         };
     }
 
-    const result = await submitSettleAndDistribute({
-        buildAndSignWireTransaction: instructions =>
-            buildAndSignWireTransaction(
-                args.rpc as unknown as Parameters<typeof buildAndSignWireTransaction>[0],
-                args.merchantSigner as unknown as TransactionSigner,
-                instructions,
-            ),
-        channelHooks: state.channelHooks,
-        channelId: args.channelId,
-        channelVersion: state.channelVersion ?? 1,
-        currency: args.currency,
-        mint: args.mint,
-        network: args.network,
-        payee: args.recipient,
-        payer: state.payer,
+    let pending: PendingSettlement | undefined;
+    let signature: Signature;
+    try {
+        const result = await submitSettleAndDistribute({
+            buildAndSignWireTransaction: async instructions => {
+                const { value: latestBlockhash } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send();
+                const wire = await signWireTransaction(
+                    latestBlockhash,
+                    args.merchantSigner as unknown as TransactionSigner,
+                    instructions,
+                );
+                pending = await claimSettlement(store, channelId, {
+                    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+                    signature: transactionSignatureFromWire(wire),
+                });
+                return wire;
+            },
+            channelHooks: state.channelHooks,
+            channelId,
+            channelVersion: state.channelVersion ?? 1,
+            currency: args.currency,
+            mint: args.mint,
+            network: args.network,
+            payee: args.recipient,
+            payer: state.payer,
 
-        programId: args.programId,
-        rentPayer: state.rentPayer,
-        rpc: args.rpc as unknown as SettleRpc,
-        signer: args.merchantSigner as unknown as TransactionSigner,
-        splits: args.splits ?? [],
-        tokenProgram: args.tokenProgram,
-        voucher,
+            programId: args.programId,
+            rentPayer: state.rentPayer,
+            rpc,
+            signer: args.merchantSigner as unknown as TransactionSigner,
+            splits: args.splits ?? [],
+            tokenProgram: args.tokenProgram,
+            voucher,
+        });
+        signature = result.signature;
+    } catch (error) {
+        if (!pending) throw error;
+        if (isSendRefusal(error)) {
+            await clearPendingSettlement(store, channelId, pending.signature);
+            // The program refuses a second settlement: an earlier one may have
+            // landed unseen, or the channel was closed without this server.
+            if (!(await isChannelPaidOut(rpc, channelId, state.openSlot).catch(() => false))) throw error;
+            console.warn(
+                `[solana-mpp] Channel ${channelId} was closed on-chain by a transaction this server did not record. ` +
+                    `Check that ${state.cumulative} base units were paid out.`,
+            );
+            return await sealChannel(store, channelId);
+        }
+        // The answer was lost, not the transaction: it may still land.
+        signature = pending.signature as Signature;
+    }
+
+    await waitForSignatureConfirmation({ context: 'session settlement', rpc, signature });
+    return await sealChannel(store, channelId, signature);
+}
+
+interface SignatureHistoryRpc {
+    getSignatureStatuses(
+        signatures: readonly Signature[],
+        config?: { readonly searchTransactionHistory: boolean },
+    ): { send(): Promise<{ value: ReadonlyArray<SignatureStatus | null> }> };
+}
+
+/**
+ * What became of a stored settlement: `landed`, `failed` (on-chain, or it can
+ * no longer land) or `unknown`. The block height is read before the status, so
+ * a status that is missing after expiry stays missing.
+ */
+async function settlementOutcome(
+    rpc: RpcWithBlockhash & SignatureHistoryRpc,
+    pending: PendingSettlement,
+): Promise<'failed' | 'landed' | 'unknown'> {
+    const { value: latest } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send();
+    const { value } = await rpc
+        .getSignatureStatuses([pending.signature as Signature], { searchTransactionHistory: true })
+        .send();
+    const status = value[0];
+    if (status) {
+        if (status.confirmationStatus === 'processed') return 'unknown';
+        return status.err ? 'failed' : 'landed';
+    }
+    const blockHeight = latest.lastValidBlockHeight - BLOCKHASH_VALIDITY_BLOCKS;
+    return blockHeight > pending.lastValidBlockHeight ? 'failed' : 'unknown';
+}
+
+/** Whether the node rejected a transaction instead of forwarding it. */
+function isSendRefusal(error: unknown): boolean {
+    if (isSolanaError(error, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_NODE_UNHEALTHY)) return true;
+    return (
+        isSolanaError(error, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE) &&
+        // A transport that repeated the send: the first one was taken.
+        !isSolanaError(error.cause, SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED)
+    );
+}
+
+/** Store the settlement about to be sent, unless another close got there first. */
+async function claimSettlement(
+    store: SessionStore,
+    channelId: string,
+    pending: PendingSettlement,
+): Promise<PendingSettlement> {
+    await store.updateChannel(channelId, current => {
+        if (!current) throw new Error(`Channel ${channelId} disappeared during settle`);
+        if (current.sealed) throw new Error('Channel is already sealed');
+        if (current.pendingSettlement) {
+            throw new Error(`Settlement ${current.pendingSettlement.signature} of channel ${channelId} is in progress`);
+        }
+        return { ...current, pendingSettlement: pending };
     });
+    return pending;
+}
 
-    await args.store.updateChannel(args.channelId, current => {
-        if (!current) throw new Error(`Channel ${args.channelId} disappeared during settle`);
+/** Forget a settlement that cannot land, unless another close replaced it. */
+async function clearPendingSettlement(store: SessionStore, channelId: string, signature: string): Promise<void> {
+    await store.updateChannel(channelId, current => {
+        if (!current) throw new Error(`Channel ${channelId} disappeared during settle`);
+        if (current.sealed || current.pendingSettlement?.signature !== signature) return current;
+        return { ...current, pendingSettlement: undefined };
+    });
+}
+
+/**
+ * Mark a paid-out channel sealed; returns the recorded signature. `signature`
+ * is the confirmed settlement, or absent when it is not known which
+ * transaction paid the channel out.
+ */
+async function sealChannel(store: SessionStore, channelId: string, signature?: string): Promise<string | undefined> {
+    const sealed = await store.updateChannel(channelId, current => {
+        if (!current) throw new Error(`Channel ${channelId} disappeared during settle`);
+        if (current.sealed) return current;
         return {
             ...current,
+            pendingSettlement: undefined,
             sealed: true,
-            settledOnChain: current.cumulative,
-            settledSignature: result.signature as unknown as string,
+            ...(signature === undefined ? {} : { settledOnChain: current.cumulative, settledSignature: signature }),
         };
     });
-    return result;
+    return sealed.settledSignature;
 }
 
 // ─────────────────────────────────────────────────────────────────────

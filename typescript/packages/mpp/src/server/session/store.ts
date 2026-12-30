@@ -61,6 +61,14 @@ export interface ProcessedUse {
  */
 export const CHANNEL_STATE_SCHEMA_VERSION = 2;
 
+/** A signed settlement transaction whose outcome is not known yet. */
+export interface PendingSettlement {
+    /** Last block height at which the transaction can land. */
+    readonly lastValidBlockHeight: bigint;
+    /** Transaction signature (base58). */
+    readonly signature: string;
+}
+
 /**
  * Persisted state of a single payment channel from the server's POV.
  * Field-for-field mirror of Rust `ChannelState`. `bigint` is used for
@@ -107,6 +115,12 @@ export interface ChannelState {
     /** Deliveries reserved but not yet committed. */
     readonly pendingDeliveries: readonly PendingDelivery[];
     /**
+     * Settlement of an unsealed channel, stored before it is sent. A later
+     * close looks it up on-chain before it sends anything new. A custom store
+     * must keep it.
+     */
+    readonly pendingSettlement?: PendingSettlement | undefined;
+    /**
      * Transaction signatures of top-ups already credited to `deposit`
      * (base58). Checked inside the atomic top-up mutator so a resubmitted or
      * concurrently duplicated top-up transaction credits exactly once.
@@ -127,7 +141,10 @@ export interface ChannelState {
     readonly sealed: boolean;
     /** Highest cumulative amount confirmed settled on-chain. */
     readonly settledOnChain: bigint;
-    /** On-chain settle_and_seal transaction signature (base58), once submitted. */
+    /**
+     * On-chain settle_and_seal transaction signature (base58), once confirmed.
+     * Absent on a sealed channel that was found already paid out on-chain.
+     */
     readonly settledSignature?: string | undefined;
     /** Cumulative amount charged for delivered service. */
     readonly spentAmount: bigint;
