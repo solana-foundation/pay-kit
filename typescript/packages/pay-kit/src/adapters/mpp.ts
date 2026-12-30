@@ -155,6 +155,18 @@ export function createMppAdapter(config: PayKitConfig): ProtocolAdapter {
         };
     }
 
+    /**
+     * The 402 for `gate`. The handler that builds it also verifies and settles
+     * any credential on its input, so it only ever sees the request without one:
+     * a refused payment must not be charged by the answer that refuses it.
+     */
+    async function challengeFor(gate: Gate, request: Request): Promise<Response | undefined> {
+        const headers = new Headers(request.headers);
+        headers.delete('authorization');
+        const result = await handlerFor(gate)(new Request(request.url, { headers, method: request.method }));
+        return result.status === 402 ? result.challenge : undefined;
+    }
+
     return {
         acceptsEntry(gate: Gate): Promise<AcceptsEntry> {
             const coin = resolveCoin(gate.amount, config.stablecoins);
@@ -173,9 +185,8 @@ export function createMppAdapter(config: PayKitConfig): ProtocolAdapter {
         },
 
         async challengeHeaders(gate: Gate, request: Request): Promise<Readonly<Record<string, string>>> {
-            const result = await handlerFor(gate)(request);
-            if (result.status !== 402) return {};
-            const wwwAuthenticate = result.challenge.headers.get('www-authenticate');
+            const challenge = await challengeFor(gate, request);
+            const wwwAuthenticate = challenge?.headers.get('www-authenticate');
             return wwwAuthenticate ? { 'www-authenticate': wwwAuthenticate } : {};
         },
 
@@ -186,15 +197,14 @@ export function createMppAdapter(config: PayKitConfig): ProtocolAdapter {
         protocol: 'mpp',
 
         // The mppx charge method (with `html: true`) content-negotiates the 402:
-        // `result.challenge` is the interactive HTML payment page for browsers
+        // `challengeFor` returns the interactive HTML payment page for browsers
         // (`Accept: text/html`) and the service-worker script for the
         // `?__mppx_worker` request — each with its own status (402 / 200). Hand
         // that Response back for pay-kit to send.
         async respond(gate: Gate, request: Request): Promise<Response | undefined> {
             if (!config.mpp.html) return undefined;
-            const result = await handlerFor(gate)(request);
-            if (result.status !== 402) return undefined;
-            const response = result.challenge;
+            const response = await challengeFor(gate, request);
+            if (!response) return undefined;
             // The service worker is served from the resource's sub-path (e.g.
             // /api/v1/x?__mppx_worker) but the page registers it at scope "/".
             // Browsers reject that broader scope unless the worker response
@@ -212,7 +222,11 @@ export function createMppAdapter(config: PayKitConfig): ProtocolAdapter {
         scheme: 'charge',
 
         async verifyAndSettle(gate: Gate, request: Request): Promise<Payment> {
-            const result = await handlerFor(gate)(request);
+            // JSON, whatever the client accepts: `problemOf` reads the reason
+            // from the refusal, and the HTML page does not carry it.
+            const headers = new Headers(request.headers);
+            headers.set('accept', 'application/json');
+            const result = await handlerFor(gate)(new Request(request.url, { headers, method: request.method }));
             if (result.status === 402) {
                 throw new InvalidProofError(...(await problemOf(result.challenge)));
             }
