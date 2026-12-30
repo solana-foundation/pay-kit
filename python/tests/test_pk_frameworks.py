@@ -9,6 +9,8 @@ host-quirk translation these tests assert on.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 import solana_pay_kit._middleware as mw
@@ -423,3 +425,69 @@ def test_django_settlement_in_progress_is_a_retry_not_a_challenge(monkeypatch):
 
     resp = view(RequestFactory().get("/report"))
     _assert_retry(resp.status_code, {k.lower(): v for k, v in resp.items()})
+
+
+# ---------------------------------------------------------------------------
+# Refused proof: a 402 with the reason and the challenge for a new payment
+# ---------------------------------------------------------------------------
+
+_REFUSED = {"authorization": "Payment not-a-credential"}
+
+
+def _assert_challenged_again(status, headers, body):
+    assert status == 402
+    assert headers.get("www-authenticate", "").startswith("Payment ")
+    assert "payment_invalid" in (body["error"], body.get("code"))
+    assert body["resource"] == "/report"
+    assert [entry["protocol"] for entry in body["accepts"]] == ["mpp"]
+
+
+def test_fastapi_refused_proof_is_challenged_again():
+    from starlette.testclient import TestClient
+
+    resp = TestClient(_fastapi_app()).get("/report", headers=_REFUSED)
+    _assert_challenged_again(resp.status_code, resp.headers, resp.json()["detail"])
+
+
+def test_fastapi_paywall_refused_proof_is_challenged_again():
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    import solana_pay_kit.fastapi as pk_fastapi
+
+    app = FastAPI()
+    price = Price.usd("0.10", Stablecoin.USDC)
+    pk_fastapi.install_paywall_from_config(app, pk_fastapi.PaywallConfig(gate_ref=price, default_policy="paid"))
+
+    @app.get("/report")
+    async def report():
+        return {"ok": True}
+
+    resp = TestClient(app).get("/report", headers=_REFUSED)
+    _assert_challenged_again(resp.status_code, resp.headers, resp.json())
+
+
+def test_flask_refused_proof_is_challenged_again():
+    resp = _flask_app().test_client().get("/report", headers=_REFUSED)
+    _assert_challenged_again(resp.status_code, resp.headers, resp.get_json())
+
+
+@pytest.mark.parametrize("form", ["decorator", "middleware"])
+def test_django_refused_proof_is_challenged_again(form):
+    from django.http import JsonResponse
+    from django.test import RequestFactory
+
+    import solana_pay_kit.django as pk_django
+
+    price = Price.usd("0.10", Stablecoin.USDC)
+    request = RequestFactory().get("/report", headers=_REFUSED)
+
+    def view(request):
+        return JsonResponse({"ok": True})
+
+    if form == "decorator":
+        resp = pk_django.require_payment(price)(view)(request)
+    else:
+        request.paykit_gate = price  # type: ignore[attr-defined]
+        resp = pk_django.PaymentMiddleware(view)(request)
+    _assert_challenged_again(resp.status_code, {k.lower(): v for k, v in resp.items()}, json.loads(resp.content))

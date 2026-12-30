@@ -36,6 +36,7 @@ from solana_pay_kit import (
 )
 from solana_pay_kit._paycore.errors import PaymentError
 from solana_pay_kit._paycore.mints import derive_ata, resolve, token_program_for
+from solana_pay_kit._paycore.network_check import check_network_blockhash
 from solana_pay_kit._paycore.rpc import _RpcError
 from solana_pay_kit._paycore.store import ConsumedSignatures, consumed_signature_key
 from solana_pay_kit.config import reset
@@ -215,6 +216,19 @@ async def test_verify_and_settle_happy_path(monkeypatch):
     assert payment.transaction == signature
     assert payment.settlement_headers["x-payment-settlement-signature"] == signature
     assert "payment-response" in payment.settlement_headers
+
+
+@pytest.mark.asyncio
+async def test_payment_signed_for_localnet_is_an_invalid_proof(monkeypatch):
+    # A refusal like any other, so the core answers it with a challenge.
+    adapter, gate, op_kp = _adapter(monkeypatch=monkeypatch)
+    monkeypatch.setattr(xmod, "_is_loopback_rpc", lambda url: False)
+    monkeypatch.setattr(xmod, "_recent_blockhash_of", lambda tx: "SURFNETxSAFEHASHxxxxxxxxxxxxxxxxxxx1892bcad")
+    header = _build_envelope(adapter, gate, op_kp)
+    monkeypatch.setattr(xmod, "check_network_blockhash", lambda _network, hash: check_network_blockhash("devnet", hash))
+    with pytest.raises(InvalidProofError, match="Signed against localnet") as exc:
+        await adapter.verify_and_settle(gate, _Req(header))
+    assert exc.value.code == "wrong_network"
 
 
 @pytest.mark.asyncio

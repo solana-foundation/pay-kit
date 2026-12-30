@@ -26,8 +26,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 from solana_pay_kit._paycore import txv1
 from solana_pay_kit._paycore.currency import parse_units
+from solana_pay_kit._paycore.errors import canonical_code
 from solana_pay_kit._paycore.mints import resolve, token_program_for
-from solana_pay_kit._paycore.network_check import check_network_blockhash
+from solana_pay_kit._paycore.network_check import WrongNetworkError, check_network_blockhash
 from solana_pay_kit._paycore.protocol import Protocol
 from solana_pay_kit._paycore.rpc import (
     PreflightRejectedError,
@@ -244,7 +245,10 @@ class X402Adapter:
         if not _is_loopback_rpc(rpc_url):
             blockhash = _recent_blockhash_of(tx_base64)
             if blockhash is not None:
-                check_network_blockhash(self._config.network.mints_label(), blockhash)
+                try:
+                    check_network_blockhash(self._config.network.mints_label(), blockhash)
+                except WrongNetworkError as exc:
+                    raise InvalidProofError(str(exc), code=canonical_code(exc.code)) from exc
 
         signature = _transaction_signature(cosigned_wire)
         # The ledger shared with MPP charge, so a payment settled through either

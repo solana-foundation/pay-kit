@@ -40,6 +40,7 @@ from solana_pay_kit.errors import (
     InvalidProofError,
     PaymentRequiredError,
     ProtocolNotSupportedError,
+    SettlementInProgressError,
 )
 from solana_pay_kit.gate import DynamicGate, Gate
 from solana_pay_kit.payment import Payment
@@ -190,7 +191,12 @@ class PayCore:
         a 402) when no usable proof is present, and re-raises
         :class:`~solana_pay_kit.errors.InvalidProofError` /
         :class:`~solana_pay_kit.errors.ProtocolNotSupportedError` on verification or
-        protocol-mismatch failures.
+        protocol-mismatch failures. A refused proof carries a fresh challenge
+        too, so the client can pay again; an unresolved settlement
+        (:class:`~solana_pay_kit.errors.SettlementInProgressError`) does not,
+        because its client could pay twice. A payment that was already used gets
+        one: the draft answers it with a fresh challenge, and the
+        ``signature_consumed`` code tells the client that it paid before.
         """
         gate = self.resolve_gate(gate_ref, pricing, request)
         headers = _request_headers(request)
@@ -201,7 +207,12 @@ class PayCore:
 
         try:
             return await adapter.verify_and_settle(gate, request)
-        except (InvalidProofError, ProtocolNotSupportedError):
+        except (SettlementInProgressError, ProtocolNotSupportedError):
+            raise
+        except InvalidProofError as exc:
+            headers, body = self.build_402(gate, request)
+            exc.challenge_headers = headers
+            exc.challenge_body = {"resource": body["resource"], "accepts": body["accepts"]}
             raise
         except PaymentRequiredError as exc:
             raise self._payment_required(gate, request) from exc
