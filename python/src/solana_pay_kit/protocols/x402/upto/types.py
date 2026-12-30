@@ -12,15 +12,19 @@ from __future__ import annotations
 
 from typing import TypedDict
 
+from solana_pay_kit._paycore.errors import PaymentError
+
 __all__ = [
     "UPTO_SCHEME",
     "DEFAULT_UPTO_WITHDRAW_DELAY_SECONDS",
     "UPTO_ERROR_SETTLEMENT_EXCEEDS_AMOUNT",
+    "UPTO_ERROR_SETTLEMENT_PENDING",
     "UptoExtra",
     "UptoRequirements",
     "UptoPayload",
     "UptoSignatureEnvelope",
     "UptoRequiredEnvelope",
+    "UptoSettlementPendingError",
     "UptoSettlementResponse",
 ]
 
@@ -33,6 +37,10 @@ DEFAULT_UPTO_WITHDRAW_DELAY_SECONDS = 900
 #: Settlement error raised when the metered actual exceeds the signed ceiling.
 #: Identical string to the Rust/Go constant so cross-language error parity holds.
 UPTO_ERROR_SETTLEMENT_EXCEEDS_AMOUNT = "invalid_upto_svm_payload_settlement_exceeds_amount"
+
+#: ``errorReason`` of a receipt whose settlement was sent but is not confirmed
+#: yet. Same string as the Rust server.
+UPTO_ERROR_SETTLEMENT_PENDING = "settlement_pending"
 
 
 class _UptoExtraRequired(TypedDict):
@@ -153,3 +161,19 @@ class UptoSettlementResponse(_UptoSettlementRequired, total=False):
 
     errorReason: str
     payer: str
+
+
+class UptoSettlementPendingError(PaymentError):
+    """A settlement may have been sent and its outcome is still unknown.
+
+    It may have charged the payer, so the caller owes the response it was for.
+    ``settlement`` is the receipt to release it with; it names the transaction
+    to reconcile.
+    """
+
+    def __init__(self, settlement: UptoSettlementResponse) -> None:
+        super().__init__(
+            f"settlement of transaction {settlement['transaction']} is not confirmed yet",
+            code=UPTO_ERROR_SETTLEMENT_PENDING,
+        )
+        self.settlement = settlement

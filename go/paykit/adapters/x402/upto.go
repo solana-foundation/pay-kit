@@ -101,6 +101,12 @@ func (u *usageAdapter) SettleActual(ctx context.Context, verified paykit.Verifie
 		return nil, errors.New("invalid verified open type")
 	}
 	settlement, err := u.engine.SettleActual(ctx, open, actual)
+	var pending *proto.UptoSettlementPendingError
+	if errors.As(err, &pending) {
+		// The payer may have been charged, so the response is owed. It is
+		// released with a receipt that names the settlement as pending.
+		settlement, err = pending.Settlement, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -108,9 +114,9 @@ func (u *usageAdapter) SettleActual(ctx context.Context, verified paykit.Verifie
 	if err != nil {
 		return nil, err
 	}
-	headers := map[string]string{
-		headerName:             headerValue,
-		proto.SettlementHeader: settlement.Transaction,
+	headers := map[string]string{headerName: headerValue}
+	if settlement.Success {
+		headers[proto.SettlementHeader] = settlement.Transaction
 	}
 	return &paykit.UsageSettlement{
 		Transaction: settlement.Transaction,

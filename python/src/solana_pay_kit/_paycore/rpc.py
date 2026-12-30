@@ -37,6 +37,8 @@ _MAX_MULTIPLE_ACCOUNTS = 100
 class _RpcError(PaymentError):
     """JSON-RPC level error from a Solana node."""
 
+    rpc_code: int | None = None
+
 
 class PreflightRejectedError(_RpcError):
     """``sendTransaction`` failed preflight simulation (JSON-RPC -32002).
@@ -126,7 +128,9 @@ class SolanaRpc:
                 raise _RpcError(message, code="signature_consumed")
             if method == "sendTransaction" and err.get("code") == _PREFLIGHT_FAILURE_CODE:
                 raise PreflightRejectedError(message, code="payment_invalid")
-            raise _RpcError(message, code="payment_invalid")
+            error = _RpcError(message, code="payment_invalid")
+            error.rpc_code = err.get("code")
+            raise error
         return data.get("result")
 
     async def send_raw_transaction(self, raw_tx: bytes) -> Any:
@@ -412,3 +416,25 @@ def proves_settlement_failed(exc: BaseException) -> bool:
     failed on-chain. Only ``transaction-failed`` does; a timeout, a JSON-RPC
     error or a transport error leaves the payment possibly landed."""
     return isinstance(exc, PaymentError) and exc.code == "transaction-failed"
+
+
+def is_refused(exc: BaseException) -> bool:
+    """Whether a ``sendTransaction`` error is a node's verdict on the
+    transaction itself: preflight, signature verification or decoding failed.
+    It was not forwarded, and sending the same bytes again does not help."""
+    return isinstance(exc, PreflightRejectedError) or (isinstance(exc, _RpcError) and exc.rpc_code in (-32003, -32602))
+
+
+def is_not_sent(exc: BaseException) -> bool:
+    """Whether a ``sendTransaction`` error proves that no node took the
+    transaction: a refusal (:func:`is_refused`), a denied or rate-limited
+    request, an unhealthy node, or a connection that was never made. Any other
+    error leaves it open."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (401, 403, 429)
+    if isinstance(exc, _RpcError):
+        message = str(exc).lower()
+        # Providers use codes of their own for a rate limit.
+        limited = any(text in message for text in ("rate limit", "request limit", "too many requests"))
+        return limited or is_refused(exc) or exc.rpc_code in (429, -32429, -32005)
+    return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))

@@ -20,7 +20,9 @@ type VerifiedUsageOpen interface {
 	Release()
 }
 
-// UsageSettlement carries the settlement result of a usage-gated request.
+// UsageSettlement carries the settlement result of a usage-gated request. It
+// may name a settlement that was sent and is not confirmed yet; an adapter
+// returns an error only when the payer was not charged.
 type UsageSettlement struct {
 	Transaction string
 	Headers     map[string]string
