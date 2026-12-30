@@ -345,10 +345,9 @@ export async function createPayKit<const P extends PricingDef = PricingDef>(
 
         // A browser (`Accept: text/html`) or the service-worker request should
         // get the protocol's own response (MPP's interactive payment page +
-        // worker) rather than the JSON 402 — for both an unpaid request and a
-        // rejected one (re-render the page so the user can retry). API clients
-        // (no `text/html`, no worker param) keep the combined JSON 402 that
-        // advertises every accepted protocol.
+        // worker) rather than the JSON 402. API clients (no `text/html`, no
+        // worker param) keep the combined JSON 402 that advertises every
+        // accepted protocol.
         const htmlRespond = async (): Promise<PaymentRespond | undefined> => {
             const url = new URL(request.url);
             const wantsHtml = (request.headers.get('accept') ?? '').includes('text/html');
@@ -375,10 +374,9 @@ export async function createPayKit<const P extends PricingDef = PricingDef>(
             return granted(payment, () => Promise.resolve(payment.settlementHeaders));
         } catch (error) {
             if (!(error instanceof InvalidProofError)) throw error;
-            // Verification failed — re-render the HTML payment page for browsers
-            // (retry-friendly), JSON for API clients.
-            const html = await htmlRespond();
-            if (html) return html;
+            // Say why, to browsers too: a clean payment page would hide that a
+            // payment was made, and it may have reached the chain. Reloading
+            // drops the credential and renders the page again.
             const challenge = await buildChallenge();
             return {
                 challenge,
