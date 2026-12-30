@@ -405,6 +405,23 @@ fn assert_paid(
     Ok(())
 }
 
+/// A settlement response that names a payer names the wallet that paid, not
+/// the fee payer (x402-specification-v2.md §5.3.2: "Address of the payer's
+/// wallet"). v2 allows leaving the field out.
+fn receipts_name_the_payer(observed: &proxy::Observed, client: &str) -> Result<(), String> {
+    for exchange in &observed.exchanges {
+        match exchange.receipt.get("payer") {
+            Some(payer) if payer != client => {
+                return Err(format!(
+                    "the settlement response names {payer} as payer, expected the client {client}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `x402-batch`: every deposit open landed; the server redeemed every channel
 /// with one claim and one distribute transaction while they fit one version-1
 /// transaction (18 claims, 13 distributes); each redemption transaction has
@@ -588,10 +605,12 @@ fn judge(
     };
     match (s.kind, s.expect) {
         (Kind::Standard, Expect::Paid { .. }) if s.intent == Intent::X402Batch => {
-            assert_batch_redeemed(ctx, s, acc, need_client()?, before)
+            assert_batch_redeemed(ctx, s, acc, need_client()?, before)?;
+            receipts_name_the_payer(observed, &acc.client.pubkey)
         }
         (Kind::Standard, Expect::Paid { onchain }) => {
-            assert_paid(ctx, s, acc, need_client()?, before, onchain)
+            assert_paid(ctx, s, acc, need_client()?, before, onchain)?;
+            receipts_name_the_payer(observed, &acc.client.pubkey)
         }
         (Kind::Standard, Expect::Rejected { code, .. }) => {
             let r = need_client()?;
@@ -625,6 +644,7 @@ fn judge(
             if r.status != 200 {
                 return Err(format!("the first payment must succeed; got {}", r.status));
             }
+            receipts_name_the_payer(observed, &acc.client.pubkey)?;
             let captured = observed
                 .captured
                 .as_ref()
@@ -1050,6 +1070,34 @@ pub fn print(report: &SdkReport) {
 mod tests {
     use super::super::chain::Key;
     use super::*;
+
+    #[test]
+    fn a_receipt_names_the_client_or_nobody() {
+        let paid_with = |receipt: Value| proxy::Observed {
+            exchanges: vec![proxy::Exchange {
+                method: "GET".into(),
+                path: "/protected".into(),
+                credential: true,
+                faulted: false,
+                forwarded: true,
+                status: 200,
+                body: Value::Null,
+                receipt,
+            }],
+            ..Default::default()
+        };
+        for receipt in [
+            Value::Null,
+            serde_json::json!({"success": true}),
+            serde_json::json!({"payer": "client"}),
+        ] {
+            receipts_name_the_payer(&paid_with(receipt), "client").unwrap();
+        }
+        for payer in ["sponsor", ""] {
+            let receipt = serde_json::json!({ "payer": payer });
+            receipts_name_the_payer(&paid_with(receipt), "client").unwrap_err();
+        }
+    }
 
     #[test]
     fn x402_upto_environment_points_every_merchant_role_at_one_key() {

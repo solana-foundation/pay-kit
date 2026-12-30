@@ -75,6 +75,9 @@ pub struct Exchange {
     /// The response body, when JSON.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub body: Value,
+    /// The x402 settlement response header, when it holds JSON.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub receipt: Value,
 }
 
 /// A request the server accepted, for [`replay`].
@@ -119,6 +122,22 @@ impl Observed {
             "exchanges": self.exchanges,
         })
     }
+}
+
+/// The settlement response in `PAYMENT-RESPONSE` (v2) or `X-PAYMENT-RESPONSE`
+/// (v1): base64 JSON, or the bare JSON some SDKs send. `Null` when there is
+/// none, or when it is not JSON.
+fn receipt(headers: &HeaderMap) -> Value {
+    ["payment-response", "x-payment-response"]
+        .iter()
+        .find_map(|name| headers.get(*name))
+        .and_then(|value| {
+            let bytes = STANDARD
+                .decode(value.as_bytes())
+                .unwrap_or_else(|_| value.as_bytes().to_vec());
+            serde_json::from_slice(&bytes).ok()
+        })
+        .unwrap_or(Value::Null)
 }
 
 struct Shared {
@@ -356,6 +375,7 @@ async fn handle(State(shared): State<Arc<Shared>>, req: Request) -> Response {
             forwarded,
             status: status.as_u16(),
             body: serde_json::from_slice(&out_body).unwrap_or(Value::Null),
+            receipt: receipt(&out_headers),
         });
     }
 

@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	solana "github.com/gagliardetto/solana-go"
+
+	"github.com/solana-foundation/pay-kit/go/paycore/txv1"
 )
 
 func splitTerms(splits string) SplitTerms {
@@ -88,6 +90,27 @@ func (f splitFixture) tx(t *testing.T, legs ...solana.Instruction) *solana.Trans
 		makeComputeBudgetIx(3, []byte{1, 0, 0, 0, 0, 0, 0, 0}),
 	}
 	return buildValidTx(t, append(append(ixs, legs...), memoIx("nonce")), f.feePayer)
+}
+
+func TestSplitPaymentNamesTheFundingAuthorityAsPayer(t *testing.T) {
+	f := newSplitFixture(t)
+	primary := makeTransferCheckedIx(f.src, f.mint, f.dest, f.authority, 750, solana.TokenProgramID)
+	split := makeTransferCheckedIx(f.src, f.mint, f.splitDest, f.authority, 250, solana.TokenProgramID)
+	wire, err := f.tx(t, primary, split).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := txv1.Decode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payer, err := verifyExactPayer(tx, f.req())
+	if err != nil {
+		t.Fatalf("honest split: %v", err)
+	}
+	if !payer.Equals(f.authority) {
+		t.Errorf("payer = %s, want the funding authority %s", payer, f.authority)
+	}
 }
 
 func TestSplitLayoutMatchesEachLegOnce(t *testing.T) {

@@ -234,7 +234,6 @@ class X402Adapter:
         )
         version = verified.version
         accepted = verified.accepted
-        payload = verified.payload
         tx_base64 = verified.transaction
         cosigned_wire = verified.cosigned_wire
 
@@ -358,7 +357,7 @@ class X402Adapter:
             "success": True,
             "transaction": signature,
             "network": accepted_network if isinstance(accepted_network, str) and accepted_network else self._caip2(),
-            "payer": payload.get("transactionHash", ""),
+            "payer": verified.payer,
         }
         response_envelope = base64.b64encode(json.dumps(response_body, separators=(",", ":")).encode("utf-8")).decode(
             "ascii"
@@ -407,6 +406,10 @@ class VerifiedExactCredential:
     transaction: str
     #: The same transaction with the fee payer's signature spliced in.
     cosigned_wire: bytes
+    #: The authority the verified transfer names: the paying wallet or its
+    #: delegate, not the fee payer (the sponsor). Only a settlement that
+    #: succeeded proves that it signed.
+    payer: str
 
 
 async def verify_exact_credential(
@@ -475,7 +478,7 @@ async def verify_exact_credential(
             code="invalid_exact_svm_payload_missing_transaction",
         )
 
-    ExactVerifier.verify(
+    transfer = ExactVerifier.verify(
         tx_base64,
         cast("dict[str, Any]", offer),
         [str(fee_payer.pubkey)],
@@ -489,6 +492,7 @@ async def verify_exact_credential(
         payload=payload,
         transaction=tx_base64,
         cosigned_wire=cosigned_wire,
+        payer=str(transfer["authority"]),
     )
 
 

@@ -58,7 +58,7 @@ final class ConfirmationTest extends TestCase
     private function settle(Adapter $adapter): Payment
     {
         $method = new ReflectionMethod(Adapter::class, 'broadcastAndConfirm');
-        $payment = $method->invoke($adapter, 'header', [], [], 2, 'wire');
+        $payment = $method->invoke($adapter, 'header', [], 'payer', 2, 'wire');
         self::assertInstanceOf(Payment::class, $payment);
         return $payment;
     }

@@ -277,10 +277,12 @@ def _devnet_adapter(monkeypatch, signature="SIG-legacy"):
     return adapter, gate, op_kp
 
 
-def _legacy_envelope(adapter, gate, op_kp, *, network=SOLANA_DEVNET_NAME, version=X402_VERSION_V1, scheme=EXACT_SCHEME):
+def _legacy_envelope(
+    adapter, gate, op_kp, *, network=SOLANA_DEVNET_NAME, version=X402_VERSION_V1, scheme=EXACT_SCHEME, authority=None
+):
     offer = adapter.accepts_entry(gate, {"path": "/report"})
     amt = int(offer["amount"])
-    authority = Keypair()
+    authority = authority or Keypair()
     dest = derive_ata(offer["payTo"], MINT_DEVNET, TP_DEVNET)
     src = derive_ata(str(authority.pubkey()), MINT_DEVNET, TP_DEVNET)
     cl = Instruction(Pubkey.from_string(COMPUTE_BUDGET_PROGRAM), bytes([2]) + struct.pack("<I", 200_000), [])
@@ -335,6 +337,16 @@ async def test_server_accepts_legacy_x_payment_header(monkeypatch):
     resp = json.loads(base64.b64decode(payment.settlement_headers["x-payment-response"]))
     assert resp["network"] == SOLANA_DEVNET_CAIP2
     assert resp["transaction"] == payment.transaction
+
+
+@pytest.mark.asyncio
+async def test_legacy_settlement_response_names_the_paying_wallet(monkeypatch):
+    adapter, gate, op_kp = _devnet_adapter(monkeypatch, signature="SIG-legacy-payer")
+    wallet = Keypair()
+    header = _legacy_envelope(adapter, gate, op_kp, authority=wallet)
+    payment = await adapter.verify_and_settle(gate, _LegacyReq(header))
+    resp = json.loads(base64.b64decode(payment.settlement_headers["x-payment-response"]))
+    assert resp["payer"] == str(wallet.pubkey())
 
 
 @pytest.mark.asyncio
