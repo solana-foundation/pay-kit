@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	solana "github.com/gagliardetto/solana-go"
@@ -133,42 +134,39 @@ func TestUptoSettleActualFollowsTheTransactionNotTheAnswer(t *testing.T) {
 }
 
 // A send the end of the window cuts off would look like one that may have
-// reached a node, although every node answered that it did not take it.
+// reached a node, although this node refuses every send after 12 seconds.
 func TestUptoSubmitSettlementStartsNoLateSend(t *testing.T) {
-	shortenSettleWindow(t)
-	uptoSettleResendEvery = 30 * time.Millisecond
-
-	operatorKey := testutil.NewPrivateKey()
-	engine := newCoverageUptoEngine(t, &operatorKey)
-	fake := &lateSendRPC{settleRPC: settleRPC{
-		FakeRPC:  testutil.NewFakeRPC(),
-		sendErrs: []error{jsonrpc.NewHTTPError(429, errors.New("too many requests"))},
-	}}
-	engine.SetRPCForTests(fake)
-	landed, err := engine.submitSettlement(context.Background(), &solana.Transaction{Signatures: []solana.Signature{{1}}})
-	if landed || err == nil || !strings.Contains(err.Error(), "too many requests") {
-		t.Fatalf("landed = %v, error = %v, want the rate limit", landed, err)
-	}
-	if len(fake.left) < 2 {
-		t.Fatalf("sends = %d, want more than one", len(fake.left))
-	}
-	for i, left := range fake.left {
-		if left < uptoSettleResendEvery/2 {
-			t.Fatalf("send %d started %v before the end of the window", i+1, left)
+	synctest.Test(t, func(t *testing.T) {
+		operatorKey := testutil.NewPrivateKey()
+		engine := newCoverageUptoEngine(t, &operatorKey)
+		fake := &slowRPC{settleRPC: settleRPC{
+			FakeRPC:  testutil.NewFakeRPC(),
+			sendErrs: []error{jsonrpc.NewHTTPError(429, errors.New("too many requests"))},
+		}, delay: 12 * time.Second}
+		engine.SetRPCForTests(fake)
+		landed, err := engine.submitSettlement(t.Context(), &solana.Transaction{Signatures: []solana.Signature{{1}}})
+		if landed || err == nil || !strings.Contains(err.Error(), "too many requests") {
+			t.Fatalf("landed = %v, error = %v, want the rate limit", landed, err)
 		}
-	}
+		if len(fake.sent) < 2 {
+			t.Fatalf("sends = %d, want more than one", len(fake.sent))
+		}
+	})
 }
 
-// lateSendRPC records how much time each send had.
-type lateSendRPC struct {
+// slowRPC takes delay to answer a send, unless the caller gives up first.
+type slowRPC struct {
 	settleRPC
-	left []time.Duration
+	delay time.Duration
 }
 
-func (r *lateSendRPC) SendTransactionWithOpts(ctx context.Context, tx *solana.Transaction, opts rpc.TransactionOpts) (solana.Signature, error) {
-	deadline, _ := ctx.Deadline()
-	r.left = append(r.left, time.Until(deadline))
-	return r.settleRPC.SendTransactionWithOpts(ctx, tx, opts)
+func (r *slowRPC) SendTransactionWithOpts(ctx context.Context, tx *solana.Transaction, opts rpc.TransactionOpts) (solana.Signature, error) {
+	select {
+	case <-time.After(r.delay):
+		return r.settleRPC.SendTransactionWithOpts(ctx, tx, opts)
+	case <-ctx.Done():
+		return solana.Signature{}, ctx.Err()
+	}
 }
 
 // A caller that gives up while the outcome is open must not read that as a

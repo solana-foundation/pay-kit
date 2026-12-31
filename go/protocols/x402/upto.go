@@ -697,14 +697,15 @@ func (u *X402Upto) submitSettlement(ctx context.Context, tx *solana.Transaction)
 	ctx, cancel := context.WithTimeout(ctx, uptoSettleWindow)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
+	sendTimeout := 3 * uptoSettleResendEvery
 	maybeSent := false
 	var err error
 	for first := true; ; first = false {
 		// The end of the window would cut a late send off, and that reads
 		// like a send whose answer was lost.
-		if first || time.Until(deadline) >= uptoSettleResendEvery {
+		if first || time.Until(deadline) >= sendTimeout {
 			if err = ctx.Err(); err == nil {
-				err = u.sendSettlement(ctx, tx)
+				err = u.sendSettlement(ctx, tx, sendTimeout)
 				maybeSent = maybeSent || !solanatx.IsNotSent(err)
 			}
 		}
@@ -730,8 +731,8 @@ func (u *X402Upto) submitSettlement(ctx context.Context, tx *solana.Transaction)
 	}
 }
 
-func (u *X402Upto) sendSettlement(ctx context.Context, tx *solana.Transaction) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*uptoSettleResendEvery)
+func (u *X402Upto) sendSettlement(ctx context.Context, tx *solana.Transaction, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	_, err := solanatx.SendTransaction(ctx, u.rpc, tx)
 	return err
