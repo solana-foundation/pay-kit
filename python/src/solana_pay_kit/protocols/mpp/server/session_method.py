@@ -24,6 +24,7 @@ uses the same settlement path.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -37,8 +38,10 @@ from solana_pay_kit._paycore.errors import (
     ChallengeMismatchError,
     PaymentError,
     payment_required_response,
+    settlement_in_progress_response,
 )
 from solana_pay_kit._paycore.mints import resolve_stablecoin_mint
+from solana_pay_kit._paycore.rpc import PreflightRejectedError
 from solana_pay_kit._paycore.solana import MAX_SPLITS
 from solana_pay_kit._paycore.txv1 import parse_transaction_versions
 from solana_pay_kit.protocols.mpp._paymentchannels import PROGRAM_ID
@@ -64,11 +67,18 @@ from solana_pay_kit.protocols.mpp.server.session import SessionConfig, SessionOu
 from solana_pay_kit.protocols.mpp.server.session_lifecycle import SessionLifecycle
 from solana_pay_kit.protocols.mpp.server.session_onchain import (
     RpcClient,
+    is_channel_closed,
     new_open_tx_verifier,
     new_top_up_tx_verifier,
+    pending_settlement_outcome,
     settle_and_seal_channel,
 )
-from solana_pay_kit.protocols.mpp.server.session_store import ChannelState, ChannelStore, MemoryChannelStore
+from solana_pay_kit.protocols.mpp.server.session_store import (
+    ChannelState,
+    ChannelStore,
+    MemoryChannelStore,
+    PendingSettlement,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +89,14 @@ _SETTLE_RETRY_SECONDS = 60.0
 
 
 class SessionRpcClient(RpcClient, Protocol):
-    """RPC surface required by session challenge and open validation."""
+    """RPC surface required by session challenge and open validation.
+
+    A close also uses, where the client has them, ``last_valid_block_height``
+    of the latest blockhash, the ``search_transaction_history`` argument of
+    ``get_signature_statuses``, ``get_account_info_with_context`` and
+    ``get_signatures_for_address``, to find a settlement whose answer was lost.
+    :class:`~solana_pay_kit._paycore.rpc.SolanaRpc` has them all.
+    """
 
     async def get_slot(self, commitment: str = ...) -> int: ...
 
@@ -179,7 +196,8 @@ class SessionChallengeOptions:
 
 @dataclass
 class SessionGateResult:
-    """Outcome of :meth:`Session.handle`: verified credential or 402 challenge.
+    """Outcome of :meth:`Session.handle`: verified credential, 402 challenge,
+    or 409 while a close's settlement is still unresolved.
 
     Framework-agnostic so any host (FastAPI, ASGI, a test) can render it. On
     success ``ok`` is True, ``status`` is 200 and ``headers`` carries the
@@ -192,20 +210,22 @@ class SessionGateResult:
     missing or invalid credential ``ok`` is False, ``status`` is 402,
     ``outcome`` is None, ``headers`` carries the ``WWW-Authenticate``
     challenge, and ``body`` is the ``application/problem+json`` problem
-    document.
+    document. A 409 has the same shape with ``Retry-After`` instead of a
+    challenge: the client retries the same credential.
     """
 
-    # ok is True when a credential verified, False when answering 402.
+    # ok is True when a credential verified, False when answering 402 or 409.
     ok: bool
-    # status is 200 on success, 402 on a payment-required challenge.
+    # status is 200 on success, 402 on a payment-required challenge, 409 while
+    # a settlement is in progress.
     status: int
-    # headers are the receipt headers on success, else the 402 challenge headers.
+    # headers are the receipt headers on success, else the 402 challenge or 409 headers.
     headers: dict[str, str]
     # body is None for an applied request, the receipt for a replayed one,
-    # else the 402 problem document.
+    # else the 402 or 409 problem document.
     body: dict[str, Any] | None = None
     # outcome is whether a verified request applied its action or replayed
-    # one already applied; None when answering 402.
+    # one already applied; None when answering 402 or 409.
     outcome: SessionOutcome | None = None
 
     @property
@@ -288,6 +308,8 @@ class Session:
         # opens); None or no rpc leaves close a state-flip with no settlement.
         self._signer = signer
         self._lifecycle_reconciled = False
+        # Settlements under way: the loop itself keeps only weak references.
+        self._settlements: set[asyncio.Task[str | None]] = set()
 
     def core(self) -> SessionServer:
         """Return the underlying :class:`SessionServer` so hosts can reach the
@@ -435,7 +457,8 @@ class Session:
         serving (see :class:`SessionGateResult`). A
         :class:`~solana_pay_kit._paycore.errors.PaymentError` (or any other exception,
         mapped to ``invalid-payload``) falls through to a 402 carrying the
-        ``WWW-Authenticate`` challenge built from ``challenge_options``. Mirrors
+        ``WWW-Authenticate`` challenge built from ``challenge_options``, except
+        that ``settlement-in-progress`` is a 409 without a challenge. Mirrors
         the per-route gate a charge route gets for free from ``RequirePayment``.
         """
         error: PaymentError | None = None
@@ -456,11 +479,14 @@ class Session:
                 error = err
             except Exception as err:  # noqa: BLE001 (parse/framework errors map to 402)
                 error = PaymentError(str(err), code="invalid-payload")
-        problem = payment_required_response(
-            str(error) if error else "Payment required",
-            code=(error.code if error and error.code else "payment_invalid"),
-            challenge_header=format_www_authenticate(await self.challenge(challenge_options)),
-        )
+        if error is not None and error.code == "settlement-in-progress":
+            problem = settlement_in_progress_response(str(error))
+        else:
+            problem = payment_required_response(
+                str(error) if error else "Payment required",
+                code=(error.code if error and error.code else "payment_invalid"),
+                challenge_header=format_www_authenticate(await self.challenge(challenge_options)),
+            )
         return SessionGateResult(
             ok=False,
             status=problem["status_code"],
@@ -582,7 +608,13 @@ class Session:
             await self._core.process_close(payload)
         except ValueError as exc:
             raise PaymentError(str(exc), code="invalid-payload") from exc
-        settled = await self._settle_channel(channel_id)
+        try:
+            settled = await self._settle_channel(channel_id)
+        except BaseException:
+            # The payer may not come back for a retry: the watchdog does.
+            if self._lifecycle is not None:
+                self._lifecycle.touch(channel_id, _SETTLE_RETRY_SECONDS)
+            raise
         # The idle watchdog may only forget the channel once the settle
         # attempt is behind us: after a failed settle it is the sole actor
         # left that can re-drive the close.
@@ -604,11 +636,20 @@ class Session:
         """Settle and seal the channel on-chain, returning the settlement
         signature. A no-op (returns ``None``) when no signer or RPC is configured;
         returns the recorded signature when the channel is already sealed.
+        Also ``None`` when the channel was sealed because it was found closed
+        on-chain, but not the settlement that closed it.
         Mirrors the gated settle in the Go/TS servers.
         """
         if self._signer is None or self._rpc is None:
             return None
+        # A task of its own: a cancelled request must not stop a settlement
+        # between its broadcast and the record of it.
+        task = asyncio.create_task(self._claim_and_settle(channel_id, self._signer, self._rpc))
+        self._settlements.add(task)
+        task.add_done_callback(self._settlements.discard)
+        return await asyncio.shield(task)
 
+    async def _claim_and_settle(self, channel_id: str, signer: TransactionSigner, rpc: RpcClient) -> str | None:
         # Atomic settle-in-progress guard: claim the channel under the
         # per-channel store lock so a concurrent close retry or idle-watchdog
         # fire cannot both pass the seal check and broadcast duplicate
@@ -631,7 +672,6 @@ class Session:
             claimed = True
             return nxt
 
-        settled_signature: str | None = None
         try:
             await self._core.store().update_channel(channel_id, claim)
         except _AlreadySealed as exc:
@@ -642,17 +682,18 @@ class Session:
         if not claimed:
             return None
 
-        state = await self._core.store().get_channel(channel_id)
-        if state is None:
-            return None
-
         try:
-            signature = await settle_and_seal_channel(
-                state, merchant=self._signer, rpc=self._rpc, config=self._core.config
-            )
-        except Exception:
-            # Broadcast/confirm failed: release the settle-in-progress guard
-            # so a retry can claim again, re-raise for the caller.
+            state = await self._core.store().get_channel(channel_id)
+            if state is None:
+                return None
+            signature = await self._drive_settlement(state, signer, rpc)
+        except _AlreadySealed as exc:
+            # Another process that shares the store sealed it meanwhile.
+            return exc.signature
+        except BaseException:
+            # Broadcast/confirm failed or the loop is closing: release the
+            # settle-in-progress guard so a retry can claim again, re-raise for
+            # the caller. A settlement that may still land stays stored.
             def release(current: ChannelState | None) -> ChannelState:
                 if current is not None and current.settling and not current.sealed:
                     nxt = current.clone()
@@ -676,12 +717,99 @@ class Session:
             nxt = current.clone()
             nxt.sealed = True
             nxt.settled_signature = signature
+            nxt.pending_settlement = None
             nxt.settling = False
             return nxt
 
         await self._core.store().update_channel(channel_id, seal)
-        settled_signature = signature
-        return settled_signature
+        return signature
+
+    async def _drive_settlement(self, state: ChannelState, signer: TransactionSigner, rpc: RpcClient) -> str | None:
+        """Return the signature of the settlement that closed the channel,
+        sending one only when no stored settlement can still land. ``None``
+        when it is closed on-chain by a settlement that was not found."""
+        channel_id = state.channel_id
+        pending = state.pending_settlement
+        if pending is not None:
+            try:
+                outcome = await pending_settlement_outcome(rpc, pending)
+            except Exception as exc:
+                logger.warning("settlement %s could not be looked up", pending.signature, exc_info=True)
+                raise _settlement_in_progress(channel_id, pending) from exc
+            if outcome == "landed":
+                return pending.signature
+            if outcome == "unknown":
+                raise _settlement_in_progress(channel_id, pending)
+            await self._clear_settlement(channel_id, pending)
+            if await self._is_closed_on_chain(state, rpc):
+                return None
+
+        recorded: PendingSettlement | None = None
+
+        async def record(settlement: PendingSettlement) -> None:
+            nonlocal recorded
+
+            def mutator(current: ChannelState | None) -> ChannelState:
+                if current is None:
+                    raise ValueError(f"channel {channel_id} disappeared during settle")
+                # Another process that shares the store may have got here first.
+                if current.sealed:
+                    raise _AlreadySealed(current.settled_signature)
+                if current.pending_settlement is not None:
+                    raise _settlement_in_progress(channel_id, current.pending_settlement)
+                nxt = current.clone()
+                nxt.pending_settlement = settlement
+                return nxt
+
+            await self._core.store().update_channel(channel_id, mutator)
+            recorded = settlement
+
+        try:
+            return await settle_and_seal_channel(
+                state, merchant=signer, rpc=rpc, config=self._core.config, before_send=record
+            )
+        except PreflightRejectedError:
+            if recorded is not None:
+                await self._clear_settlement(channel_id, recorded)
+            # The program refuses a second settlement: an earlier one may have
+            # landed unseen, or the channel was closed without this server.
+            if await self._is_closed_on_chain(state, rpc):
+                return None
+            raise
+        except Exception as exc:
+            if recorded is None or getattr(exc, "code", None) == "transaction-failed":
+                raise
+            # It may still land: the next close looks it up.
+            logger.warning("settlement %s has no known outcome yet", recorded.signature, exc_info=True)
+            raise _settlement_in_progress(channel_id, recorded) from exc
+
+    async def _is_closed_on_chain(self, state: ChannelState, rpc: RpcClient) -> bool:
+        try:
+            closed = await is_channel_closed(rpc, state, self._core.config.channel_deployment().program_id)
+        except Exception:  # noqa: BLE001 (an unreadable channel is not known to be closed)
+            logger.warning("channel %s could not be read", state.channel_id, exc_info=True)
+            return False
+        if closed:
+            logger.warning(
+                "channel %s is closed on-chain, but its settlement (%s) was not found; "
+                "check that %d base units were paid out",
+                state.channel_id,
+                state.pending_settlement.signature if state.pending_settlement else "none recorded",
+                state.cumulative,
+            )
+        return closed
+
+    async def _clear_settlement(self, channel_id: str, settlement: PendingSettlement) -> None:
+        """Forget a settlement that cannot land, unless it was replaced."""
+
+        def mutator(current: ChannelState | None) -> ChannelState:
+            if current is None or current.sealed or current.pending_settlement != settlement:
+                return current  # type: ignore[return-value]
+            nxt = current.clone()
+            nxt.pending_settlement = None
+            return nxt
+
+        await self._core.store().update_channel(channel_id, mutator)
 
     async def _close_on_idle(self, channel_id: str) -> None:
         """Idle-close watchdog handler: close the channel and settle on-chain.
@@ -755,6 +883,13 @@ class Session:
                 continue
             elapsed = max(0, now_ms - state.last_activity_at) / 1000
             self._lifecycle.touch(state.channel_id, max(0.001, state.idle_timeout_seconds - elapsed))
+
+
+def _settlement_in_progress(channel_id: str, settlement: PendingSettlement) -> PaymentError:
+    return PaymentError(
+        f"settlement {settlement.signature} of channel {channel_id} is in progress",
+        code="settlement-in-progress",
+    )
 
 
 def new_session(options: SessionOptions) -> Session:

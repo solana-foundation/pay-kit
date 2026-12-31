@@ -37,6 +37,7 @@ from solana_pay_kit.protocols.mpp.server.session_store import (
     ListChannelsFilter,
     MemoryChannelStore,
     PendingDelivery,
+    PendingSettlement,
 )
 from solana_pay_kit.protocols.mpp.server.session_stream import (
     MeteredStream,
@@ -56,6 +57,7 @@ __all__ = [
     "MeteredStream",
     "Mpp",
     "PendingDelivery",
+    "PendingSettlement",
     "RouteResponse",
     "Session",
     "SessionChallengeOptions",

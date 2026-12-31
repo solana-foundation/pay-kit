@@ -207,6 +207,7 @@ async def test_get_latest_blockhash_returns_value_blockhash():
     rpc = _rpc(payload)
     resp = await rpc.get_latest_blockhash()
     assert resp.value.blockhash == "Bh11111111111111111111111111111111111111111"
+    assert resp.value.last_valid_block_height == 200
     # The envelope's current slot is surfaced as context.slot so challenge
     # issuance stamps recentSlot without a separate getSlot round-trip.
     assert resp.context is not None and resp.context.slot == 1
@@ -220,6 +221,14 @@ async def test_get_latest_blockhash_tolerates_missing_context_slot():
     }
     resp = await _rpc(payload).get_latest_blockhash()
     assert resp.context is not None and resp.context.slot is None
+    assert resp.value.last_valid_block_height is None
+
+
+@pytest.mark.asyncio
+async def test_get_signatures_for_address_returns_the_entries():
+    entries = [{"signature": "s1", "err": None}]
+    assert await _rpc({"result": entries, "id": 1}).get_signatures_for_address("addr") == entries
+    assert await _rpc({"result": None, "id": 1}).get_signatures_for_address("addr") == []
 
 
 @pytest.mark.asyncio

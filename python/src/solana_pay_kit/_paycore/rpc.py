@@ -84,10 +84,11 @@ class _BlockhashValue:
     """``.blockhash`` holder so ``get_latest_blockhash().value.blockhash``
     matches the ``solana-py`` / solders response shape the x402 client reads."""
 
-    __slots__ = ("blockhash",)
+    __slots__ = ("blockhash", "last_valid_block_height")
 
-    def __init__(self, blockhash: str) -> None:
+    def __init__(self, blockhash: str, last_valid_block_height: int | None = None) -> None:
         self.blockhash = blockhash
+        self.last_valid_block_height = last_valid_block_height
 
 
 class SolanaRpc:
@@ -148,7 +149,8 @@ class SolanaRpc:
 
     async def get_latest_blockhash(self, commitment: str = "confirmed") -> _RpcResponse:
         """Fetch the latest blockhash. Used by the x402 client when an offer
-        omits ``extra.recentBlockhash``. Returns ``resp.value.blockhash``, and
+        omits ``extra.recentBlockhash``. Returns ``resp.value.blockhash`` and
+        ``resp.value.last_valid_block_height`` (``None`` when omitted), and
         exposes the envelope's current slot as ``resp.context.slot`` (``None``
         when the endpoint omits it) so challenge issuance can stamp
         ``recentSlot`` without a separate ``getSlot`` round-trip."""
@@ -159,7 +161,10 @@ class SolanaRpc:
         slot = ((result or {}).get("context") or {}).get("slot") if isinstance(result, dict) else None
         if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
             slot = None
-        return _RpcResponse(_BlockhashValue(blockhash), context=_RpcContext(slot))
+        height = result["value"].get("lastValidBlockHeight")
+        if isinstance(height, bool) or not isinstance(height, int) or height < 0:
+            height = None
+        return _RpcResponse(_BlockhashValue(blockhash, height), context=_RpcContext(slot))
 
     async def is_blockhash_valid(self, blockhash: str, commitment: str = "confirmed") -> bool:
         """Whether ``blockhash`` is still a live blockhash on this RPC's
@@ -266,6 +271,14 @@ class SolanaRpc:
         if isinstance(data_field, str):
             return slot, (base64.b64decode(data_field), owner)
         return slot, None
+
+    async def get_signatures_for_address(
+        self, address: str, *, limit: int = 1_000, commitment: str = "finalized"
+    ) -> list[Any]:
+        """``getSignaturesForAddress``: the newest transactions that touched
+        ``address``, as far back as the node keeps history."""
+        result = await self._call("getSignaturesForAddress", [address, {"limit": limit, "commitment": commitment}])
+        return result if isinstance(result, list) else []
 
     async def simulate_transaction(self, raw_tx: bytes, commitment: str = "confirmed") -> dict[str, Any]:
         """``simulateTransaction`` of signed wire bytes; returns the ``value``

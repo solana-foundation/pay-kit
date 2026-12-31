@@ -33,8 +33,9 @@ from solana_pay_kit._paycore.channel_hooks import (
     decode_channel_hooks,
 )
 from solana_pay_kit._paycore.errors import PaymentError
-from solana_pay_kit._paycore.paymentchannels import distribution_hash
-from solana_pay_kit._paycore.solana import default_token_program_for_currency, resolve_mint
+from solana_pay_kit._paycore.paymentchannels import OPEN_SLOT_WINDOW, distribution_hash
+from solana_pay_kit._paycore.rpc import PreflightRejectedError
+from solana_pay_kit._paycore.solana import SYSTEM_PROGRAM, default_token_program_for_currency, resolve_mint
 from solana_pay_kit._paycore.transaction import (
     SignatureCheckError,
     build_partially_signed_v0_transaction,
@@ -64,6 +65,8 @@ from solana_pay_kit.protocols.mpp._paymentchannels import (
     find_channel_pda,
 )
 from solana_pay_kit.protocols.mpp.intents.session import OpenPayload, TopUpPayload
+from solana_pay_kit.protocols.mpp.server.session_store import PendingSettlement
+from solana_pay_kit.protocols.programs.paymentchannels.types.channel_status import ChannelStatus
 
 if TYPE_CHECKING:
     from solana_pay_kit.protocols.mpp.server.session import SessionConfig, SessionOpenContext, Split
@@ -1052,9 +1055,17 @@ async def settle_and_seal_channel(
     merchant: TransactionSigner,
     rpc: RpcClient,
     config: SessionConfig,
+    before_send: Callable[[PendingSettlement], Awaitable[None]] | None = None,
 ) -> str:
     """Build, sign, broadcast, and confirm the close settlement transaction;
     return the confirmed on-chain signature.
+
+    ``before_send`` receives the signed settlement before it is broadcast, so
+    the caller can store it: a settlement whose answer or confirmation is lost
+    may still land. Nothing is sent when it raises. A
+    :class:`PreflightRejectedError` means that the node did not forward the
+    settlement; after any other error of the send it may still land, so its
+    status is polled for a moment before that error is raised.
 
     Mirrors the Rust/Go close path: a settle_and_seal instruction (preceded
     by the Ed25519 precompile when a voucher was recorded) plus a distribute
@@ -1126,16 +1137,94 @@ async def settle_and_seal_channel(
     # mandatory on every distribution, including a zero refund.
     distribute = deployment.distribute_instruction(v1_distribute, channel)
 
-    blockhash = Hash.from_string((await rpc.get_latest_blockhash()).value.blockhash)
+    latest = (await rpc.get_latest_blockhash()).value
+    blockhash = Hash.from_string(latest.blockhash)
     wire = await build_partially_signed_v0_transaction([*settle, distribute], merchant_pubkey, blockhash, merchant)
-    sent = await rpc.send_raw_transaction(wire)
-    signature = str(sent.value)
+    signature = str(decode_any_transaction(wire).signatures[0])
+    if before_send is not None:
+        height = getattr(latest, "last_valid_block_height", None) or 0
+        await before_send(PendingSettlement(signature=signature, last_valid_block_height=height))
+    try:
+        await rpc.send_raw_transaction(wire)
+    except PreflightRejectedError:
+        raise
+    except Exception as send_error:
+        try:
+            await confirm_transaction_signature(rpc, signature, "settle", timeout_seconds=_FAILED_SEND_WAIT_SECONDS)
+        except PaymentError as exc:
+            if exc.code == "transaction-failed":
+                raise
+            raise send_error from None
+        return signature
     # Confirm before returning, mirroring cosign_and_broadcast_open: a dropped
     # settle tx (blockhash expiry, congestion, duplicate-settle race) must raise
     # here so the caller does NOT mark the channel sealed with an unconfirmed
     # signature, which would defeat the re-drivable-close guard.
     await confirm_transaction_signature(rpc, signature, "settle")
     return signature
+
+
+#: How long a settlement whose send reported an error is looked for.
+_FAILED_SEND_WAIT_SECONDS = 5.0
+#: Blocks a blockhash stays valid for after the one it was fetched at (agave
+#: ``MAX_PROCESSING_AGE``).
+_BLOCKHASH_VALIDITY_BLOCKS = 150
+
+
+async def pending_settlement_outcome(rpc: Any, pending: PendingSettlement) -> Literal["landed", "failed", "unknown"]:
+    """What became of a stored settlement. ``failed`` means that it failed
+    on-chain or can no longer land. Raises when its status cannot be read.
+
+    The block height is read before the status, so a status that is missing
+    after expiry stays missing.
+    """
+    try:
+        last_valid = getattr((await rpc.get_latest_blockhash()).value, "last_valid_block_height", None)
+    except Exception:  # noqa: BLE001 (without a height only the status counts)
+        last_valid = None
+    try:
+        statuses = await rpc.get_signature_statuses([pending.signature], search_transaction_history=True)
+    except Exception:  # noqa: BLE001 (the second lookup reports a node that is down)
+        # A client with the methods of RpcClient only, or a node that keeps no
+        # transaction history and refuses to search it. A landed settlement it
+        # no longer knows is caught by the read of the channel before a new send.
+        statuses = await rpc.get_signature_statuses([pending.signature])
+    status = statuses[0] if statuses else None
+    if status is not None:
+        # As in confirm_transaction_signature, no level means that it landed.
+        if status.get("confirmationStatus") == "processed":
+            return "unknown"
+        return "landed" if status.get("err") is None else "failed"
+    if pending.last_valid_block_height == 0:
+        # No height to wait for. The program settles a channel only once, so
+        # sending again cannot pay twice.
+        return "failed"
+    expired = last_valid is not None and last_valid - _BLOCKHASH_VALIDITY_BLOCKS > pending.last_valid_block_height
+    return "failed" if expired else "unknown"
+
+
+async def is_channel_closed(rpc: Any, state: ChannelState, program_id: Pubkey) -> bool:
+    """Whether nothing is left to settle on-chain: the channel is
+    ``DISTRIBUTED``, or its account is gone. Raises when it cannot be read.
+
+    The program deletes the account only after the open window, so a missing
+    account counts only from a node past that window; before it, the node may
+    not have seen the open yet. The node must also know a transaction of the
+    channel: a node of another cluster misses the account too.
+    """
+    from solana_pay_kit._paycore.paymentchannels import decode_channel_account
+
+    slot, account = await rpc.get_account_info_with_context(state.channel_id, commitment="finalized")
+    # SOL sent to a deleted channel leaves an account of the System Program.
+    if account is None or account[1] == SYSTEM_PROGRAM:
+        if state.open_slot == 0 or slot is None or slot <= state.open_slot + OPEN_SLOT_WINDOW:
+            return False
+        history = await rpc.get_signatures_for_address(state.channel_id)
+        return any(entry.get("err") is None for entry in history)
+    data, owner = account
+    if owner != str(program_id):
+        return False
+    return decode_channel_account(data[:CHANNEL_V1_ACCOUNT_SIZE]).status == ChannelStatus.DISTRIBUTED
 
 
 async def cosign_and_broadcast_open(payload: OpenPayload, *, fee_payer: TransactionSigner, rpc: RpcClient) -> str:
