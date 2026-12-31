@@ -267,7 +267,7 @@ final class Adapter
             throw new InvalidProofException('pay_kit: payment required');
         }
 
-        ['envelope' => $envelope, 'payload' => $payload, 'transaction' => $txBase64, 'version' => $version]
+        ['envelope' => $envelope, 'transaction' => $txBase64, 'version' => $version, 'payer' => $payer]
             = $this->verifyPaymentHeader($gate, $header, $request->getUri()->getPath());
 
         // Cosign as facilitator.
@@ -293,7 +293,7 @@ final class Adapter
         }
         $cosignedWire = $tx->serialize(verifySignatures: false);
 
-        return $this->broadcastAndConfirm($header, $envelope, $payload, $version, $cosignedWire);
+        return $this->broadcastAndConfirm($header, $envelope, $payer, $version, $cosignedWire);
     }
 
     /**
@@ -307,7 +307,10 @@ final class Adapter
      * `$resource` is the path bound into `extra.memo`; pass null for a route
      * without a resource memo.
      *
-     * @return array{envelope: array<string,mixed>, payload: array<string,mixed>, transaction: string, version: mixed}
+     * `payer` is the authority of the verified transfer: the paying wallet
+     * or its delegate, not the facilitator that covers the fee.
+     *
+     * @return array{envelope: array<string,mixed>, payload: array<string,mixed>, transaction: string, version: mixed, payer: string}
      */
     public function verifyPaymentHeader(Gate $gate, string $header, ?string $resource): array
     {
@@ -371,16 +374,21 @@ final class Adapter
         }
 
         // Verify structural shape (11 rules).
-        Verifier::verify($txBase64, $offer, [$signer->pubkey()]);
+        $transfer = Verifier::verify($txBase64, $offer, [$signer->pubkey()]);
 
-        return ['envelope' => $envelope, 'payload' => $payload, 'transaction' => $txBase64, 'version' => $version];
+        return [
+            'envelope'    => $envelope,
+            'payload'     => $payload,
+            'transaction' => $txBase64,
+            'version'     => $version,
+            'payer'       => $transfer['authority'],
+        ];
     }
 
     /**
      * @param array<string,mixed> $envelope
-     * @param array<string,mixed> $payload
      */
-    private function broadcastAndConfirm(string $header, array $envelope, array $payload, mixed $version, string $cosignedWire): Payment
+    private function broadcastAndConfirm(string $header, array $envelope, string $payer, mixed $version, string $cosignedWire): Payment
     {
         // Broadcast via the raw-wire path so PHP doesn't have to
         // reconstruct a SignedTransaction wrapper just to send.
@@ -444,7 +452,7 @@ final class Adapter
             'success'     => true,
             'transaction' => $sig,
             'network'     => $this->settlementNetwork($envelope),
-            'payer'       => $payload['transactionHash'] ?? '',
+            'payer'       => $payer,
         ], JSON_THROW_ON_ERROR));
 
         // v1 credentials get the legacy X-PAYMENT-RESPONSE receipt header; v2

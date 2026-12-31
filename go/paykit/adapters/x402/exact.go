@@ -195,7 +195,7 @@ func (a *Adapter) VerifyAndSettle(req *paykit.AdapterRequest) (*paykit.Payment, 
 		Success:     true,
 		Transaction: signature.String(),
 		Network:     a.cfg.Network.CAIP2(),
-		Payer:       tx.Message.AccountKeys[0].String(),
+		Payer:       verified.Payer.String(),
 	}
 	respRaw, _ := json.Marshal(respEnvelope)
 	headers := map[string]string{

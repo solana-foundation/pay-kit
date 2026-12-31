@@ -154,10 +154,10 @@ def _adapter(store=None, fail: bool | Exception = False, confirm_error=None, mon
     return adapter, gate, op_kp
 
 
-def _build_envelope(adapter, gate, op_kp, *, amount_override=None, memo_override=None):
+def _build_envelope(adapter, gate, op_kp, *, amount_override=None, memo_override=None, authority=None):
     offer = adapter.accepts_entry(gate, {"path": "/report"})
     amt = amount_override if amount_override is not None else int(offer["amount"])
-    authority = Keypair()
+    authority = authority or Keypair()
     dest = derive_ata(offer["payTo"], MINT, TP)
     src = derive_ata(str(authority.pubkey()), MINT, TP)
     cl = Instruction(Pubkey.from_string(COMPUTE_BUDGET_PROGRAM), bytes([2]) + struct.pack("<I", 200_000), [])
@@ -215,6 +215,31 @@ async def test_verify_and_settle_happy_path(monkeypatch):
     assert payment.transaction == signature
     assert payment.settlement_headers["x-payment-settlement-signature"] == signature
     assert "payment-response" in payment.settlement_headers
+
+
+@pytest.mark.asyncio
+async def test_settlement_response_names_the_paying_wallet(monkeypatch):
+    # payer is the "Address of the payer's wallet" (x402 v2 §5.3.2): the
+    # authority of the verified transfer, not the fee payer and not the
+    # client's own ``transactionHash``, which the fixture sets to "h".
+    adapter, gate, op_kp = _adapter(monkeypatch=monkeypatch)
+    wallet = Keypair()
+    header = _build_envelope(adapter, gate, op_kp, authority=wallet)
+    payment = await adapter.verify_and_settle(gate, _Req(header))
+    response = json.loads(base64.b64decode(payment.settlement_headers["payment-response"]))
+    assert response["payer"] == str(wallet.pubkey())
+    assert response["payer"] != str(op_kp.pubkey())
+
+
+@pytest.mark.asyncio
+async def test_settlement_response_names_the_settlement(monkeypatch):
+    adapter, gate, op_kp = _adapter(monkeypatch=monkeypatch)
+    offer = adapter.accepts_entry(gate, {"path": "/report"})
+    payment = await adapter.verify_and_settle(gate, _Req(_build_envelope(adapter, gate, op_kp)))
+    response = json.loads(base64.b64decode(payment.settlement_headers["payment-response"]))
+    assert response["success"] is True
+    assert response["transaction"] == payment.transaction
+    assert response["network"] == offer["network"]
 
 
 @pytest.mark.asyncio

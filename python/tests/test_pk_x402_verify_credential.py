@@ -85,6 +85,16 @@ async def test_accepts_and_cosigns_a_real_credential(route):
     assert bytes(tx.signatures[0]) != bytes(64)
 
 
+async def test_names_the_funding_authority_of_a_split_payment_as_payer(route):
+    fee_payer, offer = route
+    split = {"payTo": str(Keypair().pubkey()), "amount": "250"}
+    offer = _offer(str(fee_payer.pubkey), offer["payTo"], splits=[split])
+    wallet = MemorySigner(Keypair())
+    header = await build_payment_header(wallet, _Rpc(), offer)
+    verified = await verify_exact_credential(header, offer, fee_payer, require_payment_identifier=False, max_splits=1)
+    assert verified.payer == str(wallet.pubkey)
+
+
 async def test_accepts_a_legacy_v1_credential(route):
     fee_payer, offer = route
     header = await build_payment_header_legacy(MemorySigner(Keypair()), _Rpc(), offer)

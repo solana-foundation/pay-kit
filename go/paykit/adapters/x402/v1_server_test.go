@@ -180,3 +180,63 @@ func cfgLocal() paykit.Config {
 		RecentSlotProvider:      func() (uint64, error) { return 55_555, nil },
 	}
 }
+
+// TestSettlementResponseNamesThePayingWallet pins payer to the transfer
+// authority on both envelope versions. Account zero is the fee payer, which
+// is the server's own key and never the wallet that paid ("Address of the
+// payer's wallet", x402 v2 §5.3.2).
+func TestSettlementResponseNamesThePayingWallet(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		header  string
+		request func(gate *paykit.Gate, v2Sig string) *paykit.AdapterRequest
+	}{
+		{"v2", proto.PaymentResponseHeader, func(gate *paykit.Gate, v2Sig string) *paykit.AdapterRequest {
+			return &paykit.AdapterRequest{Gate: gate, PaymentSig: v2Sig}
+		}},
+		{"v1", proto.PaymentResponseHeaderLegacy, func(gate *paykit.Gate, v2Sig string) *paykit.AdapterRequest {
+			return &paykit.AdapterRequest{Gate: gate, PaymentSigLegacy: v1Credential(t, v2Sig, legacyNetworkDevnet)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeRPC{sig: solana.MustSignatureFromBase58(sampleSig), confirm: rpc.ConfirmationStatusConfirmed}
+			a, gate, tx, authority := settleFixtureParts(t, fake)
+			pmt, err := a.VerifyAndSettle(tc.request(gate, credentialFor(t, a, gate, tx)))
+			if err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			resp := decodeSettlementResponse(t, pmt.SettlementHeaders[tc.header])
+			if want := authority.PublicKey().String(); resp.Payer != want {
+				t.Errorf("payer = %s, want the transfer authority %s (fee payer is %s)", resp.Payer, want, tx.Message.AccountKeys[0])
+			}
+		})
+	}
+}
+
+// TestSettlementResponseNamesTheSettlement covers the other fields of the
+// same response.
+func TestSettlementResponseNamesTheSettlement(t *testing.T) {
+	fake := &fakeRPC{sig: solana.MustSignatureFromBase58(sampleSig), confirm: rpc.ConfirmationStatusConfirmed}
+	a, gate, v2Sig := settleFixture(t, fake)
+	pmt, err := a.VerifyAndSettle(&paykit.AdapterRequest{Gate: gate, PaymentSig: v2Sig})
+	if err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	resp := decodeSettlementResponse(t, pmt.SettlementHeaders[proto.PaymentResponseHeader])
+	if !resp.Success || resp.Transaction != sampleSig || resp.Network != a.cfg.Network.CAIP2() {
+		t.Errorf("settlement response: %+v", resp)
+	}
+}
+
+func decodeSettlementResponse(t *testing.T, header string) proto.SettlementResponse {
+	t.Helper()
+	body, err := base64.StdEncoding.DecodeString(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp proto.SettlementResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}

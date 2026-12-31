@@ -119,6 +119,10 @@ type VerifiedPayment struct {
 	Transaction *txv1.Transaction
 	// RawTransaction is the decoded wire transaction, ready to cosign.
 	RawTransaction []byte
+	// Payer is the authority the verified transfer names: the paying wallet
+	// or its delegate, not the fee payer in account zero. Only a settlement
+	// that succeeded proves that it signed.
+	Payer solana.PublicKey
 }
 
 // VerifyPaymentHeader decodes a base64 PAYMENT-SIGNATURE (v2) or X-PAYMENT
@@ -177,7 +181,8 @@ func VerifyPaymentHeader(header string, route ExactRoute) (*VerifiedPayment, err
 	if err != nil {
 		return nil, err
 	}
-	if err := VerifyExactVersionedTransaction(tx, route.Requirements); err != nil {
+	payer, err := verifyExactPayer(tx, route.Requirements)
+	if err != nil {
 		return nil, err
 	}
 	// The client's signatures must verify over this message before the
@@ -187,7 +192,7 @@ func VerifyPaymentHeader(header string, route ExactRoute) (*VerifiedPayment, err
 	if err := tx.VerifyClientSignatures(&feePayer); err != nil {
 		return nil, VerifyFail(ReasonInvalidPayload, fmt.Sprintf("invalid payload: %v", err))
 	}
-	return &VerifiedPayment{Credential: credential, Transaction: tx, RawTransaction: rawTx}, nil
+	return &VerifiedPayment{Credential: credential, Transaction: tx, RawTransaction: rawTx, Payer: payer}, nil
 }
 
 // verifyAccepted binds a v2 credential's echoed requirements to the route

@@ -145,50 +145,58 @@ func VerifyExactTransaction(tx *solana.Transaction, req TransferRequirements) er
 // It returns a *VerifyError carrying a canonical reason code on the first
 // rule it fails.
 func VerifyExactVersionedTransaction(tx *txv1.Transaction, req TransferRequirements) error {
+	_, err := verifyExactPayer(tx, req)
+	return err
+}
+
+// verifyExactPayer runs the checks of VerifyExactVersionedTransaction and
+// returns the authority of the verified transfer: the wallet that pays,
+// which is never the fee payer (the sponsor).
+func verifyExactPayer(tx *txv1.Transaction, req TransferRequirements) (solana.PublicKey, error) {
 	headerBudget := tx.Message.Format == txv1.FormatV1
 	if headerBudget {
 		if err := verifyV1Config(&tx.Message); err != nil {
-			return err
+			return solana.PublicKey{}, err
 		}
 	}
 	view := tx.SolanaView()
 	keys := view.Message.AccountKeys
 	protocol, err := withoutLighthouseGuards(view.Message.Instructions, keys, req.FeePayer)
 	if err != nil {
-		return err
+		return solana.PublicKey{}, err
 	}
 	prefix := 2
 	if headerBudget {
 		prefix = 0
 	}
 	if len(protocol) < prefix+1 {
-		return VerifyFail(reasonInstructionsLength, fmt.Sprintf("%d protocol instructions, at least %d", len(protocol), prefix+1))
+		return solana.PublicKey{}, VerifyFail(reasonInstructionsLength, fmt.Sprintf("%d protocol instructions, at least %d", len(protocol), prefix+1))
 	}
 	if !headerBudget {
 		if err := verifyComputeLimit(protocol[0], keys); err != nil {
-			return err
+			return solana.PublicKey{}, err
 		}
 		if err := verifyComputePrice(protocol[1], keys); err != nil {
-			return err
+			return solana.PublicKey{}, err
 		}
 	}
 	optionalStart, err := verifyPaymentInstructions(view.Message.Instructions, protocol, prefix, keys, req)
 	if err != nil {
-		return err
+		return solana.PublicKey{}, err
 	}
 	if req.ExpectedMemo != "" {
 		if err := verifyExpectedMemo(protocol[optionalStart:], keys, req.ExpectedMemo); err != nil {
-			return err
+			return solana.PublicKey{}, err
 		}
 	}
 	// The sponsor pays whatever priority fee the client's limit and price
 	// add up to: bound the product, not each factor (RULINGS S6).
 	fee, err := txv1.PriorityFeeOf(&tx.Message)
 	if err != nil {
-		return VerifyFail(reasonTransaction, err.Error())
+		return solana.PublicKey{}, VerifyFail(reasonTransaction, err.Error())
 	}
 	if fee > txv1.MaxSponsoredPriorityFeeLamports {
-		return VerifyFail(reasonComputePriceTooHigh, fmt.Sprintf("priority fee %d lamports exceeds the sponsored maximum %d",
+		return solana.PublicKey{}, VerifyFail(reasonComputePriceTooHigh, fmt.Sprintf("priority fee %d lamports exceeds the sponsored maximum %d",
 			fee, txv1.MaxSponsoredPriorityFeeLamports))
 	}
 	return verifyRequiredSigners(&view.Message)
@@ -325,14 +333,15 @@ func verifyExpectedMemo(optional []solana.CompiledInstruction, keys solana.Publi
 
 // verifyRequiredSigners allows only the fee payer and the authority of the
 // first transferChecked to sign: every extra required signature is a base
-// fee the sponsor pays (scheme_exact_svm.md §2.1.4).
-func verifyRequiredSigners(message *solana.Message) error {
+// fee the sponsor pays (scheme_exact_svm.md §2.1.4). It returns that
+// authority.
+func verifyRequiredSigners(message *solana.Message) (solana.PublicKey, error) {
 	keys := message.AccountKeys
 	var authority *solana.PublicKey
 	for _, ix := range message.Instructions {
 		program, err := programIDForIx(ix, keys)
 		if err != nil {
-			return err
+			return solana.PublicKey{}, err
 		}
 		isToken := program.String() == paycore.TokenProgram || program.String() == paycore.Token2022Program
 		if !isToken || len(ix.Data) == 0 || ix.Data[0] != 12 || len(ix.Accounts) < 4 {
@@ -340,24 +349,24 @@ func verifyRequiredSigners(message *solana.Message) error {
 		}
 		key, err := keyForIndex(ix.Accounts[3], keys)
 		if err != nil {
-			return err
+			return solana.PublicKey{}, err
 		}
 		authority = &key
 		break
 	}
 	if authority == nil {
-		return fail(reasonNoTransfer)
+		return solana.PublicKey{}, fail(reasonNoTransfer)
 	}
 	required := int(message.Header.NumRequiredSignatures)
 	if len(keys) == 0 || required > len(keys) {
-		return fail(reasonTransaction)
+		return solana.PublicKey{}, fail(reasonTransaction)
 	}
 	for _, signer := range keys[:required] {
 		if !signer.Equals(keys[0]) && !signer.Equals(*authority) {
-			return VerifyFail(reasonUnexpectedSigner, fmt.Sprintf("unexpected signer %s", signer))
+			return solana.PublicKey{}, VerifyFail(reasonUnexpectedSigner, fmt.Sprintf("unexpected signer %s", signer))
 		}
 	}
-	return nil
+	return *authority, nil
 }
 
 // verifyFeePayerIsolation enforces §2.1.1: the fee payer must not be invoked
