@@ -63,11 +63,19 @@ class ProtocolIncompatibleError(ConfigurationError):
 
 
 class InvalidProofError(PayKitError):
-    """A submitted payment proof is structurally valid but failed verification."""
+    """A submitted payment proof is structurally valid but failed verification.
+
+    :meth:`PayCore.process` adds the challenge for a new payment:
+    ``challenge_headers`` go on the 402 and ``challenge_body`` holds the
+    ``resource`` and ``accepts`` members of its body. Both stay empty where no
+    new payment may be asked for (:class:`SettlementInProgressError`).
+    """
 
     def __init__(self, message: str, code: str = "payment_invalid") -> None:
         super().__init__(message)
         self.code = code
+        self.challenge_headers: dict[str, str] = {}
+        self.challenge_body: dict[str, object] = {}
 
     @property
     def http_status(self) -> int:

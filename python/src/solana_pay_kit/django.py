@@ -270,7 +270,8 @@ def _error_response(exc: PayKitError) -> JsonResponse:
     A :class:`~solana_pay_kit.errors.PaymentRequiredError` carries the rendered 402
     challenge (``challenge_headers`` + ``body``) from
     :meth:`PayCore.build_402`; everything else falls back to a minimal error
-    body keyed on the exception's canonical code (if any).
+    body keyed on the exception's canonical code (if any). A refused proof adds
+    the challenge for a new payment to it.
     """
     from django.http import JsonResponse  # pyright: ignore[reportMissingTypeStubs]  # django ships no type stubs
 
@@ -281,9 +282,11 @@ def _error_response(exc: PayKitError) -> JsonResponse:
         if isinstance(raw_body, dict)
         else {"error": getattr(exc, "code", "payment_error"), "message": str(exc)}
     )
+    if isinstance(exc, InvalidProofError):
+        body = {**body, **exc.challenge_body}
 
     response = JsonResponse(body, status=status)
-    if isinstance(exc, PaymentRequiredError):
+    if isinstance(exc, (PaymentRequiredError, InvalidProofError)):
         challenge_headers = cast("dict[str, str]", getattr(exc, "challenge_headers", {}))
         for key, value in challenge_headers.items():
             response[key] = value

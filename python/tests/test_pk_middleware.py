@@ -9,6 +9,7 @@ attribute / mapping / ``.state`` request shapes.
 
 from __future__ import annotations
 
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,6 +41,7 @@ from solana_pay_kit.errors import (
     InvalidProofError,
     PaymentRequiredError,
     ProtocolNotSupportedError,
+    SettlementInProgressError,
 )
 from solana_pay_kit.pricing import coerce
 
@@ -316,6 +318,54 @@ async def test_process_no_proof_raises_payment_required_with_challenge():
         await core.process(g, None, _Req())
     assert hasattr(exc.value, "challenge_headers")
     assert hasattr(exc.value, "body")
+
+
+@pytest.mark.asyncio
+async def test_process_refused_proof_keeps_its_code_and_carries_a_fresh_challenge():
+    cfg = _cfg()
+    core = PayCore(cfg)
+    g = _gate(cfg, accept=(Protocol.X402, Protocol.MPP))
+    with pytest.raises(InvalidProofError) as exc:
+        await core.process(g, None, _Req({"payment-signature": "not base64!"}))
+    assert exc.value.code == "invalid_exact_svm_payload_signature_base64"
+    # The offer of the route, over every protocol it accepts.
+    assert {"payment-required", "www-authenticate"} <= set(exc.value.challenge_headers)
+    assert exc.value.challenge_body["resource"] == "/report"
+    accepts = cast("list[dict[str, object]]", exc.value.challenge_body["accepts"])
+    assert [entry["protocol"] for entry in accepts] == ["x402", "mpp"]
+
+
+@pytest.mark.asyncio
+async def test_process_used_payment_keeps_its_code_beside_the_challenge(monkeypatch):
+    # The code tells the client that this payment was made before.
+    cfg = _cfg()
+    core = PayCore(cfg)
+
+    async def used(gate, request):
+        raise InvalidProofError("used", code="signature_consumed")
+
+    monkeypatch.setattr(core._x402, "verify_and_settle", used)
+    with pytest.raises(InvalidProofError) as exc:
+        await core.process(_gate(cfg), None, _Req({"payment-signature": "proof"}))
+    assert exc.value.code == "signature_consumed"
+    assert "payment-required" in exc.value.challenge_headers
+
+
+@pytest.mark.asyncio
+async def test_process_unresolved_settlement_carries_no_challenge(monkeypatch):
+    # A client handed a new challenge could pay twice.
+    cfg = _cfg()
+    core = PayCore(cfg)
+    g = _gate(cfg, accept=(Protocol.X402, Protocol.MPP))
+
+    async def pending(gate, request):
+        raise SettlementInProgressError("in progress")
+
+    monkeypatch.setattr(core._x402, "verify_and_settle", pending)
+    with pytest.raises(SettlementInProgressError) as exc:
+        await core.process(g, None, _Req({"payment-signature": "proof"}))
+    assert not getattr(exc.value, "challenge_headers", None)
+    assert not getattr(exc.value, "challenge_body", None)
 
 
 @pytest.mark.asyncio

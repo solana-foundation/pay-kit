@@ -637,6 +637,7 @@ def _http_exception(exc: PayKitError) -> HTTPException:
     A 402 carries the challenge headers and JSON body the core stashed on the
     :class:`~solana_pay_kit.errors.PaymentRequiredError`; other errors render a compact
     ``{"error": ...}`` detail keyed by the error's canonical code when present.
+    A refused proof adds the challenge for a new payment to it.
     """
     status = getattr(exc, "http_status", 500)
     headers = getattr(exc, "challenge_headers", None)
@@ -648,6 +649,8 @@ def _http_exception(exc: PayKitError) -> HTTPException:
     else:
         code = getattr(exc, "code", None)
         detail = {"error": code or "payment_error", "message": str(exc)}
+        if isinstance(exc, InvalidProofError):
+            detail.update(exc.challenge_body)
 
     rendered: dict[str, str] = dict(cast("dict[str, str]", headers)) if isinstance(headers, dict) else {}
     rendered.update(exc.response_headers)

@@ -55,7 +55,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(402, exc.body, extra_headers=exc.challenge_headers)
             return
         except InvalidProofError as exc:
-            self._json(402, {"error": exc.code or "payment_invalid", "detail": str(exc)})
+            self._json(
+                exc.http_status,
+                {"error": exc.code or "payment_invalid", "detail": str(exc), **exc.challenge_body},
+                extra_headers={**exc.challenge_headers, **exc.response_headers},
+            )
             return
         self._json(
             200,
@@ -66,8 +70,7 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, body: object, extra_headers: dict[str, str] | None = None) -> None:
         payload = json.dumps(body).encode("utf-8")
         self.send_response(status)
-        self.send_header("content-type", "application/json")
-        for name, value in (extra_headers or {}).items():
+        for name, value in {"content-type": "application/json", **(extra_headers or {})}.items():
             self.send_header(name, value)
         self.send_header("content-length", str(len(payload)))
         self.end_headers()

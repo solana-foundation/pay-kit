@@ -228,13 +228,21 @@ def _abort_payment_required(exc: PaymentRequiredError) -> NoReturn:
 
 
 def _abort_pay_kit_error(exc: PayKitError) -> NoReturn:
-    """Render a non-402-challenge PayKitError at its declared http_status."""
+    """Render a PayKitError other than a missing payment at its http_status.
+
+    A refused proof carries the challenge for a new payment.
+    """
     status = getattr(exc, "http_status", 402)
     code = getattr(exc, "code", None)
     body: dict[str, Any] = {"error": str(exc)}
     if isinstance(code, str):
         body["code"] = code
+    if isinstance(exc, InvalidProofError):
+        body.update(exc.challenge_body)
     response = make_response(flask.jsonify(body), status)
+    if isinstance(exc, InvalidProofError):
+        for header, value in exc.challenge_headers.items():
+            response.headers[header] = value
     for header, value in exc.response_headers.items():
         response.headers[header] = value
     abort(response)
