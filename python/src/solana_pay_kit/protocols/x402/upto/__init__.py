@@ -23,8 +23,10 @@ Mirrors the Rust spine (``server/upto.rs``) and the Go reference
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import os
 import threading
 import time
@@ -41,6 +43,7 @@ from spl.token.instructions import (  # type: ignore[import-untyped]
 
 from solana_pay_kit._paycore import txv1
 from solana_pay_kit._paycore.currency import parse_units
+from solana_pay_kit._paycore.errors import PaymentError
 from solana_pay_kit._paycore.mints import resolve, token_program_for
 from solana_pay_kit._paycore.paymentchannels import (
     PAYMENT_CHANNELS_PROGRAM_ID,
@@ -53,7 +56,7 @@ from solana_pay_kit._paycore.paymentchannels import (
     treasury_owner,
     voucher_message_bytes,
 )
-from solana_pay_kit._paycore.rpc import SolanaRpc
+from solana_pay_kit._paycore.rpc import SolanaRpc, is_not_sent, is_refused, proves_settlement_failed
 from solana_pay_kit._paycore.transaction import build_partially_signed_v0_transaction
 from solana_pay_kit.errors import ConfigurationError, InvalidProofError
 from solana_pay_kit.protocols.programs.paymentchannels.accounts.channel import Channel
@@ -70,7 +73,9 @@ from solana_pay_kit.protocols.x402.upto.open import (
 )
 from solana_pay_kit.protocols.x402.upto.types import (
     DEFAULT_UPTO_WITHDRAW_DELAY_SECONDS,
+    UPTO_ERROR_SETTLEMENT_PENDING,
     UptoRequirements,
+    UptoSettlementPendingError,
     UptoSettlementResponse,
 )
 from solana_pay_kit.protocols.x402.upto.verify import (
@@ -87,6 +92,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PreparedUptoOpen",
     "UptoRoute",
+    "UptoSettlementPendingError",
     "VerifiedUptoOpen",
     "X402Upto",
     "cosign_upto_open",
@@ -100,6 +106,18 @@ __all__ = [
 _RESPONSE_HEADER = "payment-response"
 _SETTLEMENT_HEADER = "x-payment-settlement-signature"
 _CHALLENGE_HEADER = "payment-required"
+
+_log = logging.getLogger(__name__)
+
+# How long a settlement is followed before its outcome counts as unknown. Sync
+# workers are commonly killed after 30 seconds, and a killed worker releases
+# nothing.
+_SETTLE_WINDOW_SECONDS = 20.0
+_SETTLE_RESEND_SECONDS = 5.0
+#: One request may not use up the window: a node that takes a send and never
+#: answers still leaves time to read its status.
+_SETTLE_REQUEST_SECONDS = 4.0
+_SETTLE_POLL_SECONDS = 0.25
 
 # ChannelStatus::Open discriminant (generated types.channelStatus.Open = 0).
 _CHANNEL_STATUS_OPEN = 0
@@ -276,7 +294,10 @@ class X402Upto:
     def settlement_headers(self, settlement: UptoSettlementResponse) -> dict[str, str]:
         """Build the ``PAYMENT-RESPONSE`` settlement receipt headers."""
         body = base64.b64encode(json.dumps(settlement, separators=(",", ":")).encode("utf-8")).decode("ascii")
-        return {_RESPONSE_HEADER: body, _SETTLEMENT_HEADER: settlement.get("transaction", "")}
+        headers = {_RESPONSE_HEADER: body}
+        if settlement["success"]:
+            headers[_SETTLEMENT_HEADER] = settlement["transaction"]
+        return headers
 
     async def verify_open(self, gate: Gate, request: Any, *, route: str | None = None) -> VerifiedUptoOpen:
         """Validate the credential, broadcast + confirm the channel ``open``, and
@@ -379,6 +400,10 @@ class X402Upto:
         ``amount="0"`` - matching the Rust spine and the spec ("settled amount
         MAY be 0"). A ``cumulative = 0`` voucher would be non-monotonic/invalid,
         hence the no-voucher path.
+
+        A settlement that may have been sent but could not be confirmed raises
+        :class:`UptoSettlementPendingError`; any other error means no node
+        took it, or it failed on-chain. A cancelled call says nothing about the outcome.
         """
         signer = self._signer()
         fee_payer = signer.pubkey
@@ -447,22 +472,33 @@ class X402Upto:
             instructions = [*instructions, create_payee_ata, create_treasury_ata, distribute]
 
             rpc = SolanaRpc(self._config.effective_rpc_url())
+            settle_rpc = SolanaRpc(self._config.effective_rpc_url(), timeout=_SETTLE_REQUEST_SECONDS)
             try:
                 blockhash = Hash.from_string((await rpc.get_latest_blockhash()).value.blockhash)
                 wire = await build_partially_signed_v0_transaction(instructions, fee_payer, blockhash, signer)
-                sent = await rpc.send_raw_transaction(wire)
-                signature = str(sent.value)
-                await rpc.await_confirmation(signature)
+                signature = str(txv1.decode_transaction(wire).signatures[0])
+                landed = await _submit_settlement(settle_rpc, wire, signature)
             finally:
                 await rpc.aclose()
+                await settle_rpc.aclose()
 
-            return {
-                "success": True,
+            settlement: UptoSettlementResponse = {
+                "success": landed,
                 "payer": str(verified.payer),
                 "transaction": signature,
                 "network": verified.network,
                 "amount": str(actual),
             }
+            if not landed:
+                _log.error(
+                    "x402 upto: settlement outcome unknown; reconcile transaction %s (channel %s, amount %s)",
+                    signature,
+                    verified.channel_id,
+                    actual,
+                )
+                settlement["errorReason"] = UPTO_ERROR_SETTLEMENT_PENDING
+                raise UptoSettlementPendingError(settlement)
+            return settlement
         finally:
             verified.release()
 
@@ -618,6 +654,71 @@ class X402Upto:
 
 
 # -- module-level helpers ---------------------------------------------------
+
+
+async def _submit_settlement(rpc: SolanaRpc, wire: bytes, signature: str) -> bool:
+    """Send the signed settlement; return whether it landed.
+
+    ``False`` means its outcome is unknown and it may still land. An error
+    means it moved nothing: no node took it, or it landed and failed.
+
+    A lost response, a timeout or a 5xx from a proxy that already forwarded it
+    is not a failure, so the signature decides. Until it does, the same signed
+    transaction is sent again, which cannot settle twice. A refusal is final
+    after a short look at the signature: a retrying proxy may relay the refusal
+    of its own repeat.
+    """
+    may_be_sent = False
+    not_sent: Exception = PaymentError("settlement was not sent", code="transaction-not-found")
+    # A send the window would cut off says nothing, so none starts after this.
+    last_send_at = time.monotonic() + _SETTLE_WINDOW_SECONDS - _SETTLE_REQUEST_SECONDS
+
+    async def follow() -> None:
+        nonlocal may_be_sent, not_sent
+        while True:
+            before = may_be_sent
+            refusal: Exception | None = None
+            # Set first: the window can close while the answer is awaited.
+            may_be_sent = True
+            try:
+                await rpc.send_raw_transaction(wire)
+            except Exception as exc:  # noqa: BLE001 - classified below
+                if is_not_sent(exc):
+                    may_be_sent, not_sent = before, exc
+                    if not before and is_refused(exc):
+                        refusal = exc
+            wait = _SETTLE_RESEND_SECONDS if refusal is None else _SETTLE_RESEND_SECONDS / 5
+            resend_at = time.monotonic() + wait
+            while True:
+                try:
+                    await rpc.await_confirmation(signature, attempts=1, search_transaction_history=True)
+                    return
+                except Exception as exc:  # noqa: BLE001 - only an on-chain failure is an answer
+                    if proves_settlement_failed(exc):
+                        raise
+                now = time.monotonic()
+                if now >= resend_at:
+                    if refusal is not None:
+                        raise refusal
+                    if now <= last_send_at:
+                        break
+                await asyncio.sleep(_SETTLE_POLL_SECONDS)
+
+    window = asyncio.timeout(_SETTLE_WINDOW_SECONDS)
+    try:
+        async with window:
+            await follow()
+    except TimeoutError:
+        if not window.expired():
+            raise
+        if not may_be_sent:
+            raise not_sent from None
+        return False
+    except asyncio.CancelledError:
+        if may_be_sent:
+            _log.error("x402 upto: cancelled while settling; reconcile transaction %s", signature)
+        raise
+    return True
 
 
 _TOKEN_ACCOUNT_LEN = 165

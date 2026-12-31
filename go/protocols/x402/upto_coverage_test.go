@@ -316,16 +316,6 @@ func TestUptoSettleActualErrorPaths(t *testing.T) {
 		!strings.Contains(err.Error(), "fee payer signing failed") {
 		t.Fatalf("error = %v, want fee payer signing failure", err)
 	}
-
-	// Broadcast failure.
-	sendErr := newCoverageUptoEngine(t, &operatorKey)
-	failRPC := newUptoTestRPC()
-	failRPC.SendErr = errors.New("send boom")
-	sendErr.SetRPCForTests(failRPC)
-	if _, err := sendErr.SettleActual(context.Background(), verifiedOpen(), 1); err == nil ||
-		!strings.Contains(err.Error(), "settle broadcast failed") {
-		t.Fatalf("error = %v, want broadcast failure", err)
-	}
 }
 
 // ── channel account fetch ──

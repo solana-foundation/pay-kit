@@ -27,6 +27,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from solana_pay_kit.protocols.x402.upto.types import UptoSettlementPendingError
+
 __all__ = [
     "Charge",
     "UsageOutcome",
@@ -110,6 +112,9 @@ async def finalize_usage(engine: Any, verified: Any, charge: Charge) -> UsageOut
     ``ok=False`` (HTTP 402) so the protected body is withheld - the developer
     must meter a positive amount to serve. ``settle_actual`` releases the
     channel reservation in either branch.
+
+    A settlement whose outcome is still unknown may have charged the payer, so
+    it returns ``ok=True`` with a ``settlement_pending`` receipt.
     """
     actual = charge.settled_base_units()
     if not charge.was_charged() or actual == 0:
@@ -124,7 +129,12 @@ async def finalize_usage(engine: Any, verified: Any, charge: Charge) -> UsageOut
             return UsageOutcome(ok=False, status=402, code="settlement_failed", detail=str(exc))
         return UsageOutcome(ok=False, status=402, code="settlement_failed", detail=reason)
 
-    settlement = await engine.settle_actual(verified, actual)
+    try:
+        settlement = await engine.settle_actual(verified, actual)
+    except UptoSettlementPendingError as pending:
+        # The payer may have been charged, so the response is owed. It is
+        # released with a receipt that names the settlement as pending.
+        settlement = pending.settlement
     return UsageOutcome(
         ok=True,
         status=200,

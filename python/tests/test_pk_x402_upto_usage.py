@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from solana_pay_kit.protocols.x402.upto import UptoSettlementPendingError
 from solana_pay_kit.usage import CHARGE_ATTR, Charge, charge_from, finalize_usage
 
 
@@ -100,6 +101,37 @@ async def test_finalize_usage_fail_closed_when_uncharged() -> None:
 async def test_finalize_usage_swallows_zero_settle_error() -> None:
     engine = _StubEngine(settle_error=True)
     out = await finalize_usage(engine, _Verified(), Charge(100))
+    assert out.ok is False
+    assert out.status == 402
+
+
+class _PendingEngine(_StubEngine):
+    async def settle_actual(self, _verified: Any, actual: int) -> dict[str, Any]:
+        raise UptoSettlementPendingError(
+            {
+                "success": False,
+                "errorReason": "settlement_pending",
+                "transaction": "SIG",
+                "network": "n",
+                "amount": str(actual),
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_finalize_usage_releases_the_response_while_settlement_is_pending() -> None:
+    # The payer may have been charged, so the response is owed.
+    charge = Charge(100)
+    charge.charge(50)
+    out = await finalize_usage(_PendingEngine(), _Verified(), charge)
+    assert out.ok is True
+    assert out.status == 200
+    assert out.transaction == "SIG"
+
+
+@pytest.mark.asyncio
+async def test_finalize_usage_withholds_an_unmetered_response_while_the_refund_is_pending() -> None:
+    out = await finalize_usage(_PendingEngine(), _Verified(), Charge(100))
     assert out.ok is False
     assert out.status == 402
 
