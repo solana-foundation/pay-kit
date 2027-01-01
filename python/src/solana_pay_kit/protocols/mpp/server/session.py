@@ -83,6 +83,7 @@ from solana_pay_kit.protocols.mpp.server.session_voucher import (
 from solana_pay_kit.protocols.mpp.server.session_voucher import (
     VerifyVoucherArgs,
     VoucherVerifyStatus,
+    _verify_voucher_signature_bytes,
     verify_session_voucher,
     verify_voucher_for_channel,
 )
@@ -1466,8 +1467,12 @@ class SessionServer:
                     # Recheck expiry/window even on idempotent replay so a close is
                     # not recorded against a voucher that no longer outlasts the
                     # settlement window (the async settle would then fail on-chain).
+                    # A settlement already sent may have landed in time, so its
+                    # retry is let through to look it up.
                     _raise_voucher_error(
                         verify_session_voucher(voucher, current.authorized_signer, self._settlement_window())
+                        if current.pending_settlement is None
+                        else _verify_voucher_signature_bytes(voucher, current.authorized_signer)
                     )
                     if nxt.highest_voucher_expires_at is None:
                         # Record the expiry as encoded in the signed bytes:

@@ -29,6 +29,7 @@ from typing import Any
 __all__ = [
     "PendingDelivery",
     "CommittedDelivery",
+    "PendingSettlement",
     "ProcessedUse",
     "ChannelState",
     "ListChannelsFilter",
@@ -141,6 +142,28 @@ class ProcessedUse:
         )
 
 
+@dataclass(frozen=True)
+class PendingSettlement:
+    """A signed settlement whose outcome is not known yet. The keys are the
+    ones the Go SDK writes."""
+
+    # Transaction signature (base58).
+    signature: str
+    # Last block height at which the transaction can land; 0 when the RPC
+    # client did not report one.
+    last_valid_block_height: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"signature": self.signature, "lastValidBlockHeight": self.last_valid_block_height}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingSettlement:
+        return cls(
+            signature=str(data["signature"]),
+            last_valid_block_height=int(data.get("lastValidBlockHeight") or 0),
+        )
+
+
 # Schema version stamped on every channel record this SDK writes.
 #
 # A writer must refuse records stamped with a *newer* version than its own:
@@ -217,14 +240,19 @@ class ChannelState:
     # was requested. Once set, no further vouchers are accepted.
     close_requested_at: int | None = None
 
-    # SettledSignature is the signature (base58) of the broadcast
+    # SettledSignature is the signature (base58) of the confirmed
     # settle-and-distribute transaction. A close-pending channel with no settled
     # signature is re-drivable: a close retry may attempt settlement again.
+    # Absent on a sealed channel that was found already paid out on-chain.
     #
     # An extension beyond the core channel-state shape, recorded only when this
     # server drives on-chain settlement. Serialized with omit-empty so a channel
     # state without a settlement round-trips cleanly.
     settled_signature: str | None = None
+
+    # PendingSettlement is the settlement of an unsealed channel, stored before
+    # it is sent. The next close looks it up on-chain before sending a new one.
+    pending_settlement: PendingSettlement | None = None
 
     # Settling is an in-flight guard set atomically (under the per-channel
     # store lock) before the settle broadcast starts, so a concurrent close
@@ -306,6 +334,8 @@ class ChannelState:
         # settled_signature is omitted from the wire form when unset.
         if self.settled_signature is not None:
             d["settled_signature"] = self.settled_signature
+        if self.pending_settlement is not None:
+            d["pending_settlement"] = self.pending_settlement.to_dict()
         # Serialization is the write path: stamp this writer's version, and
         # re-emit fields decoded from newer same-version writers verbatim.
         d["schema_version"] = CHANNEL_STATE_SCHEMA_VERSION
@@ -356,6 +386,9 @@ class ChannelState:
             ),
             close_requested_at=(None if data.get("close_requested_at") is None else int(data["close_requested_at"])),
             settled_signature=data.get("settled_signature"),
+            pending_settlement=(
+                PendingSettlement.from_dict(data["pending_settlement"]) if data.get("pending_settlement") else None
+            ),
             next_delivery_sequence=int(data.get("next_delivery_sequence", 0)),
             # A missing key, explicit JSON ``null``, and an empty array all
             # decode to an empty list. ``data.get(key) or []`` folds ``None``
@@ -392,6 +425,7 @@ _CHANNEL_STATE_KNOWN_KEYS = frozenset(
         "highest_voucher_expires_at",
         "close_requested_at",
         "settled_signature",
+        "pending_settlement",
         "next_delivery_sequence",
         "pending_deliveries",
         "committed_deliveries",

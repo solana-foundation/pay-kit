@@ -19,6 +19,7 @@ from solana_pay_kit.protocols.mpp.server.session_store import (
     ListChannelsFilter,
     MemoryChannelStore,
     PendingDelivery,
+    PendingSettlement,
 )
 
 
@@ -334,6 +335,23 @@ def test_round_trips_unknown_fields_and_stamps_schema_version() -> None:
     encoded = state.to_dict()
     assert encoded["proof_binding_v9"] == {"k": 1}
     assert encoded["schema_version"] == CHANNEL_STATE_SCHEMA_VERSION
+
+
+def test_pending_settlement_uses_the_go_keys() -> None:
+    """Go and Python servers can share a store: the field is read and written
+    as Go's ``PendingSettlement`` is, and is absent when there is none."""
+    record = {
+        "channel_id": "c1",
+        "authorized_signer": "signer1",
+        "pending_settlement": {"signature": "sig1", "lastValidBlockHeight": 2**60 + 1},
+    }
+    state = ChannelState.from_dict(record)
+    assert state.pending_settlement == PendingSettlement("sig1", 2**60 + 1)
+    assert state.clone().to_dict()["pending_settlement"] == record["pending_settlement"]
+    record["pending_settlement"] = {"signature": "sig1", "lastValidBlockHeight": None}
+    assert ChannelState.from_dict(record).pending_settlement == PendingSettlement("sig1", 0)
+    state.pending_settlement = None
+    assert "pending_settlement" not in state.to_dict()
 
 
 def test_from_dict_refuses_newer_schema_version() -> None:

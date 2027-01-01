@@ -8,13 +8,17 @@ from typing import Any
 import pytest
 from solana_keychain import MemorySigner
 from solders.keypair import Keypair  # type: ignore[import-untyped]
+from solders.transaction import VersionedTransaction  # type: ignore[import-untyped]
 
 from solana_pay_kit._paycore.errors import PaymentError
 from solana_pay_kit.protocols.mpp.server import SessionOptions, new_session
 from solana_pay_kit.protocols.mpp.server.session_store import ChannelState
 
 BLOCKHASH = "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N"
-SETTLEMENT_SIGNATURE = str(Keypair.from_seed(bytes([99] * 32)).sign_message(b"settle"))
+
+
+def _signature(raw_tx: bytes) -> str:
+    return str(VersionedTransaction.from_bytes(raw_tx).signatures[0])
 
 
 class _Response:
@@ -43,9 +47,11 @@ class _Rpc:
         self.broadcast.set()
         if self.delay:
             await self.release.wait()
-        return _Response(SETTLEMENT_SIGNATURE)
+        return _Response(_signature(raw_tx))
 
-    async def get_signature_statuses(self, signatures: list[str]) -> list[dict | None]:
+    async def get_signature_statuses(
+        self, signatures: list[str], *, search_transaction_history: bool = False
+    ) -> list[dict | None]:
         if self.fail:
             return [{"err": {"InstructionError": [0, "Custom"]}}]
         return [{"err": None, "confirmationStatus": "confirmed"}]
@@ -96,7 +102,7 @@ async def test_settlement_broadcasts_and_seals_with_final_voucher() -> None:
 
     signature = await session._settle_channel(state.channel_id)
     stored = await session.core().store().get_channel(state.channel_id)
-    assert signature == SETTLEMENT_SIGNATURE
+    assert signature == _signature(rpc.sent[0])
     assert len(rpc.sent) == 1
     assert stored is not None and stored.sealed and stored.settled_signature == signature
     session.shutdown()
@@ -108,7 +114,8 @@ async def test_settlement_without_voucher_is_supported_for_idle_close() -> None:
     session = _session(rpc, merchant)
     state = _state(payer=str(merchant.pubkey()), voucher=False)
     await _seed(session, state)
-    assert await session._settle_channel(state.channel_id) == SETTLEMENT_SIGNATURE
+    signature = await session._settle_channel(state.channel_id)
+    assert signature == _signature(rpc.sent[0])
     assert len(rpc.sent) == 1
     session.shutdown()
 
@@ -143,8 +150,6 @@ async def test_settlement_distribute_uses_the_recorded_rent_payer() -> None:
     neither the operator nor the payer. The distribute instruction must
     reference the recorded ``rent_payer`` — the on-chain check pins to it, so
     building with any other account makes the settle bundle revert forever."""
-    from solders.transaction import VersionedTransaction
-
     merchant = Keypair.from_seed(bytes([8] * 32))
     rent_payer = Keypair.from_seed(bytes([9] * 32))
     rpc = _Rpc()
@@ -153,7 +158,8 @@ async def test_settlement_distribute_uses_the_recorded_rent_payer() -> None:
     state.rent_payer = str(rent_payer.pubkey())
     await _seed(session, state)
 
-    assert await session._settle_channel(state.channel_id) == SETTLEMENT_SIGNATURE
+    signature = await session._settle_channel(state.channel_id)
+    assert signature == _signature(rpc.sent[0])
     assert len(rpc.sent) == 1
     transaction = VersionedTransaction.from_bytes(rpc.sent[0])
     assert transaction.verify_with_results() == [True]
@@ -167,7 +173,6 @@ async def test_v2_settlement_distributes_through_the_distribution_hooks() -> Non
     postDistribute bundle after the recipient accounts: the hook is
     mandatory on every distribution (mpp-specs-v2 V2 Lifecycle Hooks)."""
     from solders.pubkey import Pubkey  # type: ignore[import-untyped]
-    from solders.transaction import VersionedTransaction
 
     from solana_pay_kit._paycore.channel_hooks import ChannelHooks, HookAccount, HookDescriptor
 
@@ -185,7 +190,8 @@ async def test_v2_settlement_distributes_through_the_distribution_hooks() -> Non
     state = _state(payer=str(merchant.pubkey()))
     await _seed(session, state)
 
-    assert await session._settle_channel(state.channel_id) == SETTLEMENT_SIGNATURE
+    signature = await session._settle_channel(state.channel_id)
+    assert signature == _signature(rpc.sent[0])
     message = VersionedTransaction.from_bytes(rpc.sent[0]).message
     distribute = message.instructions[-1]
     assert bytes(distribute.data)[0] == 12
@@ -215,6 +221,6 @@ async def test_concurrent_settlement_broadcasts_once() -> None:
     second = await session._settle_channel(state.channel_id)
     assert second is None
     rpc.release.set()
-    assert await first == SETTLEMENT_SIGNATURE
+    assert await first == _signature(rpc.sent[0])
     assert len(rpc.sent) == 1
     session.shutdown()
