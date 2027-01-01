@@ -65,6 +65,12 @@ export const CHANNEL_STATE_SCHEMA_VERSION = 2;
 export interface PendingSettlement {
     /** Last block height at which the transaction can land. */
     readonly lastValidBlockHeight: bigint;
+    /**
+     * Unix seconds of a settlement that only seals the channel: once it has
+     * landed, the payout is still outstanding. Absent when the transaction pays
+     * the channel out.
+     */
+    readonly sealedAt?: bigint | undefined;
     /** Transaction signature (base58). */
     readonly signature: string;
 }
@@ -117,7 +123,7 @@ export interface ChannelState {
     /**
      * Settlement of an unsealed channel, stored before it is sent. A later
      * close looks it up on-chain before it sends anything new. A custom store
-     * must keep it.
+     * must keep it, with all its fields.
      */
     readonly pendingSettlement?: PendingSettlement | undefined;
     /**
@@ -137,8 +143,23 @@ export interface ChannelState {
      * persisted before versioning. See `CHANNEL_STATE_SCHEMA_VERSION`.
      */
     readonly schemaVersion?: number | undefined;
-    /** True once the channel has been sealed on-chain. */
+    /**
+     * True once the channel has been sealed and paid out on-chain. Sealed with
+     * the payout outstanding is `sealed: false` with `sealedAt` set, so that
+     * listing unsealed channels finds the payouts left to make.
+     */
     readonly sealed: boolean;
+    /**
+     * Unix seconds when the channel was sealed on-chain without its payout,
+     * because the payer's token account could not take the refund. The payout
+     * waits for that account until the channel's grace period after this time
+     * is over. Mirrors Rust `sealed_at`.
+     *
+     * A custom store must keep it. The program records no seal time, so without
+     * this field the grace period starts again on every pass, and the publisher
+     * is not paid for as long as the payer's account stays unusable.
+     */
+    readonly sealedAt?: bigint | undefined;
     /** Highest cumulative amount confirmed settled on-chain. */
     readonly settledOnChain: bigint;
     /**

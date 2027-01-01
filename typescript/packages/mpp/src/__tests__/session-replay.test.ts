@@ -389,5 +389,9 @@ describe('a replayed session request is answered with its receipt and not served
         expect(f.served()).toBe(1);
         expect(f.sent).toHaveLength(1);
         expect((await f.store.getChannel(open.channelId))?.deposit).toBe(BigInt(open.deposit));
+
+        // Sealed with its payout outstanding: no replay may touch it any more.
+        await f.store.updateChannel(open.channelId, current => ({ ...current!, closeRequestedAt: 1n, sealedAt: 1n }));
+        expect((await f.serve(openCredential)).status).toBe(402);
     });
 });

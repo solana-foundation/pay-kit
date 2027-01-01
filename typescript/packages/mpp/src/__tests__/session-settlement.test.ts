@@ -20,6 +20,7 @@ import {
     compileTransaction,
     createTransactionMessage,
     generateKeyPairSigner,
+    getAddressEncoder,
     getBase64EncodedWireTransaction,
     getBase58Decoder,
     getBase64Codec,
@@ -41,7 +42,7 @@ import {
 } from '@solana/kit';
 import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction } from '@solana-program/compute-budget';
 import { findAssociatedTokenPda } from '@solana-program/token';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { reencodeAsV1, VALID_SESSION_V1_CONFIG } from './reencode-v1.js';
 
@@ -49,7 +50,7 @@ import { ActiveSession, signSessionAuthentication } from '../client/Session.js';
 import { ASSOCIATED_TOKEN_PROGRAM, SYSTEM_PROGRAM } from '../constants.js';
 import { getChannelEncoder } from '../generated/payment-channels/accounts/channel.js';
 import { ChannelStatus } from '../generated/payment-channels/types/channelStatus.js';
-import { session } from '../server/Session.js';
+import { createSessionServer, session } from '../server/Session.js';
 import {
     buildTopUpInstruction,
     PAYMENT_CHANNELS_PROGRAM_ID,
@@ -92,6 +93,8 @@ function mockRpc(
         sendErrors?: number;
         /** Addresses served as existing system-owned accounts. */
         foreignAccounts?: ReadonlySet<string>;
+        /** The payer's token account, where its refund goes. */
+        refundAccount?: RefundAccount | undefined;
         /** Addresses served as existing token accounts. */
         tokenAccounts?: ReadonlySet<string>;
     } = {},
@@ -105,6 +108,10 @@ function mockRpc(
     const rpc = {
         getAccountInfo: (account: string, config?: { commitment?: unknown }) => {
             accountCommitments.push(config?.commitment);
+            const { refundAccount } = options;
+            if (account === refundAccount?.address) {
+                return { send: () => Promise.resolve({ context: { slot: 314n }, value: refundAccount }) };
+            }
             return {
                 send: () =>
                     options.tokenAccounts?.has(account) || options.foreignAccounts?.has(account)
@@ -156,6 +163,31 @@ function mockRpc(
         }),
     };
     return { accountCommitments, rpc, sent, statusCalls };
+}
+
+interface RefundAccount {
+    readonly address: string;
+    readonly data: readonly [string, string];
+    readonly owner: string;
+}
+
+/** The payer's token account: usable, unless told otherwise. `extensions` follow the base layout. */
+async function refundAccountOf(
+    f: Fixture,
+    { extensions = [], holder = f.payer.address, mint = USDC_DEVNET_MINT, owner = TOKEN_PROGRAM, state = 1 } = {} as {
+        extensions?: readonly number[];
+        holder?: string;
+        mint?: string;
+        owner?: string;
+        state?: number;
+    },
+): Promise<RefundAccount> {
+    const data = new Uint8Array(165 + extensions.length);
+    data.set(getAddressEncoder().encode(address(mint)), 0);
+    data.set(getAddressEncoder().encode(address(holder)), 32);
+    data[108] = state;
+    data.set(extensions, 165);
+    return { address: await usdcAta(f.payer.address), data: [getBase64Codec().decode(data), 'base64'], owner };
 }
 
 interface Fixture {
@@ -212,7 +244,12 @@ async function seedChannel(f: Fixture, overrides: Partial<ChannelState> = {}): P
  * with the given confirmed deposit — served to `submitTopUpTx`'s
  * post-confirm re-check.
  */
-function channelAccountData(f: Fixture, deposit: bigint, status = ChannelStatus.Open): string {
+function channelAccountData(
+    f: Fixture,
+    deposit: bigint,
+    status = ChannelStatus.Open,
+    { mint = USDC_DEVNET_MINT, payerWithdrawnAt = 0n, settled = 0n } = {},
+): string {
     const data = getChannelEncoder().encode({
         authorizedSigner: address(f.sessionSigner.address),
         bump: 255,
@@ -221,22 +258,22 @@ function channelAccountData(f: Fixture, deposit: bigint, status = ChannelStatus.
         discriminator: 1,
         distributionHash: new Array<number>(32).fill(0),
         gracePeriod: 900,
-        mint: address(USDC_DEVNET_MINT),
+        mint: address(mint),
         openSlot: 314n,
         payee: address(f.merchant.address),
         payer: address(f.payer.address),
-        payerWithdrawnAt: 0n,
+        payerWithdrawnAt,
         rentPayer: address(f.payer.address),
         salt: 7n,
-        settlement: { payoutWatermark: 0n, settled: 0n },
+        settlement: { payoutWatermark: 0n, settled },
         status: Number(status),
         version: 1,
     });
     return getBase64Codec().decode(data as Uint8Array);
 }
 
-function makeMethod(f: Fixture, rpc: unknown, overrides: Record<string, unknown> = {}) {
-    return session({
+function methodParameters(f: Fixture, rpc: unknown, overrides: Record<string, unknown> = {}): session.Parameters {
+    return {
         amount: 100n,
         currency: 'USDC',
         gracePeriodSeconds: 900,
@@ -246,7 +283,11 @@ function makeMethod(f: Fixture, rpc: unknown, overrides: Record<string, unknown>
         signer: f.merchant,
         store: f.store,
         ...overrides,
-    } as never);
+    } as never;
+}
+
+function makeMethod(...args: Parameters<typeof methodParameters>) {
+    return session(methodParameters(...args));
 }
 
 function makeCred(f: Fixture, payload: Record<string, unknown>, challengeId = 'challenge-1') {
@@ -826,7 +867,7 @@ async function watermarkedFixture(
     fixture?: Fixture,
 ) {
     const f = fixture ?? (await makeFixture());
-    const mock = mockRpc(rpcOptions);
+    const mock = mockRpc({ refundAccount: await refundAccountOf(f), ...rpcOptions });
     const method = makeMethod(f, mock.rpc, methodOverrides);
     await seedChannel(f);
 
@@ -1084,7 +1125,11 @@ describe('session() close settlement destination ATAs', () => {
         const tokenAccounts = await atasOf(options.existing?.(f) ?? []);
         const foreignAccounts = await atasOf(options.foreign?.(f) ?? []);
         const { method, sent, voucher } = await watermarkedFixture(
-            { foreignAccounts, tokenAccounts },
+            {
+                foreignAccounts,
+                tokenAccounts,
+                ...(tokenAccounts.has(await usdcAta(f.payer.address)) ? {} : { refundAccount: undefined }),
+            },
             options.splits ? { distributionSplits: options.splits(f) } : {},
             f,
         );
@@ -1127,10 +1172,13 @@ describe('session() close settlement destination ATAs', () => {
     });
 
     test('a missing payer ATA is never created by the merchant', async () => {
-        const { creates, f } = await closeAndInspect({ existing: f => [f.merchant.address, DEVNET_TREASURY] });
+        const { creates, distributeIndex } = await closeAndInspect({
+            existing: f => [f.merchant.address, DEVNET_TREASURY],
+        });
 
         expect(creates).toEqual([]);
-        expect(creates.map(create => create.ata)).not.toContain(await usdcAta(f.payer.address));
+        // The refund would go to the treasury: the payout waits.
+        expect(distributeIndex).toBe(-1);
     });
 
     test('only the missing payee ATA is created', async () => {
@@ -1213,28 +1261,38 @@ describe('session() verify() close retry', () => {
 function settlementNode(send: (signature: string, attempt: number) => Promise<string>) {
     const mock = mockRpc();
     const sent: string[] = [];
+    const wires: string[] = [];
     const statuses = new Map<string, { confirmationStatus: string | null; err: unknown; slot: bigint }>();
     const chain: {
         account: string | null;
         blockHeight: bigint;
         finalizedSlot: bigint;
-        history: { err: unknown }[];
+        history: { err: unknown; signature?: string; slot?: bigint }[];
         owner: string;
+        /** What the payer's token account reads as. */
+        refundAccount: Error | RefundAccount | null;
+        refundAddress: string | undefined;
     } = {
         account: null,
         blockHeight: 1_000n,
         finalizedSlot: 315n,
         history: [{ err: null }],
         owner: PAYMENT_CHANNELS_PROGRAM_ID,
+        refundAccount: null,
+        refundAddress: undefined,
     };
     const rpc = {
         ...mock.rpc,
-        getAccountInfo: () => ({
-            send: () =>
-                Promise.resolve({
-                    context: { slot: chain.finalizedSlot },
-                    value: chain.account === null ? null : { data: [chain.account, 'base64'], owner: chain.owner },
-                }),
+        getAccountInfo: (account: string) => ({
+            send: () => {
+                const context = { slot: chain.finalizedSlot };
+                if (account === chain.refundAddress) {
+                    if (chain.refundAccount instanceof Error) return Promise.reject(chain.refundAccount);
+                    return Promise.resolve({ context, value: chain.refundAccount });
+                }
+                const value = chain.account === null ? null : { data: [chain.account, 'base64'], owner: chain.owner };
+                return Promise.resolve({ context, value });
+            },
         }),
         getLatestBlockhash: () => ({
             send: () =>
@@ -1251,13 +1309,21 @@ function settlementNode(send: (signature: string, attempt: number) => Promise<st
             send: () => {
                 const signature = transactionSignatureFromWire(wire);
                 sent.push(signature);
+                wires.push(wire);
                 return send(signature, sent.length);
             },
         }),
     };
     const land = (signature: string, err: unknown = null, confirmationStatus: string | null = 'confirmed') =>
         void statuses.set(signature, { confirmationStatus, err, slot: 315n });
-    return { chain, land, rpc, sent };
+    /** The channel program's instructions in each transaction sent: 4 seals, 7 (V2: 12) pays out. */
+    const steps = () =>
+        wires.map(wire =>
+            decodeSent(wire)
+                .filter(ix => ix.program === PAYMENT_CHANNELS_PROGRAM_ID.toString())
+                .map(ix => ix.data[0]),
+        );
+    return { chain, land, rpc, sent, steps, wires };
 }
 
 /** A channel with an accepted 250-unit voucher, and a way to close it. */
@@ -1271,6 +1337,8 @@ async function closableChannel(node: ReturnType<typeof settlementNode>, override
         highestVoucherSignature: voucher.signature,
         ...overrides,
     });
+    node.chain.refundAccount = await refundAccountOf(f);
+    node.chain.refundAddress = node.chain.refundAccount.address;
     const method = makeMethod(f, node.rpc);
     const close = () => verify(method, makeCred(f, { action: 'close', channelId: f.channel.address, voucher }));
     const channel = async () => (await f.store.getChannel(f.channel.address))!;
@@ -1420,7 +1488,13 @@ describe('session() seals a channel only by a settlement that landed', () => {
         { account: null, finalizedSlot: 5_000n, history: [{ err: {} }], name: 'never opened', sealed: false },
         { account: 'dust', finalizedSlot: 5_000n, name: 'gone, with SOL sent to its address', sealed: true },
         { account: ChannelStatus.Open, finalizedSlot: 5_000n, name: 'open', sealed: false },
-        { account: ChannelStatus.Sealed, finalizedSlot: 5_000n, name: 'sealed but not paid out', sealed: false },
+        {
+            account: ChannelStatus.Sealed,
+            finalizedSlot: 5_000n,
+            name: 'sealed but not paid out',
+            sealed: false,
+            warned: 1,
+        },
     ])('after a refusal, a channel that is $name on-chain: sealed $sealed', async ({ account, sealed, ...at }) => {
         const node = settlementNode(() => Promise.reject(preflightFailure()));
         const { channel, close, f } = await closableChannel(node);
@@ -1441,7 +1515,7 @@ describe('session() seals a channel only by a settlement that landed', () => {
         expect(state.sealed).toBe(sealed);
         expect(state.settledSignature).toBeUndefined();
         expect(state.settledOnChain).toBe(0n);
-        expect(warnings).toBe(sealed ? 1 : 0);
+        expect(warnings).toBe(at.warned ?? (sealed ? 1 : 0));
     });
 
     test('two closes at once send one settlement', async () => {
@@ -1523,6 +1597,372 @@ describe('session() seals a channel only by a settlement that landed', () => {
     });
 });
 
+// ── a payer whose token account cannot take the refund ───────────────────
+
+describe('session() keeps the refund of a payer whose token account cannot take it', () => {
+    beforeEach(() => void vi.spyOn(console, 'warn').mockImplementation(() => undefined));
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+    });
+
+    const warnings = () => vi.mocked(console.warn).mock.calls.map(([message]) => String(message));
+    const landingNode = () => {
+        const node = settlementNode(signature => {
+            node.land(signature);
+            return Promise.resolve(signature);
+        });
+        return node;
+    };
+
+    /** A channel sealed by a close that left the payout outstanding, on a fake clock. */
+    async function deferredChannel(
+        node: ReturnType<typeof settlementNode> = landingNode(),
+        overrides: Partial<ChannelState> = {},
+    ) {
+        vi.useFakeTimers();
+        const closable = await closableChannel(node, overrides);
+        const usable = node.chain.refundAccount;
+        node.chain.refundAccount = null;
+        const receipt = await closable.close();
+        const onChain = (status: ChannelStatus, at = {}) =>
+            void (node.chain.account = channelAccountData(closable.f, 1_000n, status, { settled: 250n, ...at }));
+        onChain(ChannelStatus.Sealed);
+        const server = createSessionServer(methodParameters(closable.f, node.rpc));
+        const settle = () => server.settleClose(closable.f.channel.address);
+        return { ...closable, node, onChain, receipt, settle, usable };
+    }
+
+    type Blocked = Parameters<typeof refundAccountOf>[1] | Error | null;
+    test.each<[string, Blocked]>([
+        ['missing', null],
+        ['frozen', { state: 2 }],
+        ['uninitialized', { state: 0 }],
+        ['held by somebody else', { holder: SYSTEM_PROGRAM }],
+        ['for another mint', { mint: SYSTEM_PROGRAM }],
+        ['owned by another program', { owner: SYSTEM_PROGRAM }],
+        ['marked as a mint', { extensions: [1, 7, 0, 0, 0] }],
+        ['extended with a required memo', { extensions: [2, 8, 0, 1, 0, 1] }],
+        ['extended with an unreadable list', { extensions: [2, 7, 0, 9, 0] }],
+        ['unreadable', new TypeError('fetch failed')],
+    ])('an account that is %s: the close only seals, and the payout stays outstanding', async (_, account) => {
+        const node = landingNode();
+        const { channel, close, f } = await closableChannel(node);
+        node.chain.refundAccount =
+            account === null || account instanceof Error ? account : await refundAccountOf(f, account);
+
+        const receipt = await close();
+
+        expect(node.steps()).toEqual([[4]]);
+        expect(receipt).toMatchObject({ status: 'success', txHash: node.sent[0] });
+        expect(receipt).not.toHaveProperty('refunded');
+        const state = await channel();
+        expect(state).toMatchObject({
+            sealed: false,
+            sealedAt: expect.any(BigInt),
+            settledOnChain: 250n,
+            settledSignature: node.sent[0],
+        });
+        expect(state.pendingSettlement).toBeUndefined();
+        expect(warnings()).toHaveLength(1);
+    });
+
+    test.each([
+        { account: {}, deposit: 1_000n, name: 'a usable account', refunded: '750' },
+        // ImmutableOwner, which every Token-2022 ATA carries, then padding.
+        { account: { extensions: [2, 7, 0, 0, 0, 0, 0] }, deposit: 1_000n, name: 'an ATA extension', refunded: '750' },
+        { account: null, deposit: 250n, name: 'no refund due', refunded: '0' },
+    ])('control: with $name the close seals and pays out at once', async ({ account, deposit, refunded }) => {
+        const node = landingNode();
+        const { channel, close, f } = await closableChannel(node, { deposit });
+        node.chain.refundAccount = account && (await refundAccountOf(f, account));
+
+        expect(await close()).toMatchObject({ refunded, txHash: node.sent[0] });
+        expect(node.steps()).toEqual([[4, 7]]);
+        expect((await channel()).sealed).toBe(true);
+        expect((await channel()).sealedAt).toBeUndefined();
+        expect(warnings()).toEqual([]);
+    });
+
+    test('a refund due only from a top-up the server did not see is kept as well', async () => {
+        const node = landingNode();
+        const { close, f } = await closableChannel(node, { deposit: 250n });
+        node.chain.refundAccount = null;
+        node.chain.account = channelAccountData(f, 400n);
+        await close();
+        expect(node.steps()).toEqual([[4]]);
+    });
+
+    test.each(['the account is back', 'the payer withdrew'])('the payout follows once %s', async event => {
+        const { channel, node, onChain, usable } = await deferredChannel();
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(node.sent).toHaveLength(1);
+
+        if (event === 'the payer withdrew') onChain(ChannelStatus.Sealed, { payerWithdrawnAt: 1n });
+        else node.chain.refundAccount = usable;
+        const from = Date.now();
+        await elapseUntil(async () => (await channel()).sealed);
+        expect(Date.now() - from).toBeLessThan(65_000);
+
+        expect(node.steps()).toEqual([[4], [7]]);
+        expect(await channel()).toMatchObject({ settledOnChain: 250n, settledSignature: node.sent[0] });
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(node.sent).toHaveLength(2);
+        // Only the deferral is announced, not every look at the account.
+        expect(warnings()).toHaveLength(1);
+    });
+
+    test('the refund is given up when the grace period after the seal is over, not before', async () => {
+        const { channel, node, settle } = await deferredChannel();
+        const sealedAt = Number((await channel()).sealedAt) * 1_000;
+        vi.setSystemTime(sealedAt + 899_000);
+        expect((await settle()).sealed).toBe(false);
+        expect(node.sent).toHaveLength(1);
+
+        vi.setSystemTime(sealedAt + 900_000);
+        expect((await settle()).sealed).toBe(true);
+        expect(node.steps()).toEqual([[4], [7]]);
+        expect(warnings().at(-1)).toMatch(/750 base units goes to the protocol treasury/);
+    });
+
+    test('a failed read never gives the refund up', async () => {
+        const { node, settle } = await deferredChannel();
+        vi.setSystemTime(Date.now() + 1_000_000);
+        node.chain.refundAccount = new TypeError('fetch failed');
+        await expect(settle()).rejects.toThrow('fetch failed');
+        expect(node.sent).toHaveLength(1);
+    });
+
+    test('a seal whose confirmation was lost is recognised as a seal only', async () => {
+        vi.useFakeTimers();
+        const node = settlementNode(signature => Promise.resolve(signature));
+        const { channel, close } = await closableChannel(node);
+        node.chain.refundAccount = null;
+        const signedAt = BigInt(Math.floor(Date.now() / 1_000));
+        expect(await outcomeOf(close())).toMatchObject({ status: 'rejected' });
+
+        node.land(node.sent[0]!);
+        const receipt = await close();
+        expect(receipt).toMatchObject({ status: 'success', txHash: node.sent[0] });
+        expect(receipt).not.toHaveProperty('refunded');
+        const state = await channel();
+        expect(state).toMatchObject({ sealed: false, settledSignature: node.sent[0] });
+        // The grace period runs from the seal, not from when it was found.
+        expect(state.sealedAt! - signedAt).toBeLessThan(5n);
+        expect(node.steps()).toEqual([[4]]);
+    });
+
+    test('a payout whose confirmation was lost is found, not sent again', async () => {
+        const node = settlementNode((signature, attempt) => {
+            if (attempt === 1) node.land(signature);
+            return attempt === 1 ? Promise.resolve(signature) : Promise.reject(new TypeError('fetch failed'));
+        });
+        const { channel, settle, usable } = await deferredChannel(node);
+        node.chain.refundAccount = usable;
+        expect(await outcomeOf(settle())).toMatchObject({ status: 'rejected' });
+        await expect(settle()).rejects.toThrow(/in progress/);
+
+        node.land(node.sent[1]!);
+        expect((await settle()).sealed).toBe(true);
+        expect(await channel()).toMatchObject({ settledSignature: node.sent[0] });
+        expect(node.steps()).toEqual([[4], [7]]);
+    });
+
+    test('a payout left behind by an earlier process is made at start', async () => {
+        vi.useRealTimers();
+        const node = landingNode();
+        // The seal had landed, but was not recorded.
+        const signature = getBase58Decoder().decode(new Uint8Array(64).fill(7));
+        node.land(signature);
+        const { channel, f, method } = await closableChannel(node, {
+            closeRequestedAt: 1n,
+            pendingSettlement: { lastValidBlockHeight: 1n, sealedAt: 1n, signature },
+        });
+        expect(method).toBeDefined();
+        await vi.waitFor(async () => expect(await channel()).toMatchObject({ sealed: false, sealedAt: 1n }));
+        expect(node.sent).toHaveLength(0);
+
+        node.chain.account = channelAccountData(f, 1_000n, ChannelStatus.Sealed, { settled: 250n });
+        makeMethod(f, node.rpc);
+        await vi.waitFor(async () => expect((await channel()).sealed).toBe(true));
+        expect(node.steps()).toEqual([[7]]);
+    });
+
+    test('a payout somebody else made ends the wait', async () => {
+        const { channel, node, onChain } = await deferredChannel();
+        onChain(ChannelStatus.Distributed);
+        await elapseUntil(async () => (await channel()).sealed);
+        expect(node.steps()).toEqual([[4]]);
+    });
+
+    test('a channel somebody else sealed is paid out', async () => {
+        const node = landingNode();
+        const { channel, close, f } = await closableChannel(node);
+        node.chain.account = channelAccountData(f, 1_000n, ChannelStatus.Sealed, { settled: 100n });
+        const receipt = await close();
+        expect(receipt).not.toHaveProperty('refunded');
+        expect(receipt).not.toHaveProperty('txHash');
+        expect(node.steps()).toEqual([[7]]);
+        expect(await channel()).toMatchObject({ sealed: true, settledOnChain: 100n });
+        expect(warnings()).toEqual([expect.stringMatching(/100 of 250 accepted base units are settled/)]);
+    });
+
+    test('the grace period of a channel somebody else sealed starts when the server sees it', async () => {
+        const node = landingNode();
+        vi.useFakeTimers();
+        const { channel, close, f } = await closableChannel(node);
+        node.chain.refundAccount = null;
+        node.chain.account = channelAccountData(f, 1_000n, ChannelStatus.Sealed, { settled: 250n });
+        const seen = Math.floor(Date.now() / 1_000);
+        await close();
+        expect(Number((await channel()).sealedAt) - seen).toBeLessThan(5);
+
+        const { settleClose } = createSessionServer(methodParameters(f, node.rpc));
+        vi.setSystemTime((seen + 899) * 1_000);
+        expect((await settleClose(f.channel.address)).sealed).toBe(false);
+        expect(node.sent).toHaveLength(0);
+        vi.setSystemTime((seen + 905) * 1_000);
+        expect((await settleClose(f.channel.address)).sealed).toBe(true);
+        expect(node.steps()).toEqual([[7]]);
+    });
+
+    test.each([ChannelStatus.Open, ChannelStatus.Sealed])(
+        'a channel of another mint is left alone (status %s)',
+        async status => {
+            const node = landingNode();
+            const { channel, close, f } = await closableChannel(node);
+            node.chain.refundAccount = null;
+            node.chain.account = channelAccountData(f, 1_000n, status, { mint: SYSTEM_PROGRAM });
+            await expect(close()).rejects.toThrow(/holds mint/);
+            expect(node.sent).toHaveLength(0);
+            expect((await channel()).sealedAt).toBeUndefined();
+        },
+    );
+
+    /** Settles a recorded close while `other` changes the record during the RPC call `during`. */
+    async function raced(
+        during: 'getAccountInfo' | 'getLatestBlockhash' | 'getSignatureStatuses',
+        before: Partial<ChannelState>,
+        other: Partial<ChannelState>,
+        status?: ChannelStatus,
+    ) {
+        const node = landingNode();
+        const { channel, f } = await closableChannel(node, { closeRequestedAt: 1n, idleTimeoutSeconds: 86_400 });
+        // Seeded after the method started, so that its timer stays out of this.
+        await f.store.updateChannel(f.channel.address, current => ({ ...current!, ...before }));
+        if (before.pendingSettlement) node.land(before.pendingSettlement.signature);
+        node.chain.refundAccount = null;
+        if (status !== undefined) node.chain.account = channelAccountData(f, 1_000n, status);
+        const call = node.rpc[during] as (...args: unknown[]) => { send(): Promise<unknown> };
+        let record: ChannelState | undefined;
+        const rpc = {
+            ...node.rpc,
+            [during]: (...args: unknown[]) => ({
+                send: async () => {
+                    record ??= await f.store.updateChannel(f.channel.address, now => ({ ...now!, ...other }));
+                    return await call(...args).send();
+                },
+            }),
+        };
+        const server = createSessionServer(methodParameters(f, rpc));
+        const [result] = await Promise.allSettled([server.settleClose(f.channel.address)]);
+        expect(node.sent).toHaveLength(0);
+        expect(await channel()).toEqual(record);
+        return result;
+    }
+
+    const payout = { lastValidBlockHeight: 2_000n, signature: 'payout' };
+    test.each<[string, () => Partial<ChannelState>]>([
+        ['paid out', () => ({ sealed: true })],
+        ['sealed', () => ({ sealedAt: BigInt(Math.floor(Date.now() / 1_000)) - 100n })],
+        ['about to be sealed', () => ({ pendingSettlement: payout })],
+    ])('a seal seen on-chain does not overwrite a record another close has %s', async (_, other) => {
+        await raced('getAccountInfo', {}, other(), ChannelStatus.Sealed);
+    });
+
+    test('a close that another one overtook sends no second seal', async () => {
+        const result = await raced('getLatestBlockhash', {}, { sealedAt: 1n });
+        expect(result).toMatchObject({ reason: { message: expect.stringMatching(/sealed by another close/) } });
+    });
+
+    test('a seal found late does not drop the payout another pass has sent', async () => {
+        const signature = getBase58Decoder().decode(new Uint8Array(64).fill(7));
+        const pendingSettlement = { lastValidBlockHeight: 2_000n, sealedAt: 1n, signature };
+        const other = { pendingSettlement: payout, sealedAt: 1n, settledSignature: signature };
+        const result = await raced('getSignatureStatuses', { pendingSettlement }, other);
+        expect(result.status).toBe('fulfilled');
+    });
+
+    test('no payout is sent while the node shows the channel unsealed, or not at all', async () => {
+        const { f, node, onChain, settle, usable } = await deferredChannel();
+        node.chain.refundAccount = usable;
+        onChain(ChannelStatus.Open);
+        await expect(settle()).rejects.toThrow(/does not show channel/);
+
+        onChain(ChannelStatus.Sealed);
+        const rpc = {
+            ...node.rpc,
+            getAccountInfo: (account: string, config: { commitment: string }) =>
+                config.commitment === 'confirmed'
+                    ? { send: () => Promise.reject(new TypeError('fetch failed')) }
+                    : node.rpc.getAccountInfo(account),
+        };
+        const server = createSessionServer(methodParameters(f, rpc));
+        await expect(server.settleClose(f.channel.address)).rejects.toThrow('fetch failed');
+        expect(node.sent).toHaveLength(1);
+    });
+
+    test('without an open slot, a deleted channel counts as paid out only from a node that saw its seal', async () => {
+        const { node, settle } = await deferredChannel(landingNode(), { openSlot: undefined });
+        node.chain.account = null;
+        const signature = node.sent[0]!;
+        for (const history of [
+            [],
+            [{ err: null, signature: 'other', slot: 315n }],
+            [{ err: null, signature, slot: node.chain.finalizedSlot + 1n }],
+        ]) {
+            node.chain.history = history;
+            await expect(settle()).rejects.toThrow(/does not show channel/);
+        }
+        node.chain.history = [{ err: null, signature, slot: node.chain.finalizedSlot }];
+        expect((await settle()).sealed).toBe(true);
+        expect(node.sent).toHaveLength(1);
+    });
+
+    test('two passes at once send one payout', async () => {
+        const { channel, node, settle, usable } = await deferredChannel();
+        node.chain.refundAccount = usable;
+        const results = await Promise.allSettled([settle(), settle()]);
+        expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+        expect(node.steps()).toEqual([[4], [7]]);
+        expect((await channel()).sealed).toBe(true);
+    });
+
+    test('a V2 channel is sealed first and paid out with its hooks later', async () => {
+        const programId = (await generateKeyPairSigner()).address;
+        const { node, settle, usable } = await deferredChannel(landingNode(), {
+            channelHooks: { postDistribute: { entrypoint: [1, 2, 3, 4, 5, 6, 7, 8], programId } },
+            channelVersion: 2,
+        });
+        node.chain.refundAccount = usable;
+        expect((await settle()).sealed).toBe(true);
+        expect(node.steps()).toEqual([[4], [12]]);
+        expect(decodeSent(node.wires[1]!).at(-1)!.accounts).toContain(programId);
+    });
+
+    test('settleClose drives a recorded close, and only that', async () => {
+        const node = landingNode();
+        const { channel, f } = await closableChannel(node);
+        const server = createSessionServer(methodParameters(f, node.rpc));
+        await expect(server.settleClose(f.channel.address)).rejects.toThrow(/not requested/);
+        await f.store.updateChannel(f.channel.address, current => ({ ...current!, closeRequestedAt: 1n }));
+        expect((await server.settleClose(f.channel.address)).sealed).toBe(true);
+        expect((await server.settleClose(f.channel.address)).sealed).toBe(true);
+        expect(node.steps()).toEqual([[4, 7]]);
+        expect((await channel()).sealed).toBe(true);
+    });
+});
+
 // ── verify() — operator-vs-client close authorization ────────────────────
 
 describe('session() verify() close authorization', () => {
@@ -1556,7 +1996,7 @@ describe('session() verify() close authorization', () => {
     async function operatorFixture(rpcOptions: { sendErrors?: number } = {}) {
         const f = await makeFixture();
         const operator = await generateKeyPairSigner();
-        const mock = mockRpc(rpcOptions);
+        const mock = mockRpc({ refundAccount: await refundAccountOf(f), ...rpcOptions });
         const method = makeMethod(f, mock.rpc, {
             operatorVoucherSigner: operator,
             voucherSigner: 'operator',
