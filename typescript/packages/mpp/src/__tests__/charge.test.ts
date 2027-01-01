@@ -2335,6 +2335,30 @@ test('pull: giving the claim back leaves a grant that began meanwhile', async ()
     expect(await store.get(consumedSignatureKey(signature))).toEqual(granting);
 });
 
+test('pull: a claim that cannot be given back leaves the payment in progress', async () => {
+    const { credential, pay, sends, transaction } = await unresolvedCharge(() => undefined);
+    const { id, request } = credential.challenge;
+    const legacyKey = legacyConsumedSignatureKey(transactionSignatureFromBase64(transaction));
+    const held = {
+        binding: JSON.stringify({ challengeId: id ?? null, request }),
+        leaseUntil: Date.now() + 60_000,
+        state: 'pending',
+    };
+    const atomic = store as unknown as { update: (...args: unknown[]) => Promise<unknown> };
+    const update = atomic.update.bind(store);
+    let storeDown = false;
+    vi.spyOn(atomic, 'update').mockImplementation(async (...args) => {
+        // A previous-release replica holds the payment; the store fails right after.
+        if (storeDown) throw new Error('store unavailable');
+        if (args[0] !== legacyKey) return await update(...args);
+        await store.put(legacyKey, held);
+        storeDown = true;
+        return await update(...args);
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    expect(sends()).toBe(0);
+});
+
 test.each([
     { at: 'sendTransaction', body: { error: { code: -32002, data: { err: 'AlreadyProcessed' }, message: 'sent' } } },
     { at: 'sendTransaction', body: { error: { code: -32005, message: 'node is behind' } } },

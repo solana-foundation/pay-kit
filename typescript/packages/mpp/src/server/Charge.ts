@@ -1100,7 +1100,7 @@ async function verifyTransaction(
         // the ledger key is given back.
         const legacyClaim = await claimReplayKey(store, legacyKey, replayBinding);
         if (legacyClaim !== 'reserved') {
-            await releaseReplayKey(store, replayKey, replayBinding);
+            await releaseReplayKey(store, replayKey, replayBinding).catch(unresolved);
             if (legacyClaim === 'pending') {
                 throw new SettlementInProgressError();
             }
