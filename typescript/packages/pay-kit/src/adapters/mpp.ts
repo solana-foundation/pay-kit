@@ -6,7 +6,7 @@ import type { ProtocolAdapter } from '../adapter.js';
 import type { AcceptsEntry } from '../challenge.js';
 import { requireMint, resolveCoin } from '../coin.js';
 import type { PayKitConfig } from '../config.js';
-import { InvalidProofError } from '../errors.js';
+import { InvalidProofError, SettlementInProgressError } from '../errors.js';
 import type { Gate } from '../gate.js';
 import type { Payment } from '../payment.js';
 import { caip2, toSolanaNetwork } from '../protocol.js';
@@ -128,6 +128,7 @@ export function createMppAdapter(config: PayKitConfig): ProtocolAdapter {
                             ...(config.mpp.html ? { html: true } : {}),
                             network,
                             recipient: gate.payTo,
+                            recoverExpired: true,
                             rpcUrl: config.rpcUrl,
                             ...signer,
                             ...(splits.length > 0 ? { splits: [...splits] } : {}),
@@ -228,7 +229,9 @@ export function createMppAdapter(config: PayKitConfig): ProtocolAdapter {
             headers.set('accept', 'application/json');
             const result = await handlerFor(gate)(new Request(request.url, { headers, method: request.method }));
             if (result.status === 402) {
-                throw new InvalidProofError(...(await problemOf(result.challenge)));
+                const problem = await problemOf(result.challenge);
+                if (result.challenge.status === 409) throw new SettlementInProgressError(problem[1]);
+                throw new InvalidProofError(...problem);
             }
             const sealed = result.withReceipt(new Response(null));
             const receiptHeader = sealed.headers.get('payment-receipt');

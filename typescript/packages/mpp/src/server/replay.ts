@@ -5,7 +5,9 @@ import { withKeyLock } from './keyLock.js';
 type AtomicStore = Store.Store & {
     update?<T>(
         key: string,
-        fn: (current: unknown) => { op: 'noop'; result: T } | { op: 'set'; result: T; value: unknown },
+        fn: (
+            current: unknown,
+        ) => { op: 'delete'; result: T } | { op: 'noop'; result: T } | { op: 'set'; result: T; value: unknown },
     ): Promise<T>;
 };
 
@@ -188,6 +190,12 @@ export async function confirmLegacyForGrant(
     });
 }
 
+/** Whether a grant began for the record: its payment was seen on chain. */
+export async function hasBegunGrant(store: Store.Store, key: string): Promise<boolean> {
+    const current = await store.get(key);
+    return isReplayRecord(current) && current.state === 'granting';
+}
+
 /**
  * Whether the confirmed legacy key was confirmed by the grant the ledger
  * record has in progress: this release's own unfinished grant.
@@ -210,6 +218,23 @@ export async function ownsConfirmedLegacy(
         ledger.grant !== undefined &&
         legacy.grant === ledger.grant
     );
+}
+
+/** Give back a claim whose payment was never sent. `false` if the record is no longer this claim. */
+export async function releaseReplayKey(store: Store.Store, key: string, binding: string): Promise<boolean> {
+    const owned = (current: unknown) =>
+        isReplayRecord(current) && current.binding === binding && current.state === 'pending';
+    const atomicStore = store as AtomicStore;
+    if (typeof atomicStore.update === 'function') {
+        return await atomicStore.update(key, current =>
+            owned(current) ? { op: 'delete', result: true } : { op: 'noop', result: false },
+        );
+    }
+    return await withKeyLock(key, async () => {
+        if (!owned(await store.get(key))) return false;
+        await store.delete(key);
+        return true;
+    });
 }
 
 /** Mark a challenge-bound subscription proof as fully verified and receipt-ready. */
@@ -252,8 +277,8 @@ export function legacyConsumedSignatureKey(signature: string): string {
  * Whether `signature` is held under the legacy MPP charge key only, by a
  * replica running the previous release or by this one before it upgraded.
  * This release's own claims hold the ledger key too, so they are not
- * reported. Read only and fail closed: such a signature stays consumed, it is
- * never migrated or claimed again.
+ * reported. Push mode reads it and fails closed: such a signature stays
+ * consumed. Pull mode may recover it once its lease lapsed.
  */
 export async function consumedBeforeLedger(store: Store.Store, signature: string): Promise<boolean> {
     if ((await store.get(consumedSignatureKey(signature))) !== null) return false;

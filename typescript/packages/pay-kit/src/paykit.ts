@@ -6,7 +6,7 @@ import { Charge, X402Upto } from './adapters/x402-upto.js';
 import type { AcceptsEntry, Challenge } from './challenge.js';
 import { resolveCoin } from './coin.js';
 import { configure, type ConfigureParams, type PayKitConfig } from './config.js';
-import { ConfigurationError, InvalidProofError } from './errors.js';
+import { ConfigurationError, InvalidProofError, SettlementInProgressError } from './errors.js';
 import { type ExpressRoutesApp, GATE_METADATA, introspectExpressRoutes } from './express-routes.js';
 import { Gate } from './gate.js';
 import {
@@ -65,13 +65,14 @@ export type OpenApiOptions = { readonly info?: OpenApiInfo; readonly serviceInfo
 
 /**
  * The request did not carry a valid payment; respond with `response`.
- * `status` is the HTTP status of `response`: 402, or 400 for a malformed
- * request (an x402 payment missing a required `payment-identifier` id).
+ * `status` is the HTTP status of `response`: 402, 400 for a malformed request
+ * (an x402 payment missing a required `payment-identifier` id), or 409 while
+ * the payment may still land. A 409 offers no challenge.
  */
 export type PaymentDenied = {
     readonly challenge: Challenge;
     readonly response: Response;
-    readonly status: 400 | 402;
+    readonly status: 400 | 402 | 409;
 };
 
 /**
@@ -296,7 +297,11 @@ export async function createPayKit<const P extends PricingDef = PricingDef>(
         return Gate.create({ ...params, name: 'inline' }, defaults);
     }
 
-    function render402(challenge: Challenge, body: Record<string, unknown>, status: 400 | 402 = 402): Response {
+    function render402(
+        challenge: Challenge,
+        body: Record<string, unknown>,
+        status: PaymentDenied['status'] = 402,
+    ): Response {
         return new Response(JSON.stringify(body), {
             headers: { ...challenge.headers, 'content-type': 'application/json' },
             status,
@@ -373,6 +378,19 @@ export async function createPayKit<const P extends PricingDef = PricingDef>(
             payments.set(request, payment);
             return granted(payment, () => Promise.resolve(payment.settlementHeaders));
         } catch (error) {
+            if (error instanceof SettlementInProgressError) {
+                const challenge: Challenge = {
+                    accepts: [],
+                    headers: { 'cache-control': 'no-store', 'retry-after': '1' },
+                    resource: new URL(request.url).pathname,
+                };
+                const body = { accepts: [], code: error.code, detail: error.message };
+                return {
+                    challenge,
+                    response: render402(challenge, body, error.httpStatus),
+                    status: error.httpStatus,
+                };
+            }
             if (!(error instanceof InvalidProofError)) throw error;
             // Say why, to browsers too: a clean payment page would hide that a
             // payment was made, and it may have reached the chain. Reloading

@@ -87,6 +87,17 @@ export class PaymentIdentifierError extends InvalidProofError {
     }
 }
 
+/**
+ * The credential's payment may already be on chain. Rendered as HTTP 409
+ * without a challenge: the client repeats the same credential, where paying a
+ * new challenge could pay twice.
+ */
+export class SettlementInProgressError extends PayKitError {
+    override name = 'SettlementInProgressError';
+    readonly httpStatus = 409;
+    readonly code = 'settlement_in_progress';
+}
+
 /** The client requested a payment protocol this server does not accept. Rendered as HTTP 406. */
 export class ProtocolNotSupportedError extends PayKitError {
     override name = 'ProtocolNotSupportedError';

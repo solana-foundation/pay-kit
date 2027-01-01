@@ -7,7 +7,8 @@ import {
     type TransactionPartialSigner,
 } from '@solana/kit';
 import { findAssociatedTokenPda } from '@solana-program/token';
-import { Method, Receipt, Store } from 'mppx';
+import { Challenge, type Credential, Errors, Method, PaymentRequest, Receipt, Store } from 'mppx';
+import { Transport } from 'mppx/server';
 
 import {
     ASSOCIATED_TOKEN_PROGRAM,
@@ -49,9 +50,11 @@ import {
     consumedBeforeLedger,
     consumedSignatureKey,
     consumeReplayKey,
+    hasBegunGrant,
     inspectReplayKey,
     legacyConsumedSignatureKey,
     ownsConfirmedLegacy,
+    releaseReplayKey,
 } from './replay.js';
 
 /**
@@ -97,6 +100,7 @@ export function charge(parameters: charge.Parameters) {
         html: htmlEnabled = false,
         tokenProgram: configuredTokenProgram,
         network = 'mainnet',
+        recoverExpired = false,
         store = Store.memory(),
         splits,
         signer,
@@ -156,10 +160,37 @@ export function charge(parameters: charge.Parameters) {
         );
     }
 
+    // mppx refuses an expired challenge before `verify` runs. Such a credential
+    // goes through `authorize` instead, which looks its payment up.
+    const expiredCredentials = new WeakMap<Request, { credential: Credential.Credential; secretKey?: string }>();
+
     const method = Method.toServer<
         typeof Methods.charge,
         { readonly currency: string; readonly methodDetails: Record<string, never>; readonly recipient: string }
     >(Methods.charge, {
+        async authorize({ challenge, input }) {
+            const expired = expiredCredentials.get(input);
+            if (!expired) return undefined;
+            const { credential, secretKey } = expired;
+            const issued = credential.challenge;
+            if (!secretKey || !Challenge.verify(issued, { secretKey }) || !isSameRoute(issued, challenge)) {
+                throw new Errors.InvalidChallengeError({ id: issued.id });
+            }
+            const payload = Methods.charge.schema.credential.payload.parse(credential.payload);
+            const cred = { ...credential, payload } as unknown as CredentialPayload;
+            return {
+                receipt: await verifyTransaction(
+                    cred,
+                    cred.challenge.request,
+                    rpcUrl,
+                    recipient,
+                    store,
+                    signer,
+                    network,
+                ),
+            };
+        },
+
         defaults: {
             currency: currency ?? 'sol',
             methodDetails: {},
@@ -188,6 +219,12 @@ export function charge(parameters: charge.Parameters) {
                   },
               }
             : undefined,
+
+        preflight({ input, secretKey }) {
+            const expired = expiredCredentials.get(input);
+            if (expired) expired.secretKey = secretKey;
+            return undefined;
+        },
 
         async request({ credential, request }) {
             // Always build the request from the route's options + server config.
@@ -237,6 +274,8 @@ export function charge(parameters: charge.Parameters) {
 
         stableBinding: chargeStableBinding,
 
+        ...(recoverExpired ? { transport: recoveryTransport(expiredCredentials) } : {}),
+
         async verify({ credential }) {
             const cred = credential as unknown as CredentialPayload;
             const challenge = cred.challenge.request;
@@ -274,6 +313,42 @@ function chargeStableBinding(request: ChallengeRequest) {
         methodDetails,
         recipient: request.recipient,
     };
+}
+
+function isSameRoute(issued: Challenge.Challenge, current: Challenge.Challenge): boolean {
+    const binding = ({ intent, method, opaque, realm, request }: Challenge.Challenge) =>
+        PaymentRequest.serialize({
+            ...(JSON.parse(JSON.stringify(chargeStableBinding(request as ChallengeRequest))) as object),
+            route: [method, intent, realm, opaque ?? null],
+        });
+    return binding(issued) === binding(current);
+}
+
+/** HTTP, with expired transaction credentials set aside and no challenge on a 409. */
+function recoveryTransport(expired: WeakMap<Request, { credential: Credential.Credential }>) {
+    const http = Transport.http();
+    return Transport.from({
+        ...http,
+        getCredential(input: Request) {
+            const credential = http.getCredential(input);
+            const { expires } = credential?.challenge ?? {};
+            const { type } = (credential?.payload ?? {}) as { type?: unknown };
+            if (!credential || type !== 'transaction' || !expires || Date.parse(expires) >= Date.now()) {
+                return credential;
+            }
+            expired.set(input, { credential });
+            return null;
+        },
+        async respondChallenge(options) {
+            const html = expired.has(options.input) ? undefined : options.html;
+            const response = await http.respondChallenge({ ...options, html });
+            if (response.status === 409) {
+                response.headers.delete('www-authenticate');
+                response.headers.set('retry-after', '1');
+            }
+            return response;
+        },
+    });
 }
 
 // ── Split validation (issuance, audit #21) ──
@@ -929,7 +1004,10 @@ async function verifyTransaction(
     // payment. Servers should verify ATA existence before signing or factor rent
     // into pricing to mitigate this drain vector.
     if (signer) {
-        txToSend = await coSignBase64Transaction(signer, clientTxBase64);
+        // Its signature names the payment: without it an earlier send cannot be looked up.
+        txToSend = await coSignBase64Transaction(signer, clientTxBase64).catch(error => {
+            throw inProgress('a transaction the fee payer could not sign', error);
+        });
     }
 
     // Every signature must verify before the signature is claimed or the
@@ -939,78 +1017,112 @@ async function verifyTransaction(
     // signature.
     await assertTransactionSignaturesVerify(txToSend);
     const signature = transactionSignatureFromBase64(txToSend);
-    if (await consumedBeforeLedger(store, signature)) {
-        throw new Error('Transaction signature already consumed');
-    }
+    // What the store or the node failed to tell is no outcome.
+    const unresolved = (error: unknown): never => {
+        throw inProgress(signature, error);
+    };
     const replayKey = consumedSignatureKey(signature);
     // The same record under the previous release's key, so a replica still on
     // that release sees this settlement (and settles an identical retry the
     // same way) during a rolling upgrade.
     const legacyKey = legacyConsumedSignatureKey(signature);
     const replayBinding = JSON.stringify({ challengeId: credential.challenge.id ?? null, request: challenge });
-    const replayStatus = await inspectReplayKey(store, replayKey, replayBinding);
+    let replayStatus = await inspectReplayKey(store, replayKey, replayBinding).catch(unresolved);
+    if (replayStatus === 'available') {
+        // A replica on the previous release holds only its own key. It settles
+        // the payment while its lease lives; after that it is recovered here.
+        replayStatus = await inspectReplayKey(store, legacyKey, replayBinding).catch(unresolved);
+        if (replayStatus === 'pending') throw new SettlementInProgressError();
+    }
     if (replayStatus === 'conflict' || replayStatus === 'retry') {
         throw new Error('Transaction signature already consumed');
     }
-    if (replayStatus === 'pending') throw new Error('Transaction settlement is already in progress; retry shortly');
+    // An earlier presentation of this credential may have sent it. Once it
+    // landed every presentation may go on: consumeReplayKey grants it to one.
+    const outcome = replayStatus === 'available' ? undefined : await lookUpPayment(rpcUrl, signature);
+    if (
+        outcome === 'missing' &&
+        replayStatus === 'expired' &&
+        !(await hasBegunGrant(store, replayKey).catch(unresolved))
+    ) {
+        // The lease outlives the blockhash, so it can no longer land. Once a
+        // grant began it did land, and the node only lost sight of it.
+        throw new Error('Transaction was never confirmed');
+    }
+    if (outcome && outcome !== 'landed') throw new SettlementInProgressError();
 
     if (replayStatus === 'expired') {
         // Recovery is confirmation-only: an ambiguous send must never reopen
         // the reservation or trigger a blind rebroadcast. A crash after reserving
         // but before sending therefore cannot recover here. If never broadcast,
         // no funds were spent; the client needs a fresh payment challenge.
-        const recoveryClaim = await claimReplayKey(store, replayKey, replayBinding);
+        const recoveryClaim = await claimReplayKey(store, replayKey, replayBinding).catch(unresolved);
         if (recoveryClaim === 'conflict' || recoveryClaim === 'retry') {
             throw new Error('Transaction signature already consumed');
         }
         if (recoveryClaim === 'pending') {
-            throw new Error('Transaction settlement is already in progress; retry shortly');
+            throw new SettlementInProgressError();
         }
-        const legacyClaim = await claimReplayKey(store, legacyKey, replayBinding);
-        // A confirmed legacy key is this grant's own unfinished step when the
-        // ledger record says a grant began: the retry finishes it.
+        const legacyClaim = await claimReplayKey(store, legacyKey, replayBinding).catch(unresolved);
         // A confirmed legacy key is this grant's own unfinished step only when
         // it carries the id of the grant the ledger record has in progress; a
         // previous-release replica confirms it without one.
         const ownUnfinishedGrant =
-            legacyClaim === 'retry' && (await ownsConfirmedLegacy(store, replayKey, legacyKey, replayBinding));
+            legacyClaim === 'retry' &&
+            (await ownsConfirmedLegacy(store, replayKey, legacyKey, replayBinding).catch(unresolved));
         if (legacyClaim === 'conflict' || (legacyClaim === 'retry' && !ownUnfinishedGrant)) {
             throw new Error('Transaction signature already consumed');
         }
         if (legacyClaim === 'pending') {
-            throw new Error('Transaction settlement is already in progress; retry shortly');
+            throw new SettlementInProgressError();
         }
     } else if (replayStatus === 'available') {
+        // An expired challenge only finishes a payment it already started.
+        const { expires } = credential.challenge;
+        if (expires && Date.parse(expires) < Date.now()) throw new Errors.PaymentExpiredError({ expires });
         // Only a transaction with no prior settlement state reaches preflight
         // and broadcast. Exact-wire retries recover by signature above, even
         // after their blockhash or account-state preconditions have changed.
-        await simulateTransaction(rpcUrl, txToSend);
-        const replayClaim = await claimReplayKey(store, replayKey, replayBinding);
+        await simulateTransaction(rpcUrl, txToSend).catch(async error => {
+            // It also fails once another presentation of this credential sent the transaction.
+            const now = await inspectReplayKey(store, replayKey, replayBinding).catch(unresolved);
+            throw now === 'pending' ? inProgress(signature, error) : error;
+        });
+        const replayClaim = await claimReplayKey(store, replayKey, replayBinding).catch(unresolved);
         if (replayClaim === 'conflict' || replayClaim === 'retry') {
             throw new Error('Transaction signature already consumed');
         }
         if (replayClaim === 'pending') {
-            throw new Error('Transaction settlement is already in progress; retry shortly');
+            throw new SettlementInProgressError();
         }
         // Nothing is sent until the previous release's key is held too: a
         // replica on that release that claimed it first owns the payment, and
         // the ledger key is given back.
         const legacyClaim = await claimReplayKey(store, legacyKey, replayBinding);
         if (legacyClaim !== 'reserved') {
-            await store.delete(replayKey);
+            await releaseReplayKey(store, replayKey, replayBinding);
             if (legacyClaim === 'pending') {
-                throw new Error('Transaction settlement is already in progress; retry shortly');
+                throw new SettlementInProgressError();
             }
             throw new Error('Transaction signature already consumed');
         }
         // Retain pending state if the RPC accepted the send but lost its response.
-        await broadcastTransaction(rpcUrl, txToSend);
+        await broadcastTransaction(rpcUrl, txToSend).catch(async error => {
+            if (!(error instanceof PreflightRejectedError)) return unresolved(error);
+            // Never forwarded, so the same credential may try again.
+            if (await releaseReplayKey(store, replayKey, replayBinding)) {
+                await releaseReplayKey(store, legacyKey, replayBinding);
+            }
+            throw error;
+        });
     }
 
-    await waitForConfirmation(rpcUrl, signature);
+    if (!outcome) await waitForConfirmation(rpcUrl, signature);
 
     // Verify the confirmed transaction matches the challenge.
-    await verifyOnChain(rpcUrl, signature, challenge, recipient);
+    const tx = await fetchTransaction(rpcUrl, signature).catch(unresolved);
+    if (!tx) return unresolved('confirmed transaction is not retrievable yet');
+    await verifyOnChain(tx, challenge, recipient);
     // One grant per payment across both releases. The ledger record is
     // marked as granting under a grant id first. The previous release's key
     // is then confirmed with that id in one atomic step: the single-winner
@@ -1019,13 +1131,12 @@ async function verifyTransaction(
     // is someone else's grant. A failure before the ledger key below leaves a
     // state the retry can finish; the ledger transition picks one winner
     // among this release's requests.
-    const grant = await beginGrantReplayKey(store, replayKey, replayBinding);
-    if (!grant || !(await confirmLegacyForGrant(store, legacyKey, replayBinding, grant))) {
-        throw new Error('Transaction signature already consumed');
-    }
-    if (!(await consumeReplayKey(store, replayKey, replayBinding))) {
-        throw new Error('Transaction signature already consumed');
-    }
+    const granted = await (async () => {
+        const grant = await beginGrantReplayKey(store, replayKey, replayBinding);
+        if (!grant || !(await confirmLegacyForGrant(store, legacyKey, replayBinding, grant))) return false;
+        return await consumeReplayKey(store, replayKey, replayBinding);
+    })().catch(unresolved);
+    if (!granted) throw new Error('Transaction signature already consumed');
 
     return Receipt.from({
         method: 'solana',
@@ -1059,7 +1170,9 @@ async function verifySignature(
         throw new Error('Transaction signature already consumed');
     }
 
-    await verifyOnChain(rpcUrl, signature, challenge, recipient);
+    const tx = await fetchTransaction(rpcUrl, signature);
+    if (!tx) throw new Error('Transaction not found or not yet confirmed');
+    await verifyOnChain(tx, challenge, recipient);
 
     // Failed verification must not burn a valid payment. Shared stores with
     // update() coordinate replicas; legacy stores are single-process only.
@@ -1079,9 +1192,7 @@ async function verifySignature(
 
 // ── Shared on-chain verification ──
 
-async function verifyOnChain(rpcUrl: string, signature: string, challenge: ChallengeRequest, recipient: string) {
-    const tx = await fetchTransaction(rpcUrl, signature);
-    if (!tx) throw new Error('Transaction not found or not yet confirmed');
+async function verifyOnChain(tx: ParsedTransaction, challenge: ChallengeRequest, recipient: string) {
     assertReportedTransactionVersion(tx.version);
     // The RPC returns whatever version it was asked for; the challenge's
     // accepted set decides, and MPP refuses legacy messages.
@@ -1439,6 +1550,7 @@ function stringField(info: Record<string, unknown>, ...keys: string[]): string |
 /** Credential payload from the mppx framework. */
 type CredentialPayload = {
     challenge: {
+        expires?: string;
         id?: string;
         request: ChallengeRequest;
     };
@@ -1544,6 +1656,64 @@ async function simulateTransaction(rpcUrl: string, base64Tx: string): Promise<vo
     }
 }
 
+/**
+ * The payment may already be on chain: the client repeats the same credential.
+ * A fresh challenge could make it pay twice.
+ */
+class SettlementInProgressError extends Errors.PaymentError {
+    override readonly name = 'SettlementInProgressError';
+    override readonly status = 409;
+    readonly title = 'Settlement Already In Progress';
+    readonly type = 'https://paymentauth.org/problems/settlement-in-progress';
+
+    constructor() {
+        super('Transaction settlement is already in progress; retry the same credential shortly');
+    }
+}
+
+function inProgress(signature: string, cause: unknown): SettlementInProgressError {
+    console.warn(`[solana-mpp] settlement of ${signature} is unresolved:`, cause);
+    return new SettlementInProgressError();
+}
+
+/** The node refused the transaction in preflight and did not forward it. */
+class PreflightRejectedError extends Error {}
+
+/** JSON-RPC code of a `sendTransaction` that failed its preflight simulation. */
+const PREFLIGHT_FAILURE = -32002;
+
+/** Looks `signature` up in the node's history. Throws if it landed and failed. */
+async function lookUpPayment(rpcUrl: string, signature: string): Promise<'landed' | 'missing' | 'unknown'> {
+    const status = await fetchSignatureStatus(rpcUrl, signature, { searchTransactionHistory: true }).catch(
+        () => undefined,
+    );
+    if (status === null) return 'missing';
+    if (status?.confirmationStatus !== 'confirmed' && status?.confirmationStatus !== 'finalized') return 'unknown';
+    if (status.err) throw new Error(`Transaction failed: ${JSON.stringify(status.err)}`);
+    return 'landed';
+}
+
+async function fetchSignatureStatus(
+    rpcUrl: string,
+    signature: string,
+    ...options: readonly [] | readonly [{ searchTransactionHistory: true }]
+) {
+    const response = await fetch(rpcUrl, {
+        body: JSON.stringify({
+            id: 1,
+            jsonrpc: '2.0',
+            method: 'getSignatureStatuses',
+            params: [[signature], ...options],
+        }),
+        headers: { 'Content-Type': 'application/json' },
+        method: 'POST',
+    });
+    const data = (await response.json()) as {
+        result?: { value: ({ confirmationStatus: string; err: unknown } | null)[] };
+    };
+    return data.result?.value?.[0];
+}
+
 async function broadcastTransaction(rpcUrl: string, base64Tx: string): Promise<string> {
     const response = await fetch(rpcUrl, {
         body: JSON.stringify({
@@ -1558,10 +1728,16 @@ async function broadcastTransaction(rpcUrl: string, base64Tx: string): Promise<s
         method: 'POST',
     });
     const data = (await response.json()) as {
-        error?: { message: string };
+        error?: { code?: number; data?: { err?: unknown }; message: string };
         result?: string;
     };
-    if (data.error) throw new Error(`RPC error: ${data.error.message}`);
+    if (data.error) {
+        const message = `RPC error: ${data.error.message}`;
+        // An already processed transaction was sent before: look it up instead.
+        const processed = data.error.data?.err === 'AlreadyProcessed' || /already been processed/i.test(message);
+        const rejected = data.error.code === PREFLIGHT_FAILURE && !processed;
+        throw rejected ? new PreflightRejectedError(message) : new Error(message);
+    }
     if (!data.result) throw new Error('No signature returned from sendTransaction');
     return data.result;
 }
@@ -1598,22 +1774,8 @@ export function interpretPostTimeoutStatus(status: { err: unknown } | null, rpcE
 async function waitForConfirmation(rpcUrl: string, signature: string, timeoutMs = 30_000) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
-        const response = await fetch(rpcUrl, {
-            body: JSON.stringify({
-                id: 1,
-                jsonrpc: '2.0',
-                method: 'getSignatureStatuses',
-                params: [[signature]],
-            }),
-            headers: { 'Content-Type': 'application/json' },
-            method: 'POST',
-        });
-        const data = (await response.json()) as {
-            result?: {
-                value: ({ confirmationStatus: string; err: unknown } | null)[];
-            };
-        };
-        const status = data.result?.value?.[0];
+        // A failed read is no outcome: the payment may still land.
+        const status = await fetchSignatureStatus(rpcUrl, signature).catch(() => undefined);
         if (status) {
             if (status.err) {
                 throw new Error(`Transaction failed: ${JSON.stringify(status.err)}`);
@@ -1638,11 +1800,7 @@ async function waitForConfirmation(rpcUrl: string, signature: string, timeoutMs 
         case 'failed':
             throw new Error(`Transaction landed on-chain but failed: ${outcome.detail}`);
         case 'timeout':
-            throw new Error(
-                outcome.detail
-                    ? `Transaction confirmation timeout (status recovery failed: ${outcome.detail})`
-                    : 'Transaction confirmation timeout',
-            );
+            throw inProgress(signature, outcome.detail ?? 'confirmation timeout');
     }
 }
 
@@ -1712,6 +1870,13 @@ export declare namespace charge {
         network?: 'devnet' | 'localnet' | 'mainnet-beta' | 'mainnet' | (string & {});
         /** Base58-encoded recipient public key that receives payments. */
         recipient: string;
+        /**
+         * Finish a payment whose confirmation was lost when its credential comes
+         * back after the challenge expired; otherwise mppx answers with a new
+         * challenge and the client pays twice. HTTP only: it replaces the
+         * transport configured on `Mppx.create`.
+         */
+        recoverExpired?: boolean;
         /** Custom RPC URL. Defaults to public RPC for the selected network. */
         rpcUrl?: string;
         /**
