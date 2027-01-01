@@ -30,6 +30,7 @@ export {
     createMemorySessionStore,
     type ListChannelsFilter,
     type PendingDelivery,
+    type PendingSettlement,
     type ProcessedUse,
     type SessionStore,
 } from './session/store.js';

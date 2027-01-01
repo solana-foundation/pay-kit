@@ -21,6 +21,7 @@ import {
     createTransactionMessage,
     generateKeyPairSigner,
     getBase64EncodedWireTransaction,
+    getBase58Decoder,
     getBase64Codec,
     getCompiledTransactionMessageDecoder,
     getCompiledTransactionMessageEncoder,
@@ -31,11 +32,16 @@ import {
     pipe,
     setTransactionMessageFeePayer,
     setTransactionMessageLifetimeUsingBlockhash,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_NODE_UNHEALTHY,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+    SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED,
+    SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+    SolanaError,
     verifySignature,
 } from '@solana/kit';
 import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction } from '@solana-program/compute-budget';
 import { findAssociatedTokenPda } from '@solana-program/token';
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { reencodeAsV1, VALID_SESSION_V1_CONFIG } from './reencode-v1.js';
 
@@ -48,6 +54,7 @@ import {
     buildTopUpInstruction,
     PAYMENT_CHANNELS_PROGRAM_ID,
     type ServerInstruction,
+    transactionSignatureFromWire,
 } from '../server/session/on-chain.js';
 import { type ChannelState, createMemorySessionStore, type SessionStore } from '../server/session/store.js';
 import { buildAndSignWireTransaction } from '../server/session/wire-tx.js';
@@ -56,6 +63,17 @@ const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 // resolveStablecoinMint('USDC', 'devnet')
 const USDC_DEVNET_MINT = '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU';
 const BLOCKHASH = 'EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N';
+
+/** What Kit throws when a node refuses a transaction at preflight. */
+function preflightFailure(
+    cause:
+        | typeof SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED
+        | typeof SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND = SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND,
+): Error {
+    return new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE, {
+        cause: new SolanaError(cause),
+    } as never);
+}
 
 // ── Fixtures ──────────────────────────────────────────────────────────────
 
@@ -130,7 +148,7 @@ function mockRpc(
             send: () => {
                 if (sendErrors > 0) {
                     sendErrors -= 1;
-                    return Promise.reject(new Error('blockhash not found'));
+                    return Promise.reject(preflightFailure());
                 }
                 sent.push(wire);
                 return Promise.resolve(`MockSig${sent.length}`);
@@ -194,7 +212,7 @@ async function seedChannel(f: Fixture, overrides: Partial<ChannelState> = {}): P
  * with the given confirmed deposit — served to `submitTopUpTx`'s
  * post-confirm re-check.
  */
-function channelAccountData(f: Fixture, deposit: bigint): string {
+function channelAccountData(f: Fixture, deposit: bigint, status = ChannelStatus.Open): string {
     const data = getChannelEncoder().encode({
         authorizedSigner: address(f.sessionSigner.address),
         bump: 255,
@@ -211,7 +229,7 @@ function channelAccountData(f: Fixture, deposit: bigint): string {
         rentPayer: address(f.payer.address),
         salt: 7n,
         settlement: { payoutWatermark: 0n, settled: 0n },
-        status: Number(ChannelStatus.Open),
+        status: Number(status),
         version: 1,
     });
     return getBase64Codec().decode(data as Uint8Array);
@@ -1163,7 +1181,7 @@ describe('session() verify() close retry', () => {
         // pending, and the voucher watermark survives untouched.
         await expect(
             verify(method, makeCred(f, { action: 'close', channelId: f.channel.address, voucher })),
-        ).rejects.toThrow(/blockhash not found/);
+        ).rejects.toThrow(/simulation failed/i);
         let state = await f.store.getChannel(f.channel.address);
         expect(state?.closeRequestedAt).toBeDefined();
         expect(state?.sealed).toBe(false);
@@ -1185,6 +1203,323 @@ describe('session() verify() close retry', () => {
             verify(method, makeCred(f, { action: 'close', channelId: f.channel.address, voucher })),
         ).rejects.toThrow(/sealed/);
         expect(sent).toHaveLength(1);
+    });
+});
+
+/**
+ * A node whose settlements land, fail or vanish as told. `send` answers a
+ * settlement; `statuses` holds what the chain knows, by signature.
+ */
+function settlementNode(send: (signature: string, attempt: number) => Promise<string>) {
+    const mock = mockRpc();
+    const sent: string[] = [];
+    const statuses = new Map<string, { confirmationStatus: string | null; err: unknown; slot: bigint }>();
+    const chain: {
+        account: string | null;
+        blockHeight: bigint;
+        finalizedSlot: bigint;
+        history: { err: unknown }[];
+        owner: string;
+    } = {
+        account: null,
+        blockHeight: 1_000n,
+        finalizedSlot: 315n,
+        history: [{ err: null }],
+        owner: PAYMENT_CHANNELS_PROGRAM_ID,
+    };
+    const rpc = {
+        ...mock.rpc,
+        getAccountInfo: () => ({
+            send: () =>
+                Promise.resolve({
+                    context: { slot: chain.finalizedSlot },
+                    value: chain.account === null ? null : { data: [chain.account, 'base64'], owner: chain.owner },
+                }),
+        }),
+        getLatestBlockhash: () => ({
+            send: () =>
+                Promise.resolve({
+                    context: { slot: 314n },
+                    value: { blockhash: BLOCKHASH, lastValidBlockHeight: chain.blockHeight + 150n },
+                }),
+        }),
+        getSignatureStatuses: (signatures: readonly string[]) => ({
+            send: () => Promise.resolve({ value: signatures.map(signature => statuses.get(signature) ?? null) }),
+        }),
+        getSignaturesForAddress: () => ({ send: () => Promise.resolve(chain.history) }),
+        sendTransaction: (wire: string) => ({
+            send: () => {
+                const signature = transactionSignatureFromWire(wire);
+                sent.push(signature);
+                return send(signature, sent.length);
+            },
+        }),
+    };
+    const land = (signature: string, err: unknown = null, confirmationStatus: string | null = 'confirmed') =>
+        void statuses.set(signature, { confirmationStatus, err, slot: 315n });
+    return { chain, land, rpc, sent };
+}
+
+/** A channel with an accepted 250-unit voucher, and a way to close it. */
+async function closableChannel(node: ReturnType<typeof settlementNode>, overrides: Partial<ChannelState> = {}) {
+    const f = await makeFixture();
+    const active = new ActiveSession({ channelId: f.channel.address, signer: f.sessionSigner });
+    const voucher = await active.prepareVoucher(250n);
+    await seedChannel(f, {
+        cumulative: 250n,
+        highestVoucherExpiresAt: BigInt(voucher.voucher.expiresAt ?? 0),
+        highestVoucherSignature: voucher.signature,
+        ...overrides,
+    });
+    const method = makeMethod(f, node.rpc);
+    const close = () => verify(method, makeCred(f, { action: 'close', channelId: f.channel.address, voucher }));
+    const channel = async () => (await f.store.getChannel(f.channel.address))!;
+    return { channel, close, f, method };
+}
+
+const realSetTimeout = globalThis.setTimeout;
+
+/** Advances the fake clock until `done`. Signing runs on real time, so each step yields to it. */
+async function elapseUntil(done: () => Promise<boolean> | boolean): Promise<void> {
+    while (!(await done())) {
+        await vi.advanceTimersByTimeAsync(1_000);
+        await new Promise(resolve => realSetTimeout(resolve, 2));
+    }
+}
+
+/** The result of a close that waits out the confirmation timeout. */
+async function outcomeOf<T>(work: Promise<T>): Promise<PromiseSettledResult<T>> {
+    let result: PromiseSettledResult<T> | undefined;
+    void Promise.allSettled([work]).then(([settled]) => (result = settled));
+    await elapseUntil(() => result !== undefined);
+    return result!;
+}
+
+describe('session() seals a channel only by a settlement that landed', () => {
+    afterEach(() => vi.useRealTimers());
+
+    test('control: a confirmed settlement seals the channel', async () => {
+        const node = settlementNode(signature => {
+            node.land(signature);
+            return Promise.resolve(signature);
+        });
+        const { channel, close } = await closableChannel(node);
+
+        const receipt = await close();
+        expect(receipt).toMatchObject({ status: 'success', txHash: node.sent[0] });
+
+        expect(await channel()).toMatchObject({ sealed: true, settledOnChain: 250n, settledSignature: node.sent[0] });
+        expect((await channel()).pendingSettlement).toBeUndefined();
+    });
+
+    test('a settlement that never confirms does not seal; one that lands late is found, not sent again', async () => {
+        vi.useFakeTimers();
+        const node = settlementNode(signature => Promise.resolve(signature));
+        const { channel, close } = await closableChannel(node);
+
+        expect(await outcomeOf(close())).toMatchObject({ status: 'rejected' });
+        expect(await channel()).toMatchObject({ pendingSettlement: { signature: node.sent[0] }, sealed: false });
+
+        // It can still land, up to its last valid block: a retry sends nothing.
+        node.chain.blockHeight += 150n;
+        await expect(close()).rejects.toThrow(/in progress/);
+        for (const level of ['processed', null]) {
+            node.land(node.sent[0]!, null, level);
+            await expect(close()).rejects.toThrow(/in progress/);
+        }
+
+        node.land(node.sent[0]!);
+        const receipt = await close();
+        expect(receipt).toMatchObject({ status: 'success', txHash: node.sent[0] });
+        expect(await channel()).toMatchObject({ sealed: true, settledSignature: node.sent[0] });
+        expect(node.sent).toHaveLength(1);
+    });
+
+    test.each([
+        { answer: () => new TypeError('fetch failed'), name: 'was lost' },
+        {
+            answer: () => preflightFailure(SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED),
+            name: 'says already processed',
+        },
+    ])('a settlement that landed seals the channel when the send answer $name', async ({ answer }) => {
+        const node = settlementNode(signature => {
+            node.land(signature);
+            return Promise.reject(answer());
+        });
+        const { channel, close } = await closableChannel(node);
+
+        const receipt = await close();
+        expect(receipt).toMatchObject({ status: 'success', txHash: node.sent[0] });
+        expect(await channel()).toMatchObject({ sealed: true, settledSignature: node.sent[0] });
+    });
+
+    test.each([
+        { name: 'expired', then: (node: ReturnType<typeof settlementNode>) => void (node.chain.blockHeight += 151n) },
+        {
+            name: 'failed on-chain',
+            then: (node: ReturnType<typeof settlementNode>) => node.land(node.sent[0]!, { InstructionError: [1, 0] }),
+        },
+    ])('a settlement that $name is replaced by a new one', async ({ then }) => {
+        vi.useFakeTimers();
+        const node = settlementNode((signature, attempt) => {
+            if (attempt === 2) node.land(signature);
+            return Promise.resolve(signature);
+        });
+        const { channel, close, f } = await closableChannel(node);
+        expect(await outcomeOf(close())).toMatchObject({ status: 'rejected' });
+        then(node);
+        // The stub's blockhash never changes, so the second settlement needs other bytes.
+        await f.store.updateChannel(f.channel.address, current => ({ ...current!, rentPayer: f.merchant.address }));
+
+        await expect(close()).resolves.toMatchObject({ status: 'success' });
+
+        expect(node.sent).toHaveLength(2);
+        expect(await channel()).toMatchObject({ sealed: true, settledSignature: node.sent[1] });
+    });
+
+    test('a settlement refused by an unhealthy node is sent again at once', async () => {
+        const node = settlementNode((signature, attempt) => {
+            if (attempt === 1) {
+                return Promise.reject(
+                    new SolanaError(SOLANA_ERROR__JSON_RPC__SERVER_ERROR_NODE_UNHEALTHY, {
+                        __serverMessage: 'Node is behind',
+                        numSlotsBehind: 200n,
+                    } as never),
+                );
+            }
+            node.land(signature);
+            return Promise.resolve(signature);
+        });
+        const { channel, close } = await closableChannel(node);
+
+        await expect(close()).rejects.toThrow();
+        expect((await channel()).pendingSettlement).toBeUndefined();
+        await close();
+        expect((await channel()).sealed).toBe(true);
+    });
+
+    test('a sent settlement whose status names no level does not seal the channel yet', async () => {
+        vi.useFakeTimers();
+        const node = settlementNode(signature => {
+            node.land(signature, null, null);
+            return Promise.resolve(signature);
+        });
+        const { channel, close } = await closableChannel(node);
+
+        expect(await outcomeOf(close())).toMatchObject({ status: 'rejected' });
+        expect(await channel()).toMatchObject({ pendingSettlement: { signature: node.sent[0] }, sealed: false });
+        node.land(node.sent[0]!);
+        expect(await close()).toMatchObject({ txHash: node.sent[0] });
+    });
+
+    test.each([
+        { account: ChannelStatus.Distributed, finalizedSlot: 315n, name: 'distributed', sealed: true },
+        { account: null, finalizedSlot: 314n + 1_501n, name: 'gone after the open window', sealed: true },
+        { account: null, finalizedSlot: 314n + 1_500n, name: 'not seen by the node yet', sealed: false },
+        { account: null, finalizedSlot: 5_000n, history: [], name: 'unknown to another cluster', sealed: false },
+        { account: null, finalizedSlot: 5_000n, history: [{ err: {} }], name: 'never opened', sealed: false },
+        { account: 'dust', finalizedSlot: 5_000n, name: 'gone, with SOL sent to its address', sealed: true },
+        { account: ChannelStatus.Open, finalizedSlot: 5_000n, name: 'open', sealed: false },
+        { account: ChannelStatus.Sealed, finalizedSlot: 5_000n, name: 'sealed but not paid out', sealed: false },
+    ])('after a refusal, a channel that is $name on-chain: sealed $sealed', async ({ account, sealed, ...at }) => {
+        const node = settlementNode(() => Promise.reject(preflightFailure()));
+        const { channel, close, f } = await closableChannel(node);
+        node.chain.finalizedSlot = at.finalizedSlot;
+        if (at.history) node.chain.history = at.history;
+        if (account === 'dust') Object.assign(node.chain, { account: '', owner: SYSTEM_PROGRAM });
+        else if (typeof account === 'number') node.chain.account = channelAccountData(f, 1_000n, account);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+        const [result] = await Promise.allSettled([close()]);
+        const warnings = warn.mock.calls.length;
+        warn.mockRestore();
+
+        expect(result.status).toBe(sealed ? 'fulfilled' : 'rejected');
+        // Somebody else closed it, so the server does not know what the payer got back.
+        if (result.status === 'fulfilled') expect(result.value).not.toHaveProperty('refunded');
+        const state = await channel();
+        expect(state.sealed).toBe(sealed);
+        expect(state.settledSignature).toBeUndefined();
+        expect(state.settledOnChain).toBe(0n);
+        expect(warnings).toBe(sealed ? 1 : 0);
+    });
+
+    test('two closes at once send one settlement', async () => {
+        // The first send is answered only after the other close has given up or sent as well.
+        let release = () => {};
+        const otherCloseDone = new Promise<void>(resolve => (release = resolve));
+        const node = settlementNode(async (signature, attempt) => {
+            if (attempt === 2) release();
+            await otherCloseDone;
+            node.land(signature);
+            return signature;
+        });
+        // Both closes read the channel before either stores its settlement.
+        const blockhash = node.rpc.getLatestBlockhash;
+        let bothRead = () => {};
+        const read = new Promise<void>(resolve => (bothRead = resolve));
+        let reads = 0;
+        node.rpc.getLatestBlockhash = () => ({
+            send: async () => {
+                if (++reads === 2) bothRead();
+                await read;
+                return await blockhash().send();
+            },
+        });
+        const { channel, close } = await closableChannel(node);
+        const closes = [close(), close()];
+        for (const attempt of closes) attempt.catch(release);
+
+        const results = await Promise.allSettled(closes);
+
+        expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+        expect(node.sent).toHaveLength(1);
+        expect((await channel()).sealed).toBe(true);
+    });
+
+    test.each(['idle', 'requested'] as const)('a refused %s close is driven again without the payer', async kind => {
+        vi.useFakeTimers();
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const node = settlementNode((signature, attempt) => {
+            if (attempt === 1) return Promise.reject(preflightFailure());
+            node.land(signature);
+            return Promise.resolve(signature);
+        });
+        const { channel, close } = await closableChannel(node, { idleTimeoutSeconds: kind === 'idle' ? 2 : 86_400 });
+        if (kind === 'requested') await expect(close()).rejects.toThrow(/simulation failed/i);
+
+        await elapseUntil(() => node.sent.length === 1);
+        expect(await channel()).toMatchObject({ closeRequestedAt: expect.any(BigInt), sealed: false });
+
+        await elapseUntil(async () => (await channel()).sealed);
+        expect(node.sent).toHaveLength(2);
+        expect(await channel()).toMatchObject({ sealed: true, settledSignature: node.sent[1] });
+        warn.mockRestore();
+    });
+
+    test('a settlement left behind by an earlier process is found at start', async () => {
+        const node = settlementNode(signature => Promise.resolve(signature));
+        const signature = getBase58Decoder().decode(new Uint8Array(64).fill(7));
+        node.land(signature);
+        const { channel } = await closableChannel(node, {
+            closeRequestedAt: 1n,
+            pendingSettlement: { lastValidBlockHeight: 1n, signature },
+        });
+
+        await vi.waitFor(async () => expect((await channel()).sealed).toBe(true));
+        expect((await channel()).settledSignature).toBe(signature);
+        expect(node.sent).toHaveLength(0);
+    });
+
+    test('a close left behind by an earlier process is settled at start', async () => {
+        const node = settlementNode(signature => {
+            node.land(signature);
+            return Promise.resolve(signature);
+        });
+        const { channel } = await closableChannel(node, { closeRequestedAt: 1n });
+
+        await vi.waitFor(async () => expect((await channel()).sealed).toBe(true));
+        expect(node.sent).toHaveLength(1);
     });
 });
 

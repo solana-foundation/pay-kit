@@ -12,11 +12,15 @@ import {
 
 import type { ServerInstruction } from './on-chain.js';
 
-interface RpcWithBlockhash {
+/** A blockhash and the last block height at which a transaction using it can land. */
+export interface BlockhashLifetime {
+    readonly blockhash: Blockhash;
+    readonly lastValidBlockHeight: bigint;
+}
+
+export interface RpcWithBlockhash {
     getLatestBlockhash: (config?: { commitment?: 'confirmed' | 'finalized' | 'processed' }) => {
-        send: () => Promise<{
-            value: { blockhash: Blockhash; lastValidBlockHeight: bigint };
-        }>;
+        send: () => Promise<{ value: BlockhashLifetime }>;
     };
 }
 
@@ -35,6 +39,15 @@ export async function buildAndSignWireTransaction(
     instructions: readonly ServerInstruction[],
 ): Promise<string> {
     const { value: latestBlockhash } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send();
+    return await signWireTransaction(latestBlockhash, signer, instructions);
+}
+
+/** {@link buildAndSignWireTransaction} for a blockhash the caller already holds. */
+export async function signWireTransaction(
+    latestBlockhash: BlockhashLifetime,
+    signer: TransactionSigner,
+    instructions: readonly ServerInstruction[],
+): Promise<string> {
     const message = pipe(
         createTransactionMessage({ version: 0 }),
         m => setTransactionMessageFeePayerSigner(signer, m),

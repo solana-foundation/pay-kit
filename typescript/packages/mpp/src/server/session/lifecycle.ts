@@ -1,11 +1,15 @@
 import type { SessionStore } from './store.js';
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/** Delay before a close that did not settle is driven again. Mirrors Python `_SETTLE_RETRY_SECONDS`. */
+const CLOSE_RETRY_DELAY_MS = 60_000;
 
 /** Idle-close watchdog backed by persisted channel activity. */
 export interface Lifecycle {
     /** Cancel the idle timer for `channelId`. */
     removeChannel(channelId: string): void;
+    /** Drive a recorded close again after a delay, because it did not settle. */
+    retryClose(channelId: string): void;
     /** Cancel every outstanding timer. */
     shutdown(): void;
     /** Reset the idle timer using the channel's negotiated timeout. */
@@ -13,8 +17,10 @@ export interface Lifecycle {
 }
 
 /**
- * Creates an idle watchdog that restores open channels from the store and
- * atomically rechecks their activity before beginning close.
+ * Creates an idle watchdog that restores unsealed channels from the store and
+ * atomically rechecks their activity before beginning close. A recorded close
+ * is driven until the channel is sealed: `closeOnIdle` rejects when it did not
+ * settle, and a close left behind by an earlier process is driven at once.
  */
 export function createLifecycle(
     store: SessionStore,
@@ -22,6 +28,7 @@ export function createLifecycle(
     idleTimeoutMs: number,
 ): Lifecycle {
     const timers = new Map<string, NodeJS.Timeout>();
+    let stopped = false;
 
     function clear(channelId: string): void {
         const handle = timers.get(channelId);
@@ -35,9 +42,13 @@ export function createLifecycle(
         timers.delete(channelId);
         let shouldClose = false;
         let nextDeadline: number | undefined;
-        await store.updateChannel(channelId, current => {
+        const updated = store.updateChannel(channelId, current => {
             if (!current) throw new Error(`Channel ${channelId} not found`);
-            if (current.sealed || current.closeRequestedAt !== undefined) return current;
+            if (current.sealed) return current;
+            if (current.closeRequestedAt !== undefined) {
+                shouldClose = true;
+                return current;
+            }
             const timeoutSeconds = current.idleTimeoutSeconds;
             if (!timeoutSeconds || !current.lastActivityAt) return current;
             const deadline = current.lastActivityAt + timeoutSeconds * 1_000;
@@ -48,14 +59,37 @@ export function createLifecycle(
             shouldClose = true;
             return { ...current, closeRequestedAt: BigInt(Math.floor(Date.now() / 1_000)) };
         });
+        try {
+            await updated;
+        } catch {
+            // A removed channel is done. Otherwise the store failed, and
+            // nothing else would look at this channel again.
+            const removed = await store.getChannel(channelId).then(
+                state => !state,
+                () => false,
+            );
+            // Activity in the meantime has set a timer of its own.
+            if (!removed && !timers.has(channelId)) retryClose(channelId);
+            return;
+        }
         if (nextDeadline !== undefined) {
             schedule(channelId, nextDeadline);
         } else if (shouldClose) {
-            await closeOnIdle(channelId);
+            try {
+                await closeOnIdle(channelId);
+            } catch {
+                retryClose(channelId);
+            }
         }
     }
 
+    function retryClose(channelId: string): void {
+        schedule(channelId, Date.now() + CLOSE_RETRY_DELAY_MS);
+    }
+
     function schedule(channelId: string, deadlineMs: number): void {
+        clear(channelId);
+        if (stopped) return;
         const remainingMs = deadlineMs - Date.now();
         if (remainingMs <= 0) {
             void closeIfIdle(channelId).catch(() => undefined);
@@ -76,26 +110,42 @@ export function createLifecycle(
         void store
             .getChannel(channelId)
             .then(state => {
-                if (!state || state.sealed || state.closeRequestedAt !== undefined) return;
+                if (!state || state.sealed) return;
+                if (state.closeRequestedAt !== undefined) return retryClose(channelId);
                 const seconds = state.idleTimeoutSeconds ?? fallbackSeconds;
                 if (!seconds || seconds <= 0) return;
                 schedule(channelId, (state.lastActivityAt ?? Date.now()) + seconds * 1_000);
             })
-            .catch(() => undefined);
+            // The retry checks the channel's activity again before it closes.
+            .catch(() => retryClose(channelId));
     }
 
-    void store
-        .listChannels({ sealed: false })
-        .then(channels => {
-            for (const channel of channels) scheduleFromStore(channel.channelId);
-        })
-        .catch(() => undefined);
+    let restoreTimer: NodeJS.Timeout | undefined;
+    function restore(): void {
+        void store.listChannels({ sealed: false }).then(
+            channels => {
+                for (const channel of channels) {
+                    if (channel.closeRequestedAt === undefined) scheduleFromStore(channel.channelId);
+                    else schedule(channel.channelId, Date.now());
+                }
+            },
+            () => {
+                if (stopped) return;
+                restoreTimer = setTimeout(restore, CLOSE_RETRY_DELAY_MS);
+                if (typeof restoreTimer.unref === 'function') restoreTimer.unref();
+            },
+        );
+    }
+    restore();
 
     return {
         removeChannel(channelId) {
             clear(channelId);
         },
+        retryClose,
         shutdown() {
+            stopped = true;
+            clearTimeout(restoreTimer);
             for (const handle of timers.values()) clearTimeout(handle);
             timers.clear();
         },

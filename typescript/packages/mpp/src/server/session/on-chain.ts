@@ -49,7 +49,7 @@ import {
     resolveStablecoinMint,
     validateNetwork,
 } from '../../constants.js';
-import { fetchChannel } from '../../generated/payment-channels/accounts/channel.js';
+import { fetchChannel, getChannelDecoder } from '../../generated/payment-channels/accounts/channel.js';
 import { getDistributeInstruction } from '../../generated/payment-channels/instructions/distribute.js';
 import {
     getOpenInstruction,
@@ -1354,10 +1354,56 @@ export interface ConfirmSignatureOptions {
     readonly commitment?: 'confirmed' | 'finalized' | undefined;
     /** Delay between status polls in ms. Defaults to 1_000. */
     readonly pollIntervalMs?: number | undefined;
+    /** Do not accept a status that names no confirmation level. */
+    readonly requireLevel?: boolean | undefined;
     /** Optional abort signal to cancel the wait early. */
     readonly signal?: AbortSignal | undefined;
     /** Total time budget in ms. Defaults to 30_000, or 60_000 when finalized. */
     readonly timeoutMs?: number | undefined;
+}
+
+/** The reads {@link isChannelPaidOut} needs. */
+export interface ChannelAccountRpc {
+    getAccountInfo(
+        address: Address,
+        config: { readonly commitment: 'finalized'; readonly encoding: 'base64' },
+    ): {
+        send(): Promise<{
+            context: { slot: bigint };
+            value: { data: readonly [string, string]; owner: Address } | null;
+        }>;
+    };
+    getSignaturesForAddress(
+        address: Address,
+        config: { readonly commitment: 'finalized'; readonly limit: number },
+    ): { send(): Promise<ReadonlyArray<{ readonly err: unknown }>> };
+}
+
+/**
+ * Whether a channel has been paid out on-chain: it is `DISTRIBUTED`, or its
+ * account is gone. The program deletes the account only after the open window,
+ * so a missing account counts only from a node that is past that window; before
+ * it, the node may simply not have seen the `open`. The node must also know a
+ * transaction of the channel: one on another cluster misses the account too.
+ */
+export async function isChannelPaidOut(
+    rpc: ChannelAccountRpc,
+    channelId: string,
+    openSlot: bigint | undefined,
+): Promise<boolean> {
+    const { context, value } = await rpc
+        .getAccountInfo(address(channelId), { commitment: 'finalized', encoding: 'base64' })
+        .send();
+    // SOL sent to a deleted channel leaves an account of the System Program.
+    if (!value || value.owner === SYSTEM_PROGRAM_ADDRESS) {
+        if (openSlot === undefined || context.slot <= openSlot + OPEN_SLOT_WINDOW) return false;
+        const history = await rpc
+            .getSignaturesForAddress(address(channelId), { commitment: 'finalized', limit: 1_000 })
+            .send();
+        return history.some(transaction => transaction.err === null);
+    }
+    const channel = getChannelDecoder().decode(getBase64Codec().encode(value.data[0]));
+    return channel.status === Number(ChannelStatus.Distributed);
 }
 
 /**
@@ -1390,7 +1436,11 @@ export async function waitForSignatureConfirmation(args: {
             const slot = status.slot;
             if (finalized) {
                 if (level === 'finalized') return { slot };
-            } else if (level === undefined || level === null || level === 'confirmed' || level === 'finalized') {
+            } else if (
+                level === 'confirmed' ||
+                level === 'finalized' ||
+                ((level === undefined || level === null) && !args.options?.requireLevel)
+            ) {
                 // RPC endpoints that omit confirmationStatus only report a
                 // status once the tx landed — treat that as confirmed.
                 return { slot };
