@@ -1676,6 +1676,7 @@ describe('session() keeps the refund of a payer whose token account cannot take 
         const node = landingNode();
         const { channel, close, f } = await closableChannel(node, { deposit });
         node.chain.refundAccount = account && (await refundAccountOf(f, account));
+        node.chain.account = channelAccountData(f, deposit);
 
         expect(await close()).toMatchObject({ refunded, txHash: node.sent[0] });
         expect(node.steps()).toEqual([[4, 7]]);
@@ -1689,6 +1690,14 @@ describe('session() keeps the refund of a payer whose token account cannot take 
         const { close, f } = await closableChannel(node, { deposit: 250n });
         node.chain.refundAccount = null;
         node.chain.account = channelAccountData(f, 400n);
+        await close();
+        expect(node.steps()).toEqual([[4]]);
+    });
+
+    test('a top-up is not ruled out while the channel cannot be read', async () => {
+        const node = landingNode();
+        const { close } = await closableChannel(node, { deposit: 250n });
+        node.chain.refundAccount = null;
         await close();
         expect(node.steps()).toEqual([[4]]);
     });

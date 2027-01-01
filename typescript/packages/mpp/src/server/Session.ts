@@ -2167,15 +2167,16 @@ async function nextSettlementStep(
         payerRefundBlocker(rpc, { mint: config.resolvedMint, payer, tokenProgram: config.tokenProgram });
 
     if (sealedAt === undefined) {
-        // A top-up this server did not see is refunded too.
+        // A top-up this server did not see is refunded too. Without the channel
+        // it cannot be ruled out, so the account is looked at in any case.
         const deposit = channel && channel.deposit > state.deposit ? channel.deposit : state.deposit;
         const refund = deposit - state.cumulative;
-        if (refund <= 0n) return 'settle';
+        if (channel && refund <= 0n) return 'settle';
         const blocked = await blocker().catch((error: unknown) => `could not be read (${errorMessage(error)})`);
         if (blocked === undefined) return 'settle';
         console.warn(
             `[solana-mpp] Channel ${channelId}: the token account of payer ${payer} ${blocked}. ` +
-                `Sealing without the payout, which waits until the refund of ${refund} base units can be paid.`,
+                `Sealing without the payout, which waits until the refund can be paid (${refund} base units are known).`,
         );
         return 'seal';
     }
