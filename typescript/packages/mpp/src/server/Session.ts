@@ -5,9 +5,13 @@ import {
     createSignableMessage,
     createSolanaRpc,
     getBase58Decoder,
+    isSolanaError,
     isTransactionPartialSigner,
     type MessagePartialSigner,
     type Signature,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_NODE_UNHEALTHY,
+    SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+    SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED,
     type TransactionPartialSigner,
     type TransactionSigner,
 } from '@solana/kit';
@@ -20,6 +24,8 @@ import {
     verifySessionAuthentication,
 } from '../client/Session.js';
 import { defaultTokenProgramForCurrency, resolveStablecoinMint, stablecoinSymbolForCurrency } from '../constants.js';
+import type { Channel } from '../generated/payment-channels/accounts/channel.js';
+import { ChannelStatus } from '../generated/payment-channels/types/channelStatus.js';
 import * as Methods from '../Methods.js';
 import {
     type ChannelHooks,
@@ -44,31 +50,37 @@ import { advertisedTransactionVersions, type TransactionVersion } from '../utils
 import { coSignBase64Transaction } from '../utils/transactions.js';
 import { createLifecycle, type Lifecycle } from './session/lifecycle.js';
 import {
+    type ChannelAccountRpc,
     deriveChannelAddress,
+    isChannelPaidOut,
     OPEN_SLOT_WINDOW,
     PAYMENT_CHANNELS_PROGRAM_ID,
+    readChannel,
     type SettleRpc,
+    type SignatureStatus,
     submitOpenTx,
     submitSettleAndDistribute,
-    type SubmitSettleAndDistributeResult,
     submitTopUpTx,
     transactionSignatureFromWire,
     treasuryOwnerForNetwork,
     verifyOpenTx,
     type VerifyOpenTxExpected,
     verifyTopUpTx,
+    waitForSignatureConfirmation,
 } from './session/on-chain.js';
+import { payerRefundBlocker, type RefundAccountRpc } from './session/payer-refund.js';
 import {
     CHANNEL_STATE_SCHEMA_VERSION,
     type ChannelState,
     type CommittedDelivery,
     createMemorySessionStore,
     type PendingDelivery,
+    type PendingSettlement,
     type ProcessedUse,
     type SessionStore,
 } from './session/store.js';
 import { verifyVoucherForChannel, type VoucherVerifyResult } from './session/voucher.js';
-import { buildAndSignWireTransaction } from './session/wire-tx.js';
+import { type RpcWithBlockhash, signWireTransaction } from './session/wire-tx.js';
 
 /** Default forced-close grace period, in seconds. Mirrors Rust `payment_channels::DEFAULT_GRACE_PERIOD_SECONDS`. */
 const DEFAULT_GRACE_PERIOD_SECONDS = 900;
@@ -156,7 +168,7 @@ export function session(parameters: session.Parameters) {
         transactionVersions,
         voucherSigner,
     } = config;
-    const { currency, decimals, signer } = parameters;
+    const { signer } = parameters;
     const operatorVoucherSigner = parameters.operatorVoucherSigner;
     const lifecycleRef: { value: Lifecycle | undefined } = { value: undefined };
 
@@ -168,32 +180,22 @@ export function session(parameters: session.Parameters) {
             store,
             async channelId => {
                 try {
-                    await closeAndSettleChannel({
-                        channelId,
-                        currency,
-                        decimals,
-                        merchantSigner: signer,
-                        mint: resolvedMint,
-                        network,
-                        programId: resolvedProgramId,
-                        recipient,
-                        rentPayer: feePayerSigner?.address,
-                        rpc,
-                        splits: distributionSplits?.map(split => ({ bps: split.shareBps, recipient: split.recipient })),
-                        store,
-                        tokenProgram,
-                    });
+                    const closed = await closeAndSettleChannel(config, signer, channelId);
+                    // Sealed, but the payout still waits for the payer's account.
+                    if (closed && !closed.sealed) lifecycleRef.value?.retryClose(channelId);
                 } catch (error) {
                     // No synchronous caller to report to — surface the
                     // failure the same way Charge does for simulation
                     // errors so operators can see why a settle didn't land.
                     console.warn(`[solana-mpp] idle-close settle failed for ${channelId}:`, error);
+                    // The lifecycle drives the close again.
+                    throw error;
                 }
             },
             idleTimeoutSeconds * 1_000,
         );
     }
-    const server = buildSessionServer(config, lifecycleRef);
+    const server = buildSessionServer(config, lifecycleRef, signer);
     // Receipts `verify` produced for a replayed request, read by `respond`
     // for the same request (mppx hands it the object `verify` returned).
     const replayedReceipts = new WeakSet<Receipt.Receipt>();
@@ -806,6 +808,15 @@ export interface SessionServer {
         idempotencyKey: string,
         amount?: bigint,
     ): Promise<OperatorCharge>;
+    /**
+     * Take the next on-chain step of a recorded close: settle it, or pay out a
+     * channel whose payout waits for the payer's token account (`sealedAt` set,
+     * not yet `sealed`). `session()` does this on a timer; a host without a
+     * long-running process calls it on a schedule for every channel of
+     * `store.listChannels({ closePending: true, sealed: false })`. That needs a
+     * durable store: the in-memory default forgets outstanding payouts.
+     */
+    settleClose(channelId: string): Promise<ChannelState>;
     /** The channel store this server reads and writes. */
     readonly store: SessionStore;
     /**
@@ -842,12 +853,13 @@ export interface SessionServer {
  * ```
  */
 export function createSessionServer(parameters: session.Parameters): SessionServer {
-    return buildSessionServer(resolveSessionConfig(parameters), { value: undefined });
+    return buildSessionServer(resolveSessionConfig(parameters), { value: undefined }, parameters.signer);
 }
 
 function buildSessionServer(
     config: ResolvedSessionConfig,
     lifecycleRef: { readonly value: Lifecycle | undefined },
+    signer: TransactionPartialSigner,
 ): SessionServer {
     const { store } = config;
     return {
@@ -872,6 +884,14 @@ function buildSessionServer(
             );
             await touchLifecycle(lifecycleRef.value, store, payload.channelId);
             return charge;
+        },
+        settleClose: async channelId => {
+            const state = await store.getChannel(channelId);
+            if (!state) throw new Error(`Channel ${channelId} not found`);
+            if (!state.sealed && state.closeRequestedAt === undefined) {
+                throw new Error(`Close of channel ${channelId} was not requested`);
+            }
+            return (await closeAndSettleChannel(config, signer, channelId)) ?? state;
         },
         store,
         verifyOpenPreBroadcast: async (payload, challenge) => (await validateOpen(config, payload, challenge)).open,
@@ -1116,7 +1136,7 @@ async function handleOpen(args: HandleOpenArgs): Promise<SessionAcceptance> {
     const persisted = await config.store.updateChannel(verified.channelId, async current => {
         outcome = current ? 'replayed' : 'applied';
         if (current) {
-            if (current.sealed) {
+            if (current.sealed || current.sealedAt !== undefined) {
                 throw new Error(`Channel ${verified.channelId} is already sealed`);
             }
             if (
@@ -1742,35 +1762,31 @@ async function handleClose(args: HandleCloseArgs): Promise<Receipt.Receipt> {
     const channelId = args.payload.channelId;
     await recordClose(config, args.payload, { retrySettle: true });
 
-    let onChainSignature: string | undefined;
+    let closed: ChannelState | undefined;
     if (args.merchantSigner) {
-        const closed = await closeAndSettleChannel({
-            channelId,
-            currency: config.currency,
-            decimals: config.resolvedDecimals,
-            merchantSigner: args.merchantSigner,
-            mint: config.resolvedMint,
-            network: config.network,
-            programId: config.resolvedProgramId,
-            recipient: config.recipient,
-            rentPayer: config.feePayerSigner?.address,
-            rpc: config.rpc,
-            splits: config.distributionSplits?.map(split => ({ bps: split.shareBps, recipient: split.recipient })),
-            store: config.store,
-            tokenProgram: config.tokenProgram,
+        closed = await closeAndSettleChannel(config, args.merchantSigner, channelId).catch((error: unknown) => {
+            // The payer may not come back for a retry: the lifecycle does.
+            args.lifecycle?.retryClose(channelId);
+            throw error;
         });
-        onChainSignature = closed?.signature as unknown as string | undefined;
     }
 
-    args.lifecycle?.removeChannel(channelId);
+    if (closed && !closed.sealed) args.lifecycle?.retryClose(channelId);
+    else args.lifecycle?.removeChannel(channelId);
 
     const finalState = await config.store.getChannel(channelId);
     if (!finalState) throw new Error(`Channel ${channelId} not found after close`);
     return sessionReceipt(finalState, {
         challengeId: args.challengeId,
         externalId: args.externalId,
-        refunded: finalState.deposit - finalState.cumulative,
-        txHash: onChainSignature,
+        // Without its settlement, the channel was closed by somebody else and
+        // what the payer got back is not known. With `sealedAt`, the refund did
+        // not go out with the settlement.
+        refunded:
+            args.merchantSigner && (closed?.settledSignature === undefined || closed.sealedAt !== undefined)
+                ? undefined
+                : finalState.deposit - finalState.cumulative,
+        txHash: closed?.settledSignature,
     });
 }
 
@@ -1986,33 +2002,63 @@ async function commitDelivery(store: SessionStore, args: CommitDeliveryArgs): Pr
 // Close + settle + distribute orchestration
 // ─────────────────────────────────────────────────────────────────────
 
-interface CloseAndSettleArgs {
-    readonly channelId: string;
-    readonly currency: string;
-    readonly decimals: number | undefined;
-    readonly merchantSigner: TransactionPartialSigner;
-    readonly mint: string;
-    readonly network: string;
-    readonly programId: Address;
-    readonly recipient: string;
-    readonly rentPayer: string | undefined;
-    readonly rpc: RpcLike;
-    readonly splits: readonly { readonly bps: number; readonly recipient: string }[] | undefined;
-    readonly store: SessionStore;
-    readonly tokenProgram: string;
-}
+/** Blocks a blockhash stays valid for after the one it was fetched at (agave `MAX_PROCESSING_AGE`). */
+const BLOCKHASH_VALIDITY_BLOCKS = 150n;
+
+type SettlementRpc = ChannelAccountRpc & RefundAccountRpc & RpcWithBlockhash & SettleRpc & SignatureHistoryRpc;
 
 /**
  * Build + submit settle_and_seal (+ optional Ed25519 precompile) +
  * distribute IXs for a channel that has already flipped to
- * `closeRequestedAt`. Marks the channel as sealed on success.
+ * `closeRequestedAt`, and mark the channel sealed once that transaction is
+ * confirmed. Returns the channel's new state.
  *
- * Returns `undefined` when the channel cannot be settled (e.g. no
- * highest voucher recorded — nothing to settle).
+ * When the payer's token account cannot take the refund, only the seal is
+ * sent: the state then has `sealedAt` and is not `sealed`, and a later call
+ * sends the distribute (see {@link nextSettlementStep}).
+ *
+ * The signature is stored before the transaction is sent, so a settlement
+ * whose answer or confirmation was lost is found again by the next close.
+ * Only one settlement is outstanding at a time: while the stored one can
+ * still land, this throws and sends nothing.
+ *
+ * Returns `undefined` when the channel is not in the store.
  */
-async function closeAndSettleChannel(args: CloseAndSettleArgs): Promise<SubmitSettleAndDistributeResult | undefined> {
-    const state = await args.store.getChannel(args.channelId);
-    if (!state) return undefined;
+async function closeAndSettleChannel(
+    config: ResolvedSessionConfig,
+    merchantSigner: TransactionPartialSigner,
+    channelId: string,
+): Promise<ChannelState | undefined> {
+    const { store } = config;
+    const rpc = config.rpc as unknown as SettlementRpc;
+    let state = await store.getChannel(channelId);
+    if (!state || state.sealed) return state;
+
+    if (state.pendingSettlement) {
+        const { signature } = state.pendingSettlement;
+        const outcome = await settlementOutcome(rpc, state.pendingSettlement);
+        if (outcome === 'landed') return await recordSettlement(store, channelId, state.pendingSettlement);
+        if (outcome === 'unknown') throw new Error(`Settlement ${signature} of channel ${channelId} is in progress`);
+        await clearPendingSettlement(store, channelId, signature);
+    }
+
+    let channel: Channel | undefined;
+    try {
+        channel = await readChannel(rpc, channelId);
+    } catch (error) {
+        // The record is enough to settle, but not to pay out a sealed channel.
+        if (state.sealedAt !== undefined) throw error;
+    }
+    // A store shared with a method for another currency: its token accounts are not the ones checked here.
+    if (channel && channel.mint !== config.resolvedMint) {
+        throw new Error(`Channel ${channelId} holds mint ${channel.mint}, not ${config.resolvedMint}`);
+    }
+    if (state.sealedAt === undefined && channel?.status === Number(ChannelStatus.Sealed)) {
+        state = await recordForeignSeal(store, channelId, channel.settlement.settled);
+    }
+    const step = await nextSettlementStep(config, state, channel);
+    if (step === 'wait') return state;
+    if (step === 'paid-out') return await recordSettlement(store, channelId);
 
     let voucher: { authorizedSigner: string; signed: SignedVoucher } | undefined;
     if (state.highestVoucherSignature && state.highestVoucherExpiresAt !== undefined && state.cumulative > 0n) {
@@ -2023,7 +2069,7 @@ async function closeAndSettleChannel(args: CloseAndSettleArgs): Promise<SubmitSe
                 signatureType: 'ed25519',
                 signer: state.authorizedSigner,
                 voucher: {
-                    channelId: args.channelId,
+                    channelId,
                     cumulativeAmount: state.cumulative.toString(),
                     expiresAt: Number(state.highestVoucherExpiresAt),
                 },
@@ -2031,41 +2077,231 @@ async function closeAndSettleChannel(args: CloseAndSettleArgs): Promise<SubmitSe
         };
     }
 
-    const result = await submitSettleAndDistribute({
-        buildAndSignWireTransaction: instructions =>
-            buildAndSignWireTransaction(
-                args.rpc as unknown as Parameters<typeof buildAndSignWireTransaction>[0],
-                args.merchantSigner as unknown as TransactionSigner,
-                instructions,
-            ),
-        channelHooks: state.channelHooks,
-        channelId: args.channelId,
-        channelVersion: state.channelVersion ?? 1,
-        currency: args.currency,
-        mint: args.mint,
-        network: args.network,
-        payee: args.recipient,
-        payer: state.payer,
+    let pending: PendingSettlement | undefined;
+    let signature: Signature;
+    try {
+        const result = await submitSettleAndDistribute({
+            buildAndSignWireTransaction: async instructions => {
+                const { value: latestBlockhash } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send();
+                const wire = await signWireTransaction(
+                    latestBlockhash,
+                    merchantSigner as unknown as TransactionSigner,
+                    instructions,
+                );
+                pending = await claimSettlement(store, state, {
+                    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+                    ...(step === 'seal' ? { sealedAt: unixNow() } : {}),
+                    signature: transactionSignatureFromWire(wire),
+                });
+                return wire;
+            },
+            channelHooks: state.channelHooks,
+            channelId,
+            channelVersion: state.channelVersion ?? 1,
+            currency: config.currency,
+            mint: config.resolvedMint,
+            network: config.network,
+            payee: config.recipient,
+            payer: state.payer,
+            programId: config.resolvedProgramId,
+            rentPayer: state.rentPayer,
+            rpc,
+            signer: merchantSigner as unknown as TransactionSigner,
+            splits:
+                config.distributionSplits?.map(split => ({ bps: split.shareBps, recipient: split.recipient })) ?? [],
+            step: step === 'settle' ? undefined : step,
+            tokenProgram: config.tokenProgram,
+            voucher,
+        });
+        signature = result.signature;
+    } catch (error) {
+        if (!pending) throw error;
+        if (isSendRefusal(error)) {
+            await clearPendingSettlement(store, channelId, pending.signature);
+            // The program refuses a second settlement: an earlier one may have
+            // landed unseen, or the channel was closed without this server.
+            if (!(await isChannelPaidOut(rpc, channelId, state.openSlot).catch(() => false))) throw error;
+            console.warn(
+                `[solana-mpp] Channel ${channelId} was closed on-chain by a transaction this server did not record. ` +
+                    `Check that ${state.cumulative} base units were paid out.`,
+            );
+            return await recordSettlement(store, channelId);
+        }
+        // The answer was lost, not the transaction: it may still land.
+        signature = pending.signature as Signature;
+    }
 
-        programId: args.programId,
-        rentPayer: state.rentPayer,
-        rpc: args.rpc as unknown as SettleRpc,
-        signer: args.merchantSigner as unknown as TransactionSigner,
-        splits: args.splits ?? [],
-        tokenProgram: args.tokenProgram,
-        voucher,
+    await waitForSignatureConfirmation({
+        context: 'session settlement',
+        options: { requireLevel: true },
+        rpc,
+        signature,
     });
+    return await recordSettlement(store, channelId, { sealedAt: pending?.sealedAt, signature });
+}
 
-    await args.store.updateChannel(args.channelId, current => {
-        if (!current) throw new Error(`Channel ${args.channelId} disappeared during settle`);
+/**
+ * What to send next for an unsettled or sealed channel. The program pays
+ * `deposit - settled` back to the payer's token account when a sealed channel
+ * is distributed, and to the protocol treasury when that account cannot take
+ * it. Mirrors `payer_refund` in Rust:
+ *
+ * - `settle`: seal and distribute in one transaction.
+ * - `seal`: the account cannot take a refund that is due. An account that could
+ *   not be read counts as such: the seal secures the publisher's voucher, and
+ *   the payout follows once the account can be read.
+ * - `distribute`: the channel is sealed, and its refund can be paid, is not due
+ *   or has waited for the channel's grace period. The payer must not hold back
+ *   the publisher's money for longer than that.
+ * - `wait`: the channel is sealed and the account still cannot take the refund.
+ * - `paid-out`: somebody else distributed the sealed channel.
+ */
+async function nextSettlementStep(
+    config: ResolvedSessionConfig,
+    state: ChannelState,
+    channel: Channel | undefined,
+): Promise<'distribute' | 'paid-out' | 'seal' | 'settle' | 'wait'> {
+    const { channelId, payer, sealedAt } = state;
+    const rpc = config.rpc as unknown as SettlementRpc;
+    const blocker = () =>
+        payerRefundBlocker(rpc, { mint: config.resolvedMint, payer, tokenProgram: config.tokenProgram });
+
+    if (sealedAt === undefined) {
+        // A top-up this server did not see is refunded too. Without the channel
+        // it cannot be ruled out, so the account is looked at in any case.
+        const deposit = channel && channel.deposit > state.deposit ? channel.deposit : state.deposit;
+        const refund = deposit - state.cumulative;
+        if (channel && refund <= 0n) return 'settle';
+        const blocked = await blocker().catch((error: unknown) => `could not be read (${errorMessage(error)})`);
+        if (blocked === undefined) return 'settle';
+        console.warn(
+            `[solana-mpp] Channel ${channelId}: the token account of payer ${payer} ${blocked}. ` +
+                `Sealing without the payout, which waits until the refund can be paid (${refund} base units are known).`,
+        );
+        return 'seal';
+    }
+
+    if (await isChannelPaidOut(rpc, channelId, state.openSlot, state.settledSignature)) return 'paid-out';
+    if (channel?.status !== Number(ChannelStatus.Sealed)) {
+        throw new Error(`The node does not show channel ${channelId} as sealed`);
+    }
+    const refund = channel.payerWithdrawnAt === 0n ? channel.deposit - channel.settlement.settled : 0n;
+    const blocked = refund > 0n ? await blocker() : undefined;
+    if (blocked === undefined) return 'distribute';
+    if (unixNow() < sealedAt + BigInt(channel.gracePeriod)) return 'wait';
+    console.warn(
+        `[solana-mpp] Channel ${channelId}: the token account of payer ${payer} ${blocked} after the grace period. ` +
+            `Paying out; the refund of ${refund} base units goes to the protocol treasury.`,
+    );
+    return 'distribute';
+}
+
+interface SignatureHistoryRpc {
+    getSignatureStatuses(
+        signatures: readonly Signature[],
+        config?: { readonly searchTransactionHistory: boolean },
+    ): { send(): Promise<{ value: ReadonlyArray<SignatureStatus | null> }> };
+}
+
+/**
+ * What became of a stored settlement: `landed`, `failed` (on-chain, or it can
+ * no longer land) or `unknown`. The block height is read before the status, so
+ * a status that is missing after expiry stays missing.
+ */
+async function settlementOutcome(
+    rpc: RpcWithBlockhash & SignatureHistoryRpc,
+    pending: PendingSettlement,
+): Promise<'failed' | 'landed' | 'unknown'> {
+    const { value: latest } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send();
+    const { value } = await rpc
+        .getSignatureStatuses([pending.signature as Signature], { searchTransactionHistory: true })
+        .send();
+    const status = value[0];
+    if (status) {
+        const level = status.confirmationStatus;
+        if (level !== 'confirmed' && level !== 'finalized') return 'unknown';
+        return status.err ? 'failed' : 'landed';
+    }
+    const blockHeight = latest.lastValidBlockHeight - BLOCKHASH_VALIDITY_BLOCKS;
+    return blockHeight > pending.lastValidBlockHeight ? 'failed' : 'unknown';
+}
+
+/** Whether the node rejected a transaction instead of forwarding it. */
+function isSendRefusal(error: unknown): boolean {
+    if (isSolanaError(error, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_NODE_UNHEALTHY)) return true;
+    return (
+        isSolanaError(error, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE) &&
+        // A transport that repeated the send: the first one was taken.
+        !isSolanaError(error.cause, SOLANA_ERROR__TRANSACTION_ERROR__ALREADY_PROCESSED)
+    );
+}
+
+/** Store the settlement about to be sent, unless another close got there first. */
+async function claimSettlement(
+    store: SessionStore,
+    { channelId, sealedAt }: ChannelState,
+    pending: PendingSettlement,
+): Promise<PendingSettlement> {
+    await store.updateChannel(channelId, current => {
+        if (!current) throw new Error(`Channel ${channelId} disappeared during settle`);
+        if (current.sealed) throw new Error('Channel is already sealed');
+        if (current.pendingSettlement) {
+            throw new Error(`Settlement ${current.pendingSettlement.signature} of channel ${channelId} is in progress`);
+        }
+        if (current.sealedAt !== sealedAt) throw new Error(`Channel ${channelId} was sealed by another close`);
+        return { ...current, pendingSettlement: pending };
+    });
+    return pending;
+}
+
+/** Forget a settlement that cannot land, unless another close replaced it. */
+async function clearPendingSettlement(store: SessionStore, channelId: string, signature: string): Promise<void> {
+    await store.updateChannel(channelId, current => {
+        if (!current) throw new Error(`Channel ${channelId} disappeared during settle`);
+        if (current.sealed || current.pendingSettlement?.signature !== signature) return current;
+        return { ...current, pendingSettlement: undefined };
+    });
+}
+
+/**
+ * Record a settlement that landed: the channel is sealed, and paid out unless
+ * the settlement only sealed it. `pending` is absent when it is not known which
+ * transaction paid the channel out.
+ */
+async function recordSettlement(
+    store: SessionStore,
+    channelId: string,
+    pending?: Pick<PendingSettlement, 'sealedAt' | 'signature'>,
+): Promise<ChannelState> {
+    return await store.updateChannel(channelId, current => {
+        if (!current) throw new Error(`Channel ${channelId} disappeared during settle`);
+        const sealOnly = pending?.sealedAt !== undefined;
+        if (current.sealed || (sealOnly && current.sealedAt !== undefined)) return current;
         return {
             ...current,
-            sealed: true,
-            settledOnChain: current.cumulative,
-            settledSignature: result.signature as unknown as string,
+            pendingSettlement: undefined,
+            sealed: !sealOnly,
+            ...(sealOnly ? { sealedAt: pending.sealedAt } : {}),
+            // The payout of a sealed channel settles nothing more.
+            ...(pending === undefined || current.sealedAt !== undefined
+                ? {}
+                : { settledOnChain: current.cumulative, settledSignature: pending.signature }),
         };
     });
-    return result;
+}
+
+/** Record a channel that was sealed on-chain by a transaction this server did not record: its payout is left. */
+async function recordForeignSeal(store: SessionStore, channelId: string, settled: bigint): Promise<ChannelState> {
+    return await store.updateChannel(channelId, current => {
+        if (!current) throw new Error(`Channel ${channelId} disappeared during settle`);
+        // Another close is recording its own seal.
+        if (current.sealed || current.sealedAt !== undefined || current.pendingSettlement) return current;
+        console.warn(
+            `[solana-mpp] Channel ${channelId} was sealed on-chain by a transaction this server did not record: ` +
+                `${settled} of ${current.cumulative} accepted base units are settled.`,
+        );
+        return { ...current, sealedAt: unixNow(), settledOnChain: settled };
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2103,6 +2339,10 @@ function parseU64String(value: string, name: string): bigint {
     const parsed = BigInt(value);
     if (parsed < 0n || parsed > (1n << 64n) - 1n) throw new Error(`${name} outside u64 range`);
     return parsed;
+}
+
+function unixNow(): bigint {
+    return BigInt(Math.floor(Date.now() / 1_000));
 }
 
 function errorMessage(error: unknown): string {
@@ -2272,7 +2512,11 @@ export declare namespace session {
         readonly settlementWindowSeconds?: bigint;
         /** Merchant signer for settle_and_seal + distribute IXs. */
         readonly signer: TransactionPartialSigner;
-        /** Pluggable session store. Defaults to in-memory. */
+        /**
+         * Pluggable session store. Defaults to in-memory, which a restart
+         * empties: a payout still waiting for the payer's token account is then
+         * forgotten, and the publisher stays unpaid. Use a durable store.
+         */
         readonly store?: SessionStore;
         /** Suggested initial deposit. */
         readonly suggestedDeposit?: bigint;

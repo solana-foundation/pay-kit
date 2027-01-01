@@ -49,7 +49,7 @@ import {
     resolveStablecoinMint,
     validateNetwork,
 } from '../../constants.js';
-import { fetchChannel } from '../../generated/payment-channels/accounts/channel.js';
+import { type Channel, fetchChannel, getChannelDecoder } from '../../generated/payment-channels/accounts/channel.js';
 import { getDistributeInstruction } from '../../generated/payment-channels/instructions/distribute.js';
 import {
     getOpenInstruction,
@@ -1354,10 +1354,71 @@ export interface ConfirmSignatureOptions {
     readonly commitment?: 'confirmed' | 'finalized' | undefined;
     /** Delay between status polls in ms. Defaults to 1_000. */
     readonly pollIntervalMs?: number | undefined;
+    /** Do not accept a status that names no confirmation level. */
+    readonly requireLevel?: boolean | undefined;
     /** Optional abort signal to cancel the wait early. */
     readonly signal?: AbortSignal | undefined;
     /** Total time budget in ms. Defaults to 30_000, or 60_000 when finalized. */
     readonly timeoutMs?: number | undefined;
+}
+
+/** The reads {@link isChannelPaidOut} needs. */
+export interface ChannelAccountRpc {
+    getAccountInfo(
+        address: Address,
+        config: { readonly commitment: 'confirmed' | 'finalized'; readonly encoding: 'base64' },
+    ): {
+        send(): Promise<{
+            context: { slot: bigint };
+            value: { data: readonly [string, string]; owner: Address } | null;
+        }>;
+    };
+    getSignaturesForAddress(
+        address: Address,
+        config: { readonly commitment: 'finalized'; readonly limit: number },
+    ): { send(): Promise<ReadonlyArray<{ readonly err: unknown; readonly signature: string; readonly slot: bigint }>> };
+}
+
+/** The channel's confirmed on-chain state (of V2, the part shared with V1), or `undefined` when there is none. */
+export async function readChannel(rpc: ChannelAccountRpc, channelId: string): Promise<Channel | undefined> {
+    const { value } = await rpc
+        .getAccountInfo(address(channelId), { commitment: 'confirmed', encoding: 'base64' })
+        .send();
+    if (!value || value.owner === SYSTEM_PROGRAM_ADDRESS) return undefined;
+    return getChannelDecoder().decode(getBase64Codec().encode(value.data[0]));
+}
+
+/**
+ * Whether a channel has been paid out on-chain: it is `DISTRIBUTED`, or its
+ * account is gone. The program deletes the account only after the open window,
+ * so a missing account counts only from a node that is past that window; before
+ * it, the node may simply not have seen the `open`. The node must also know a
+ * transaction of the channel: one on another cluster misses the account too.
+ * Without `openSlot`, the account must be missing at or after the slot of
+ * `sealSignature`, the landed transaction that left the channel sealed.
+ */
+export async function isChannelPaidOut(
+    rpc: ChannelAccountRpc,
+    channelId: string,
+    openSlot: bigint | undefined,
+    sealSignature?: string,
+): Promise<boolean> {
+    const { context, value } = await rpc
+        .getAccountInfo(address(channelId), { commitment: 'finalized', encoding: 'base64' })
+        .send();
+    // SOL sent to a deleted channel leaves an account of the System Program.
+    if (!value || value.owner === SYSTEM_PROGRAM_ADDRESS) {
+        if (openSlot === undefined ? !sealSignature : context.slot <= openSlot + OPEN_SLOT_WINDOW) return false;
+        const history = await rpc
+            .getSignaturesForAddress(address(channelId), { commitment: 'finalized', limit: 1_000 })
+            .send();
+        return history.some(
+            ({ err, signature, slot }) =>
+                err === null && (openSlot !== undefined || (signature === sealSignature && slot <= context.slot)),
+        );
+    }
+    const channel = getChannelDecoder().decode(getBase64Codec().encode(value.data[0]));
+    return channel.status === Number(ChannelStatus.Distributed);
 }
 
 /**
@@ -1390,7 +1451,11 @@ export async function waitForSignatureConfirmation(args: {
             const slot = status.slot;
             if (finalized) {
                 if (level === 'finalized') return { slot };
-            } else if (level === undefined || level === null || level === 'confirmed' || level === 'finalized') {
+            } else if (
+                level === 'confirmed' ||
+                level === 'finalized' ||
+                ((level === undefined || level === null) && !args.options?.requireLevel)
+            ) {
                 // RPC endpoints that omit confirmationStatus only report a
                 // status once the tx landed — treat that as confirmed.
                 return { slot };
@@ -1557,6 +1622,13 @@ export interface SubmitSettleAndDistributeArgs {
     readonly rpc: SettleRpc;
     readonly signer: TransactionSigner;
     readonly splits: readonly { readonly bps: number; readonly recipient: string }[];
+    /**
+     * Send only the `seal` or, for a sealed channel, only the `distribute`.
+     * Defaults to both. Distributing sends the refund of a payer whose token
+     * account cannot take it to the protocol treasury; this function does not
+     * check that account.
+     */
+    readonly step?: 'distribute' | 'seal' | undefined;
     readonly tokenProgram?: string | undefined;
     readonly voucher?:
         | {
@@ -1602,39 +1674,43 @@ export async function submitSettleAndDistribute(
         throw new Error('submitSettleAndDistribute: tokenProgram or currency is required');
     }
 
-    const settle = buildSettleAndSealInstructions({
-        channelId: args.channelId,
-        merchantSigner: args.signer,
-        programId: args.programId,
-        voucher: args.voucher,
-    });
+    const instructions: ServerInstruction[] = [];
+    if (args.step !== 'distribute') {
+        const settle = buildSettleAndSealInstructions({
+            channelId: args.channelId,
+            merchantSigner: args.signer,
+            programId: args.programId,
+            voucher: args.voucher,
+        });
+        instructions.push(...settle.instructions);
+    }
+    if (args.step !== 'seal') {
+        const distribute = await buildDistributeInstruction({
+            channelHooks: args.channelHooks,
+            channelState: { channelId: args.channelId, payee: args.payee, payer: args.payer },
+            channelVersion: args.channelVersion,
+            mint: args.mint,
+            network: args.network,
+            payerAddr: args.payer,
+            programId: args.programId,
+            rentPayer: args.rentPayer,
+            splits: args.splits,
+            tokenProgram,
+        });
 
-    const distribute = await buildDistributeInstruction({
-        channelHooks: args.channelHooks,
-        channelState: { channelId: args.channelId, payee: args.payee, payer: args.payer },
-        channelVersion: args.channelVersion,
-        mint: args.mint,
-        network: args.network,
-        payerAddr: args.payer,
-        programId: args.programId,
-        rentPayer: args.rentPayer,
-        splits: args.splits,
-        tokenProgram,
-    });
-
-    const createAtas = await buildMissingAtaCreateInstructions({
-        mint: args.mint,
-        owners: {
-            payee: args.payee,
-            splitRecipients: args.splits.map(split => split.recipient),
-            treasury: treasuryOwnerForNetwork(args.network),
-        },
-        payer: args.signer,
-        rpc: args.rpc,
-        tokenProgram,
-    });
-
-    const instructions: ServerInstruction[] = [...settle.instructions, ...createAtas, distribute];
+        const createAtas = await buildMissingAtaCreateInstructions({
+            mint: args.mint,
+            owners: {
+                payee: args.payee,
+                splitRecipients: args.splits.map(split => split.recipient),
+                treasury: treasuryOwnerForNetwork(args.network),
+            },
+            payer: args.signer,
+            rpc: args.rpc,
+            tokenProgram,
+        });
+        instructions.push(...createAtas, distribute);
+    }
     const wire = await args.buildAndSignWireTransaction(instructions);
     const signature = await args.rpc.sendTransaction(wire, { encoding: 'base64' }).send();
     return { instructions, signature };

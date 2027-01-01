@@ -64,4 +64,75 @@ describe('session lifecycle', () => {
         await vi.advanceTimersByTimeAsync(timeoutSeconds * 1_000 - 2_147_483_647);
         expect(closeOnIdle).toHaveBeenCalledOnce();
     });
+
+    it('drives an idle channel again after the store failed', async () => {
+        vi.useFakeTimers();
+        const store = createMemorySessionStore();
+        const closeOnIdle = vi.fn().mockResolvedValue(undefined);
+        await seedChannel(store, 'channel-1', 2);
+        createLifecycle(store, closeOnIdle, 10_000);
+        vi.spyOn(store, 'updateChannel').mockRejectedValueOnce(new Error('store down'));
+
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(closeOnIdle).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(closeOnIdle).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['listChannels', 'getChannel'] as const)('watches a channel although %s failed at start', async read => {
+        vi.useFakeTimers();
+        const store = createMemorySessionStore();
+        const closeOnIdle = vi.fn().mockResolvedValue(undefined);
+        await seedChannel(store, 'channel-1', 2);
+        vi.spyOn(store, read).mockRejectedValueOnce(new Error('store down'));
+        createLifecycle(store, closeOnIdle, 10_000);
+
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect(closeOnIdle).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(2_001);
+        expect(closeOnIdle).toHaveBeenCalledTimes(1);
+    });
+
+    it('forgets a removed channel when the store rejects its update', async () => {
+        vi.useFakeTimers();
+        const store = createMemorySessionStore();
+        await seedChannel(store, 'channel-1', 2);
+        createLifecycle(store, vi.fn(), 10_000);
+        await vi.advanceTimersByTimeAsync(0);
+        const update = vi.spyOn(store, 'updateChannel').mockRejectedValue(new Error('no such row'));
+        vi.spyOn(store, 'getChannel').mockResolvedValue(undefined);
+
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(update).toHaveBeenCalledTimes(1);
+    });
+
+    it('drives a recorded close until it settles, and stops at shutdown', async () => {
+        vi.useFakeTimers();
+        const store = createMemorySessionStore();
+        const closeOnIdle = vi.fn().mockRejectedValue(new Error('not settled'));
+        await seedChannel(store, 'channel-1', 2);
+        const lifecycle = createLifecycle(store, closeOnIdle, 10_000);
+
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(closeOnIdle).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect(closeOnIdle).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(closeOnIdle).toHaveBeenCalledTimes(2);
+
+        // Late activity must not cancel the next attempt.
+        lifecycle.touch('channel-1', 2);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(closeOnIdle).toHaveBeenCalledTimes(3);
+
+        await store.markSealed('channel-1');
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(closeOnIdle).toHaveBeenCalledTimes(3);
+
+        await seedChannel(store, 'channel-2', 2);
+        lifecycle.retryClose('channel-2');
+        lifecycle.shutdown();
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(closeOnIdle).toHaveBeenCalledTimes(3);
+    });
 });

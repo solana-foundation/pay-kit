@@ -50,7 +50,11 @@ export function sessionManagementResponse(result: Extract<SessionResult, { statu
     }
 }
 
-/** Settle-status of a channel, read by the `/sessions/receipt/:id` poll. */
+/**
+ * Settle-status of a channel, read by the `/sessions/receipt/:id` poll.
+ * `settledSignature` can come with `sealed: false`: the voucher is settled, but
+ * the payout still waits for the payer's token account.
+ */
 export type SessionReceipt = {
     readonly channelId: string;
     readonly cumulative: string;
