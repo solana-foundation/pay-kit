@@ -14,7 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"net/http"
+	"net/http/httptrace"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	bin "github.com/gagliardetto/binary"
@@ -421,11 +425,27 @@ func SimulateTransaction(ctx context.Context, rpcClient RPCClient, tx *solana.Tr
 
 // SendTransaction submits the transaction to the cluster.
 func SendTransaction(ctx context.Context, rpcClient RPCClient, tx *solana.Transaction) (solana.Signature, error) {
-	return rpcClient.SendTransactionWithOpts(ctx, tx, rpc.TransactionOpts{
+	var asked, connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { asked.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
+	signature, err := rpcClient.SendTransactionWithOpts(ctx, tx, rpc.TransactionOpts{
 		SkipPreflight:       false,
 		PreflightCommitment: rpc.CommitmentConfirmed,
 	})
+	if err != nil && asked.Load() && !connected.Load() {
+		err = &noConnectionError{err}
+	}
+	return signature, err
 }
+
+// noConnectionError marks a send that ended before it had a connection. The
+// error itself does not tell: a deadline that ends the connect reads like one
+// that ends the wait for the answer.
+type noConnectionError struct{ error }
+
+func (e *noConnectionError) Unwrap() error { return e.error }
 
 // sendPreflightFailureCode is the JSON-RPC error code a node returns when
 // sendTransaction's preflight simulation rejects the transaction.
@@ -438,6 +458,64 @@ const sendPreflightFailureCode = -32002
 func IsPreflightRejection(err error) bool {
 	var rpcErr *jsonrpc.RPCError
 	return errors.As(err, &rpcErr) && rpcErr.Code == sendPreflightFailureCode
+}
+
+// IsRefused reports whether a sendTransaction error is a node's verdict on the
+// transaction itself: preflight (see [IsPreflightRejection]), signature
+// verification or decoding failed. It was not forwarded, and sending the same
+// bytes again does not help. A node that already processed the transaction
+// also answers with the preflight code; that is not a refusal.
+func IsRefused(err error) bool {
+	var rpcErr *jsonrpc.RPCError
+	if !errors.As(err, &rpcErr) || isAlreadyProcessed(rpcErr) {
+		return false
+	}
+	switch rpcErr.Code {
+	case sendPreflightFailureCode, -32003, -32602:
+		return true
+	}
+	return false
+}
+
+// IsNotSent reports whether an error of [SendTransaction] proves that no node took
+// the transaction: a refusal (see [IsRefused]), a denied or rate-limited
+// request, an unhealthy node, or a connection that was never made. Any other
+// error leaves it open.
+func IsNotSent(err error) bool {
+	if IsRefused(err) {
+		return true
+	}
+	var httpErr *jsonrpc.HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.Code {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+			return true
+		}
+		return false
+	}
+	var rpcErr *jsonrpc.RPCError
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case http.StatusTooManyRequests, -32429, -32005:
+			return true
+		}
+		return isRateLimit(rpcErr)
+	}
+	var noConnection *noConnectionError
+	return errors.As(err, &noConnection)
+}
+
+// isRateLimit reads the message: the client drops the HTTP status of an answer
+// with a JSON-RPC body, and providers use codes of their own.
+func isRateLimit(err *jsonrpc.RPCError) bool {
+	message := strings.ToLower(err.Message)
+	return strings.Contains(message, "rate limit") || strings.Contains(message, "request limit") ||
+		strings.Contains(message, "too many requests")
+}
+
+func isAlreadyProcessed(err *jsonrpc.RPCError) bool {
+	message := strings.ToLower(err.Message)
+	return strings.Contains(message, "already been processed") || strings.Contains(message, "already processed")
 }
 
 // FetchTransaction reads a confirmed transaction back by signature and

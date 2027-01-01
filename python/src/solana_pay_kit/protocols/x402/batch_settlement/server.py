@@ -140,6 +140,11 @@ from solana_pay_kit.protocols.x402.batch_settlement.verify import (
     derive_channel_id,
     parse_pubkey,
 )
+from solana_pay_kit.protocols.x402.payer_refund import (
+    payout_problem,
+    refund_cleared,
+    unusable_settlement_account,
+)
 
 if TYPE_CHECKING:
     from solana_keychain import TransactionSigner
@@ -172,11 +177,6 @@ _CHANNEL_STATUS_DISTRIBUTED = 3
 _CHANNEL_ACCOUNT_DISCRIMINATOR = 1
 #: Floor of a request's reservation lease, in seconds.
 _CHARGE_RESERVATION_LEASE_SECONDS = 60
-_TOKEN_ACCOUNT_LEN = 165
-_TOKEN_ACCOUNT_INITIALIZED = 1
-_TOKEN_ACCOUNT_FROZEN = 2
-_TOKEN_ACCOUNT_TYPE = 2
-_EXTENSION_IMMUTABLE_OWNER = 7
 _DEVNET_TREASURY_OWNER = Pubkey.from_bytes(
     bytes.fromhex("3b4b4a4c3ecd7e59d634ae67e5debbec0ad06f204df013a695a3376a57b98d05")
 )
@@ -222,54 +222,6 @@ def _treasury_owner_for_cluster(cluster: str) -> Pubkey:
     if cluster in ("devnet", "solana-devnet", SOLANA_DEVNET_CAIP2):
         return _DEVNET_TREASURY_OWNER
     return _MAINNET_TREASURY_OWNER
-
-
-def unusable_settlement_account(
-    program: Pubkey, data: bytes, owner: Pubkey, mint: Pubkey, token_program: Pubkey
-) -> str | None:
-    """Why the token account at an owner's ATA cannot receive a payout, or
-    ``None`` when it can: an initialized, unfrozen account of the declared
-    token program, for ``mint`` and ``owner``, with no extension outside the
-    allowlist (``ImmutableOwner``)."""
-    if program != token_program:
-        return "is not owned by the declared token program"
-    if len(data) < _TOKEN_ACCOUNT_LEN:
-        return "is not an initialized token account"
-    account_mint = Pubkey.from_bytes(data[0:32])
-    account_owner = Pubkey.from_bytes(data[32:64])
-    state = data[108]
-    if account_mint != mint:
-        return f"holds mint {account_mint} rather than {mint}"
-    if account_owner != owner:
-        return f"is owned by {account_owner} rather than {owner}"
-    if state == _TOKEN_ACCOUNT_FROZEN:
-        return "is frozen"
-    extension = _unsupported_extension(data)
-    if extension is not None:
-        return f"carries token account extension {extension}, which this server will not settle through"
-    if state != _TOKEN_ACCOUNT_INITIALIZED:
-        return f"is in account state {state}"
-    return None
-
-
-def _unsupported_extension(data: bytes) -> int | None:
-    if len(data) == _TOKEN_ACCOUNT_LEN:
-        return None
-    if data[_TOKEN_ACCOUNT_LEN] != _TOKEN_ACCOUNT_TYPE:
-        return data[_TOKEN_ACCOUNT_LEN]
-    cursor = _TOKEN_ACCOUNT_LEN + 1
-    while cursor < len(data):
-        if not any(data[cursor:]):
-            return None
-        if cursor + 4 > len(data):
-            return 0xFFFF
-        extension, length = struct.unpack_from("<HH", data, cursor)
-        if extension != _EXTENSION_IMMUTABLE_OWNER:
-            return extension
-        cursor += 4 + length
-        if cursor > len(data):
-            return 0xFFFF
-    return None
 
 
 def distribution_hash(recipients: Sequence[Distribution]) -> bytes:
@@ -2043,37 +1995,8 @@ class X402BatchSettlement:
         if refund <= 0:
             return True
         payer = Pubkey.from_bytes(onchain.payer.to_bytes())
-        mint, token_program = self.mint(), self.token_program()
-        address, _ = find_associated_token_address(payer, mint, token_program)
         try:
-            account = await self._get_account(address)
+            problem = await payout_problem(self._rpc, payer, self.mint(), self.token_program())
         except Exception as exc:  # noqa: BLE001
-            raise BatchServerError(f"payer refund account {address}: {exc}") from exc
-        reason = (
-            "does not exist"
-            if account is None
-            else unusable_settlement_account(account[1], account[0], payer, mint, token_program)
-        )
-        if reason is None:
-            return True
-        until = sealed_at + onchain.grace_period
-        if now >= until:
-            _log.warning(
-                "channel %s: payer refund account %s %s past the deadline; distributing, the %d refund goes to "
-                "the treasury",
-                channel_id,
-                address,
-                reason,
-                refund,
-            )
-            return True
-        _log.warning(
-            "channel %s: payer refund account %s %s; sealing without distributing the %d refund until it can be "
-            "paid, or until %d",
-            channel_id,
-            address,
-            reason,
-            refund,
-            until,
-        )
-        return False
+            raise BatchServerError(f"payer refund account of {payer}: {exc}") from exc
+        return problem is None or refund_cleared(channel_id, problem, refund, sealed_at + onchain.grace_period, now)

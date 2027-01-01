@@ -290,3 +290,21 @@ async def test_simulate_transaction_shapes():
     sim = await _rpc({"result": {"value": {"err": None, "logs": ["ok"]}}}).simulate_transaction(b"\x00")
     assert sim == {"err": None, "logs": ["ok"]}
     assert await _rpc({"result": None}).simulate_transaction(b"\x00") == {}
+
+
+async def test_get_program_accounts_decodes_each_account():
+    account = {"data": ["AQI=", "base64"], "owner": "Prog"}
+    rpc = _rpc([{"result": [{"pubkey": "A", "account": account}, {"pubkey": "B", "account": None}, "junk"]}])
+    assert await rpc.get_program_accounts("Prog", [{"dataSize": 2}]) == [("A", b"\x01\x02")]
+    with pytest.raises(_RpcError, match="no account list"):
+        await _rpc([{"result": None}]).get_program_accounts("Prog", [])
+
+
+async def test_get_first_block_reads_the_first_block_from_the_slot():
+    rpc = _rpc([{"result": [12]}, {"result": 1_700_000_000}])
+    assert await rpc.get_first_block(10) == (12, 1_700_000_000)
+    assert rpc._client.last_body["params"] == [12]  # type: ignore[attr-defined]
+    with pytest.raises(_RpcError, match="no block at or after slot 10"):
+        await _rpc([{"result": []}]).get_first_block(10)
+    with pytest.raises(_RpcError, match="no time"):
+        await _rpc([{"result": [12]}, {"result": None}]).get_first_block(10)
