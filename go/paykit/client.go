@@ -1,6 +1,8 @@
 package paykit
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -125,6 +127,21 @@ func (c *Client) X402Adapter() Adapter { return c.x402Adapter }
 // UsageAdapter returns the configured usage (upto) adapter, or nil when
 // usage gates are not available.
 func (c *Client) UsageAdapter() UsageAdapter { return c.usageAdapter }
+
+// DistributeSealed pays out the usage (upto) channels whose settlement only
+// sealed them because the payer's token account could not take its refund, and
+// returns the transaction signatures. Run it periodically next to RequireUsage:
+// until it runs, the recipient is not paid for those requests.
+func (c *Client) DistributeSealed(ctx context.Context) ([]string, error) {
+	// Not part of UsageAdapter, which adapters outside this module implement.
+	distributor, ok := c.usageAdapter.(interface {
+		DistributeSealed(context.Context) ([]string, error)
+	})
+	if !ok {
+		return nil, errors.New("paykit: no usage adapter that can distribute sealed channels")
+	}
+	return distributor.DistributeSealed(ctx)
+}
 
 // New resolves zero-value defaults, runs the boot preflight when
 // enabled, and returns a Client wired against the resolved config.

@@ -124,6 +124,11 @@ func (u *usageAdapter) SettleActual(ctx context.Context, verified paykit.Verifie
 	}, nil
 }
 
+// DistributeSealed backs paykit.Client.DistributeSealed.
+func (u *usageAdapter) DistributeSealed(ctx context.Context) ([]string, error) {
+	return u.engine.DistributeSealed(ctx)
+}
+
 type uptoAcceptsEntry struct {
 	req proto.UptoRequirements
 }

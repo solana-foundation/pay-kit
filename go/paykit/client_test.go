@@ -2,7 +2,9 @@ package paykit_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -73,6 +75,30 @@ func TestX402UptoWiresUsageAdapter(t *testing.T) {
 	}
 	if c.UsageAdapter() == nil {
 		t.Fatal("expected usage adapter for x402 upto config")
+	}
+}
+
+func TestDistributeSealedReachesTheUsageAdapter(t *testing.T) {
+	if _, err := mustClient(t).DistributeSealed(context.Background()); err == nil {
+		t.Fatal("a client without a usage adapter must report it")
+	}
+	var request string
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		request = string(body)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":0,"result":[]}`))
+	}))
+	defer node.Close()
+	c, err := paykit.New(paykit.Config{
+		Network: paykit.SolanaLocalnet, RPCURL: node.URL, Accept: []paykit.Protocol{paykit.X402},
+		Preflight: disabled(), X402: paykit.X402Config{Scheme: "upto"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signatures, err := c.DistributeSealed(context.Background())
+	if err != nil || len(signatures) != 0 || !strings.Contains(request, "getProgramAccounts") {
+		t.Fatalf("signatures = %v, err %v, request %s", signatures, err, request)
 	}
 }
 

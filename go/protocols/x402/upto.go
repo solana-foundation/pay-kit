@@ -273,6 +273,7 @@ type X402Upto struct {
 	feePayer           solana.PublicKey
 	receiverAuthorizer solana.PublicKey
 	inFlight           map[string]struct{}
+	waiting            map[solana.PublicKey]time.Time // see waitingSince
 	mu                 sync.Mutex
 }
 
@@ -338,6 +339,7 @@ func NewX402Upto(cfg UptoConfig) (*X402Upto, error) {
 		feePayer:           feePayer,
 		receiverAuthorizer: receiverAuthorizer,
 		inFlight:           map[string]struct{}{},
+		waiting:            map[solana.PublicKey]time.Time{},
 	}, nil
 }
 
@@ -577,8 +579,10 @@ func (u *X402Upto) validateChannelState(channel *pcgen.Channel, prepared *Prepar
 	return nil
 }
 
-// SettleActual settles a metered actual amount against a verified open. A
-// settlement that may have been sent but could not be confirmed is a
+// SettleActual settles a metered actual amount against a verified open. When
+// the payer's token account cannot take the refund, or cannot be read, it only
+// seals the channel and DistributeSealed pays it out later. A settlement that
+// may have been sent but could not be confirmed is a
 // [*UptoSettlementPendingError]; any other error means no node took it, or it
 // failed on-chain.
 func (u *X402Upto) SettleActual(ctx context.Context, open *UptoVerifiedOpen, actual uint64) (UptoSettlementResponse, error) {
@@ -621,45 +625,25 @@ func (u *X402Upto) SettleActual(ctx context.Context, open *UptoVerifiedOpen, act
 			return UptoSettlementResponse{}, err
 		}
 	}
-	payee := open.Payee
-	if payee.IsZero() {
-		payee = u.feePayer
+	// The usage is already served and the channel must be sealed either way, so
+	// a failed read defers the payout instead of failing the settlement.
+	blocked, err := u.refundBlocked(ctx, open, actual)
+	if err != nil {
+		blocked = err.Error()
 	}
-	distribute, err := paymentchannels.BuildDistributeInstruction(paymentchannels.DistributeParams{
-		Channel: open.ChannelID, Payer: open.Payer, RentPayer: open.RentPayer, Payee: payee, Treasury: paymentchannels.TreasuryOwner(),
-		Mint: open.Mint, Recipients: open.Distribution, TokenProgram: open.TokenProgram, ProgramID: open.ProgramID,
-	})
+	if blocked == "" {
+		payout, err := u.distributeInstructions(open)
+		if err != nil {
+			return UptoSettlementResponse{}, err
+		}
+		instructions = append(instructions, payout...)
+	} else {
+		slog.Warn("x402 upto: payer refund account cannot be paid; sealing without distributing, run DistributeSealed to pay out",
+			"channel", open.ChannelID, "payer", open.Payer, "refund", open.Deposit-actual, "reason", blocked)
+	}
+	tx, err := u.signSettlement(ctx, instructions)
 	if err != nil {
 		return UptoSettlementResponse{}, err
-	}
-	createPayeeATA, err := solanatx.BuildCreateAssociatedTokenAccount(u.feePayer, payee, open.Mint, open.TokenProgram)
-	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("build payee ATA create: %w", err)
-	}
-	createTreasuryATA, err := solanatx.BuildCreateAssociatedTokenAccount(u.feePayer, paymentchannels.TreasuryOwner(), open.Mint, open.TokenProgram)
-	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("build treasury ATA create: %w", err)
-	}
-	// Recipient accounts are never created here: VerifyOpen refused the open
-	// unless each already existed and was usable (ensurePayoutsReady), and
-	// funding them would let an owner close and recreate the account to
-	// collect the fee payer's rent on every settlement.
-	instructions = append(instructions, createPayeeATA, createTreasuryATA, distribute)
-	blockhash, err := u.rpc.GetLatestBlockhash(ctx, rpc.CommitmentConfirmed)
-	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("blockhash fetch failed: %w", err)
-	}
-	if blockhash == nil || blockhash.Value == nil {
-		return UptoSettlementResponse{}, errors.New("blockhash fetch failed: empty response")
-	}
-	tx, err := solana.NewTransaction(instructions, blockhash.Value.Blockhash, solana.TransactionPayer(u.feePayer))
-	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("build settlement transaction: %w", err)
-	}
-	// settle_and_seal is signed by the fee payer (the channel payee); the
-	// receiver authorizer signs only the Ed25519 voucher above.
-	if err := signPaykitTransaction(ctx, tx, u.cfg.FeePayerSigner); err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("fee payer signing failed: %w", err)
 	}
 	settlement := UptoSettlementResponse{Success: true, Payer: open.Payer.String(), Transaction: tx.Signatures[0].String(), Network: open.Network, Amount: strconv.FormatUint(actual, 10)}
 	landed, err := u.submitSettlement(ctx, tx)
@@ -674,6 +658,55 @@ func (u *X402Upto) SettleActual(ctx context.Context, open *UptoVerifiedOpen, act
 		return UptoSettlementResponse{}, &UptoSettlementPendingError{Settlement: settlement}
 	}
 	return settlement, nil
+}
+
+// distributeInstructions is the payout of a sealed channel: the payee's and
+// the treasury's token accounts, then distribute.
+func (u *X402Upto) distributeInstructions(open *UptoVerifiedOpen) ([]solana.Instruction, error) {
+	payee := open.Payee
+	if payee.IsZero() {
+		payee = u.feePayer
+	}
+	distribute, err := paymentchannels.BuildDistributeInstruction(paymentchannels.DistributeParams{
+		Channel: open.ChannelID, Payer: open.Payer, RentPayer: open.RentPayer, Payee: payee, Treasury: paymentchannels.TreasuryOwner(),
+		Mint: open.Mint, Recipients: open.Distribution, TokenProgram: open.TokenProgram, ProgramID: open.ProgramID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	createPayeeATA, err := solanatx.BuildCreateAssociatedTokenAccount(u.feePayer, payee, open.Mint, open.TokenProgram)
+	if err != nil {
+		return nil, fmt.Errorf("build payee ATA create: %w", err)
+	}
+	createTreasuryATA, err := solanatx.BuildCreateAssociatedTokenAccount(u.feePayer, paymentchannels.TreasuryOwner(), open.Mint, open.TokenProgram)
+	if err != nil {
+		return nil, fmt.Errorf("build treasury ATA create: %w", err)
+	}
+	// Recipient accounts are never created here: VerifyOpen refused the open
+	// unless each already existed and was usable (ensurePayoutsReady), and
+	// funding them would let an owner close and recreate the account to
+	// collect the fee payer's rent on every settlement.
+	return []solana.Instruction{createPayeeATA, createTreasuryATA, distribute}, nil
+}
+
+func (u *X402Upto) signSettlement(ctx context.Context, instructions []solana.Instruction) (*solana.Transaction, error) {
+	blockhash, err := u.rpc.GetLatestBlockhash(ctx, rpc.CommitmentConfirmed)
+	if err != nil {
+		return nil, fmt.Errorf("blockhash fetch failed: %w", err)
+	}
+	if blockhash == nil || blockhash.Value == nil {
+		return nil, errors.New("blockhash fetch failed: empty response")
+	}
+	tx, err := solana.NewTransaction(instructions, blockhash.Value.Blockhash, solana.TransactionPayer(u.feePayer))
+	if err != nil {
+		return nil, fmt.Errorf("build settlement transaction: %w", err)
+	}
+	// settle_and_seal is signed by the fee payer (the channel payee); the
+	// receiver authorizer signs only the Ed25519 voucher above.
+	if err := signPaykitTransaction(ctx, tx, u.cfg.FeePayerSigner); err != nil {
+		return nil, fmt.Errorf("fee payer signing failed: %w", err)
+	}
+	return tx, nil
 }
 
 // Settlement submission budget; tests shorten it. The window is about the
