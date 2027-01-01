@@ -35,7 +35,7 @@ from solana_pay_kit import (
 )
 from solana_pay_kit._paycore.errors import PaymentError
 from solana_pay_kit._paycore.mints import resolve, token_program_for
-from solana_pay_kit._paycore.paymentchannels import Distribution, distribution_hash
+from solana_pay_kit._paycore.paymentchannels import Distribution, distribution_hash, find_channel_pda
 from solana_pay_kit._paycore.rpc import PreflightRejectedError, SolanaRpc, is_not_sent, is_refused
 from solana_pay_kit._paycore.txv1 import decode_transaction
 from solana_pay_kit.config import reset
@@ -863,23 +863,6 @@ def test_engine_advertises_its_transaction_versions_and_route_memo(monkeypatch) 
     assert "memo" not in eng.accepts_entry(_gate(cfg), {"path": "/usage"})["extra"]
 
 
-@pytest.mark.asyncio
-async def test_settlement_creates_only_the_payee_and_treasury_accounts(monkeypatch) -> None:
-    # Recipient token accounts are never funded by the fee payer: settle,
-    # the payee and treasury creates, distribute (plus the Ed25519 verify).
-    from solders.transaction import VersionedTransaction  # type: ignore[import-untyped]
-
-    eng, cfg, holder = _engine(monkeypatch)
-    await eng.settle_actual(_verified(cfg), 50000)
-    raw = holder["sent"]
-    assert isinstance(raw, bytes)
-    message = VersionedTransaction.from_bytes(raw).message
-    programs = [str(message.account_keys[ix.program_id_index]) for ix in message.instructions]
-    ata_program = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
-    assert programs.count(ata_program) == 2
-    assert len(programs) == 5
-
-
 def _token_account(mint: Pubkey, owner: Pubkey, state: int = 1, tail: bytes = b"") -> bytes:
     data = bytearray(165)
     data[0:32] = bytes(mint)
@@ -935,3 +918,325 @@ async def test_an_open_is_refused_until_every_payout_account_is_usable(monkeypat
     await eng._ensure_payouts_ready(  # noqa: SLF001
         _AccountsRpc(None), mint, token_program, [Distribution(recipient=fee_payer, bps=10_000)], fee_payer
     )
+
+
+# -- the payer's refund account ---------------------------------------------
+
+TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+ED25519 = "Ed25519SigVerify111111111111111111111111111"
+CHANNELS = upto_mod.PAYMENT_CHANNELS_PROGRAM_ID
+SEAL_ONLY = [ED25519, CHANNELS]
+DISTRIBUTE = [ATA_PROGRAM, ATA_PROGRAM, CHANNELS]
+
+
+class _ChainRpc(_FakeRpc):
+    """Accounts by address, sealed channels to discover, and one block time."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+        self.accounts: dict[str, tuple[bytes, str]] = {}
+        self.channels: list[tuple[str, bytes]] = []
+        self.filters: list[dict] = []
+        self.opened_at = int(time.time())
+        self.first_block = RECENT_SLOT
+        self.unreadable: set[str] = set()
+
+    async def get_account_info(self, _addr: str, commitment: str = "confirmed"):
+        if _addr in self.unreadable:
+            raise RuntimeError("rpc down")
+        return self.accounts.get(_addr)
+
+    async def get_program_accounts(self, program_id: str, filters: list[dict]):
+        assert program_id == CHANNELS
+        self.filters = filters
+        return self.channels
+
+    async def get_first_block(self, slot: int) -> tuple[int, int]:
+        assert slot == RECENT_SLOT
+        return self.first_block, self.opened_at
+
+
+def _chain(monkeypatch) -> tuple[X402Upto, Config, _ChainRpc]:
+    eng, cfg, _ = _engine(monkeypatch)
+    rpc = _ChainRpc()
+    _usable(cfg, rpc, Pubkey.from_string(cfg.effective_recipient()))
+    monkeypatch.setattr(upto_mod, "SolanaRpc", lambda *_a, **_k: rpc)
+    return eng, cfg, rpc
+
+
+def _programs(raw: bytes) -> list[str]:
+    from solders.transaction import VersionedTransaction  # type: ignore[import-untyped]
+
+    message = VersionedTransaction.from_bytes(raw).message
+    return [str(message.account_keys[ix.program_id_index]) for ix in message.instructions]
+
+
+def _ata(owner: Pubkey, mint: Pubkey, program: str = TOKEN) -> str:
+    return str(upto_mod.find_associated_token_address(owner, mint, Pubkey.from_string(program))[0])
+
+
+def _usdc(cfg: Config, symbol: str = "USDC") -> Pubkey:
+    mint = resolve(symbol, cfg.network.mints_label())
+    assert mint is not None
+    return Pubkey.from_string(mint)
+
+
+def _sealed(cfg: Config, rpc: _ChainRpc, *, withdrawn_at: int = 0, **overrides) -> Pubkey:
+    """Put a sealed channel (deposit 100000, settled 30000) on chain; returns its payer."""
+    op = Pubkey.from_string(_op_pubkey(cfg))
+    payer = Keypair().pubkey()
+    fields = {
+        "payer": payer,
+        "payee": op,
+        "authorized_signer": op,
+        "mint": _usdc(cfg),
+        "rent_payer": op,
+        "deposit": 100_000,
+        "status": 1,
+        "distribution_hash": bytes(_expected_distribution_hash(cfg.effective_recipient(), str(op))),
+        "open_slot": RECENT_SLOT,
+        **overrides,
+    }
+    data = bytearray(channel_account_bytes(**fields))
+    data[20:28] = (30_000).to_bytes(8, "little")
+    data[44:52] = withdrawn_at.to_bytes(8, "little")
+    address, _ = find_channel_pda(payer, fields["payee"], fields["mint"], fields["authorized_signer"], 0, RECENT_SLOT)
+    rpc.channels.append((str(address), bytes(data)))
+    return payer
+
+
+def _usable(cfg: Config, rpc: _ChainRpc, owner: Pubkey) -> None:
+    rpc.accounts[_ata(owner, _usdc(cfg))] = (_token_account(_usdc(cfg), owner), TOKEN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing", "frozen", "wrong owner", "wrong program", "unreadable"])
+async def test_settlement_only_seals_when_the_refund_cannot_be_paid(monkeypatch, case: str) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    verified = _verified(cfg)
+    mint, address = verified.mint, _ata(verified.payer, verified.mint)
+    if case == "frozen":
+        rpc.accounts[address] = (_token_account(mint, verified.payer, state=2), TOKEN)
+    elif case == "wrong owner":
+        rpc.accounts[address] = (_token_account(mint, Keypair().pubkey()), TOKEN)
+    elif case == "wrong program":
+        rpc.accounts[address] = (_token_account(mint, verified.payer), str(Keypair().pubkey()))
+    elif case == "unreadable":
+        rpc.unreadable.add(address)
+    result = await eng.settle_actual(verified, 30_000)
+    assert result["amount"] == "30000"
+    assert [_programs(raw) for raw in rpc.sent] == [SEAL_ONLY]
+    # A zero charge owes the whole deposit back.
+    await eng.settle_actual(verified, 0)
+    assert _programs(rpc.sent[-1]) == [CHANNELS]
+
+
+@pytest.mark.asyncio
+async def test_settlement_distributes_a_payable_or_absent_refund(monkeypatch) -> None:
+    # The fee payer creates only its own (payee) and the treasury account,
+    # never a recipient's or the payer's.
+    eng, cfg, rpc = _chain(monkeypatch)
+    verified = _verified(cfg)
+    await eng.settle_actual(verified, 100_000)  # nothing to refund: no account needed
+    _usable(cfg, rpc, verified.payer)
+    await eng.settle_actual(verified, 30_000)
+    assert [_programs(raw) for raw in rpc.sent] == [SEAL_ONLY + DISTRIBUTE] * 2
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_waits_for_the_account_until_the_deadline(monkeypatch, caplog) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    payer = _sealed(cfg, rpc, grace_period=600)  # the channel's own delay, not the engine's 900
+    now = int(time.time())
+    monkeypatch.setattr(upto_mod.time, "time", lambda: now)
+    rpc.opened_at = now - 599
+    assert await eng.distribute_sealed() == []
+    assert rpc.sent == []
+    _usable(cfg, rpc, payer)
+    assert await eng.distribute_sealed() == [_signature(rpc.sent[-1])]
+    del rpc.accounts[_ata(payer, _usdc(cfg))]
+    rpc.opened_at = now - 600
+    assert await eng.distribute_sealed() == [_signature(rpc.sent[-1])]
+    assert "the 70000 refund goes to the treasury" in caplog.text
+    assert [_programs(raw) for raw in rpc.sent] == [DISTRIBUTE] * 2
+    op = _op_pubkey(cfg)
+    assert rpc.filters == [
+        {"dataSize": 256},
+        {"memcmp": {"offset": 3, "bytes": "2"}},
+        {"memcmp": {"offset": 120, "bytes": op}},
+        {"memcmp": {"offset": 216, "bytes": op}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_needs_no_account_once_the_payer_withdrew(monkeypatch) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    _sealed(cfg, rpc, withdrawn_at=1)
+    assert await eng.distribute_sealed() == [_signature(rpc.sent[-1])]
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_skips_channels_that_are_not_its_own(monkeypatch, caplog) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    stranger = Keypair().pubkey()
+    gate_recipient = Keypair().pubkey()
+    foreign: list[dict[str, Any]] = [
+        {"status": 0},
+        {"status": 3},
+        {"payee": stranger},
+        {"rent_payer": stranger},
+        {"authorized_signer": stranger},  # a client-signed channel
+    ]
+    for overrides in foreign:
+        _usable(cfg, rpc, _sealed(cfg, rpc, **overrides))
+    _usable(cfg, rpc, _sealed(cfg, rpc))
+    rpc.channels[-1] = (str(stranger), rpc.channels[-1][1])  # not the channel's PDA
+    assert await eng.distribute_sealed() == []
+    # A gate with its own pay_to is reported until the host names its recipient.
+    split = bytes(_expected_distribution_hash(str(gate_recipient), ""))
+    _usable(cfg, rpc, _sealed(cfg, rpc, distribution_hash=split))
+    assert await eng.distribute_sealed() == []
+    assert "not the operator's or one from pay_to" in caplog.text
+    assert rpc.sent == []
+    _usable(cfg, rpc, gate_recipient)
+    assert await eng.distribute_sealed(pay_to=[str(gate_recipient)]) == [_signature(rpc.sent[-1])]
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_continues_past_a_failing_channel(monkeypatch, caplog) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    rpc.channels.append((str(Keypair().pubkey()), b"garbage"))
+    rpc.unreadable.add(_ata(_sealed(cfg, rpc), _usdc(cfg)))
+    _usable(cfg, rpc, _sealed(cfg, rpc))
+    assert await eng.distribute_sealed() == [_signature(rpc.sent[-1])]
+    assert caplog.text.count("deferred distribute failed") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [None, 2])
+async def test_distribute_sealed_waits_for_the_recipient_account_past_the_deadline(monkeypatch, caplog, state) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    _sealed(cfg, rpc)
+    rpc.opened_at = 0
+    mint, recipient = _usdc(cfg), Pubkey.from_string(cfg.effective_recipient())
+    del rpc.accounts[_ata(recipient, mint)]
+    if state is not None:
+        rpc.accounts[_ata(recipient, mint)] = (_token_account(mint, recipient, state=state), TOKEN)
+    assert await eng.distribute_sealed() == []
+    assert rpc.sent == []
+    assert "payout recipient" in caplog.text
+    _usable(cfg, rpc, recipient)
+    assert await eng.distribute_sealed() == [_signature(rpc.sent[-1])]
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_creates_a_missing_account_only_of_the_fee_payer(monkeypatch) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    op, mint = Pubkey.from_string(_op_pubkey(cfg)), _usdc(cfg)
+    split = bytes(_expected_distribution_hash(str(op), ""))
+    _usable(cfg, rpc, _sealed(cfg, rpc, distribution_hash=split))
+    assert await eng.distribute_sealed(pay_to=[str(op)]) == [_signature(rpc.sent[-1])]
+    rpc.accounts[_ata(op, mint)] = (_token_account(mint, op, state=2), TOKEN)
+    assert await eng.distribute_sealed(pay_to=[str(op)]) == []
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_reports_a_node_without_the_open_block(monkeypatch, caplog) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    _sealed(cfg, rpc)
+    assert await eng.distribute_sealed() == []
+    assert "pruned" not in caplog.text
+    rpc.first_block = RECENT_SLOT + 151
+    assert await eng.distribute_sealed() == []
+    assert "pruned" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_names_the_accounts_of_the_channel(monkeypatch) -> None:
+    from solders.transaction import VersionedTransaction  # type: ignore[import-untyped]
+
+    eng, cfg, rpc = _chain(monkeypatch)
+    token_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    op, recipient = Pubkey.from_string(_op_pubkey(cfg)), Pubkey.from_string(cfg.effective_recipient())
+    mint = _usdc(cfg, "PYUSD")
+    payer = _sealed(cfg, rpc, mint=mint)
+    for owner in (payer, recipient):
+        rpc.accounts[_ata(owner, mint, token_2022)] = (_token_account(mint, owner), token_2022)
+    assert await eng.distribute_sealed() == [_signature(rpc.sent[-1])]
+    message = VersionedTransaction.from_bytes(rpc.sent[0]).message
+    channel = Pubkey.from_string(rpc.channels[0][0])
+    expected = upto_mod.build_distribute_instruction(
+        channel=channel,
+        payer=payer,
+        payee=op,
+        rent_payer=op,
+        mint=mint,
+        recipients=[Distribution(recipient=recipient, bps=10_000)],
+        token_program=Pubkey.from_string(token_2022),
+    )
+    distribute = message.instructions[-1]
+    assert [message.account_keys[i] for i in distribute.accounts] == [meta.pubkey for meta in expected.accounts]
+    assert bytes(distribute.data) == bytes(expected.data)
+    assert [channel, payer, op] == [message.account_keys[i] for i in distribute.accounts[:3]]
+
+
+@pytest.mark.asyncio
+async def test_a_seal_with_an_unknown_outcome_is_pending_under_its_own_signature(monkeypatch) -> None:
+    rpc = _SettleRpc([_LOST], _NO_STATUS)  # its payer account is missing
+    eng, cfg = _settle_engine(monkeypatch, rpc)
+    with pytest.raises(UptoSettlementPendingError) as exc:
+        await eng.settle_actual(_verified(cfg), 30_000)
+    assert _programs(rpc.sent[0]) == SEAL_ONLY
+    assert set(rpc.sent) == {rpc.sent[0]}
+    assert exc.value.settlement["transaction"] == _signature(rpc.sent[0])
+    assert exc.value.settlement["amount"] == "30000"
+
+
+@pytest.mark.asyncio
+async def test_settlement_seals_when_the_refund_account_read_never_answers(monkeypatch) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    monkeypatch.setattr(upto_mod, "_SETTLE_REQUEST_SECONDS", 0.05)
+
+    async def hangs(*_a, **_k) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(rpc, "get_account_info", hangs)
+    await asyncio.wait_for(eng.settle_actual(_verified(cfg), 30_000), 5)
+    assert [_programs(raw) for raw in rpc.sent] == [SEAL_ONLY]
+
+
+@pytest.mark.asyncio
+async def test_distribute_sealed_leaves_an_unknown_outcome_for_the_next_pass(monkeypatch, caplog) -> None:
+    eng, cfg, rpc = _chain(monkeypatch)
+    monkeypatch.setattr(upto_mod, "_SETTLE_WINDOW_SECONDS", 0.05)
+    for _ in range(2):
+        _usable(cfg, rpc, _sealed(cfg, rpc))
+    lost: list[str] = []
+
+    async def first_is_lost(sig: str, *_a, **_k) -> None:
+        if not lost:
+            lost.append(sig)
+        if sig in lost:
+            raise _NO_STATUS
+
+    monkeypatch.setattr(rpc, "await_confirmation", first_is_lost)
+    # The unknown one is reported, not returned, and does not stop the other.
+    paid = await eng.distribute_sealed()
+    assert len(paid) == 1
+    assert paid != lost
+    assert f"distribute {lost[0]} is not confirmed" in caplog.text
+    # Still sealed: paid by the next pass. Had it landed, the chain would no
+    # longer list the channel, or would refuse the repeat.
+    del rpc.channels[1]
+    lost[:] = ["none"]
+    assert await eng.distribute_sealed() == [_signature(rpc.sent[-1])]
+    monkeypatch.setattr(rpc, "send_raw_transaction", _refuse)
+    monkeypatch.setattr(upto_mod, "_SETTLE_RESEND_SECONDS", 0.0)
+    lost.clear()
+    assert await eng.distribute_sealed() == []
+    assert "deferred distribute failed" in caplog.text
+
+
+async def _refuse(_raw: bytes) -> None:
+    raise _REFUSED

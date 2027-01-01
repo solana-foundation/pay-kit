@@ -7,6 +7,8 @@ binds the on-chain channel state *before* the resource is served;
 :meth:`X402Upto.settle_actual` signs a receiver-authorizer voucher for the metered
 amount and submits the fee-payer-signed ``settle_and_seal`` + ATA setup +
 ``distribute``, refunding ``deposit − actual`` *after* the resource is served.
+When the payer's token account cannot take that refund, settlement only seals and
+:meth:`X402Upto.distribute_sealed`, run periodically, pays the channel out later.
 
 Channel roles: the receiver authorizer is the voucher signer only (payment
 authority). The fee payer is the transaction fee payer, rent payer, and
@@ -53,6 +55,7 @@ from solana_pay_kit._paycore.paymentchannels import (
     decode_channel_account,
     distribution_hash,
     find_associated_token_address,
+    find_channel_pda,
     treasury_owner,
     voucher_message_bytes,
 )
@@ -61,6 +64,7 @@ from solana_pay_kit._paycore.transaction import build_partially_signed_v0_transa
 from solana_pay_kit.errors import ConfigurationError, InvalidProofError
 from solana_pay_kit.protocols.programs.paymentchannels.accounts.channel import Channel
 from solana_pay_kit.protocols.x402.exact.verify import X402_VERSION
+from solana_pay_kit.protocols.x402.payer_refund import payout_problem, refund_cleared, unusable_settlement_account
 from solana_pay_kit.protocols.x402.upto.open import (
     DEFAULT_UPTO_MAX_TIMEOUT_SECONDS,
     PreparedUptoOpen,
@@ -119,8 +123,18 @@ _SETTLE_RESEND_SECONDS = 5.0
 _SETTLE_REQUEST_SECONDS = 4.0
 _SETTLE_POLL_SECONDS = 0.25
 
-# ChannelStatus::Open discriminant (generated types.channelStatus.Open = 0).
+# ChannelStatus discriminants (generated types.channelStatus).
 _CHANNEL_STATUS_OPEN = 0
+_CHANNEL_STATUS_SEALED = 1
+
+# Channel account layout, for the getProgramAccounts filters.
+_CHANNEL_ACCOUNT_SIZE = 256
+_CHANNEL_STATUS_OFFSET = 3
+_CHANNEL_PAYEE_OFFSET = 120
+_CHANNEL_RENT_PAYER_OFFSET = 216
+
+# A longer gap after the open slot means missing blocks, not skipped slots.
+_MAX_SKIPPED_SLOTS = 150
 
 
 def _empty_distribution() -> list[Distribution]:
@@ -401,6 +415,11 @@ class X402Upto:
         MAY be 0"). A ``cumulative = 0`` voucher would be non-monotonic/invalid,
         hence the no-voucher path.
 
+        When a refund is due and the payer's token account cannot take it, the
+        program would send it to the protocol treasury, so only the seal lands
+        and :meth:`distribute_sealed` pays the channel out later. The account is
+        never recreated at the fee payer's expense, which a payer could farm.
+
         A settlement that may have been sent but could not be confirmed raises
         :class:`UptoSettlementPendingError`; any other error means no node
         took it, or it failed on-chain. A cancelled call says nothing about the outcome.
@@ -441,46 +460,23 @@ class X402Upto:
                     program_id=verified.program_id,
                 )
 
-            # Distribute against the payee seat the channel was opened and
-            # validated with in verify_open (the fee payer, zero share); the
-            # settled funds flow entirely through the bound distribution split
-            # (gate.pay_to, not the global recipient - a usage gate may set its
-            # own pay_to, and distribute must target that ATA).
-            payee = verified.payee
-            treasury = treasury_owner()
-            distribute = build_distribute_instruction(
-                channel=verified.channel_id,
-                payer=verified.payer,
-                payee=payee,
-                mint=verified.mint,
-                recipients=verified.distribution,
-                token_program=verified.token_program,
-                program_id=verified.program_id,
-                treasury=treasury,
-                rent_payer=verified.rent_payer,
-            )
-            create_payee_ata = create_idempotent_associated_token_account(
-                fee_payer, payee, verified.mint, verified.token_program
-            )
-            create_treasury_ata = create_idempotent_associated_token_account(
-                fee_payer, treasury, verified.mint, verified.token_program
-            )
-            # Recipient accounts are never created here: the open was refused
-            # unless each already existed and was usable (_ensure_payouts_ready),
-            # and funding them would let an owner close and recreate the
-            # account to collect the fee payer's rent on every settlement.
-            instructions = [*instructions, create_payee_ata, create_treasury_ata, distribute]
-
             rpc = SolanaRpc(self._config.effective_rpc_url())
-            settle_rpc = SolanaRpc(self._config.effective_rpc_url(), timeout=_SETTLE_REQUEST_SECONDS)
             try:
-                blockhash = Hash.from_string((await rpc.get_latest_blockhash()).value.blockhash)
-                wire = await build_partially_signed_v0_transaction(instructions, fee_payer, blockhash, signer)
-                signature = str(txv1.decode_transaction(wire).signatures[0])
-                landed = await _submit_settlement(settle_rpc, wire, signature)
+                refund = verified.deposit - actual
+                if refund == 0 or await self._refund_payable(rpc, verified, refund):
+                    instructions += self._distribute_instructions(
+                        channel=verified.channel_id,
+                        payer=verified.payer,
+                        payee=verified.payee,
+                        rent_payer=verified.rent_payer,
+                        mint=verified.mint,
+                        token_program=verified.token_program,
+                        distribution=verified.distribution,
+                        program_id=verified.program_id,
+                    )
+                signature, landed = await self._submit(rpc, instructions)
             finally:
                 await rpc.aclose()
-                await settle_rpc.aclose()
 
             settlement: UptoSettlementResponse = {
                 "success": landed,
@@ -502,7 +498,203 @@ class X402Upto:
         finally:
             verified.release()
 
+    async def distribute_sealed(self, pay_to: Sequence[str] = ()) -> list[str]:
+        """Pay out the channels :meth:`settle_actual` sealed without distributing.
+
+        Run it periodically; it returns the confirmed signatures. The channels
+        are found on chain, so nothing is lost on restart. Each is distributed
+        once the payer's token account can take the refund or the payer
+        withdrew it, and at the latest when the withdraw delay has passed since
+        the open: the refund then goes to the protocol treasury, so a payer
+        cannot hold the payout hostage. A channel whose recipient cannot be paid,
+        or that fails, is logged and left for the next pass.
+
+        The chain stores only a hash of a channel's payout split: list in
+        ``pay_to`` the recipients of gates that set their own, next to the
+        operator's.
+        """
+        fee_payer = str(self._signer().pubkey)
+        splits: dict[bytes, list[Distribution]] = {}
+        for recipient in (self._config.effective_recipient(), *pay_to):
+            split = [Distribution(recipient=Pubkey.from_string(recipient), bps=10_000)]
+            splits[distribution_hash(split)] = split
+        signatures: list[str] = []
+        rpc = SolanaRpc(self._config.effective_rpc_url())
+        try:
+            accounts = await rpc.get_program_accounts(
+                self._channel_program,
+                [
+                    {"dataSize": _CHANNEL_ACCOUNT_SIZE},
+                    {"memcmp": {"offset": _CHANNEL_STATUS_OFFSET, "bytes": "2"}},  # base58 of 0x01, sealed
+                    {"memcmp": {"offset": _CHANNEL_PAYEE_OFFSET, "bytes": fee_payer}},
+                    {"memcmp": {"offset": _CHANNEL_RENT_PAYER_OFFSET, "bytes": fee_payer}},
+                ],
+            )
+            for address, data in accounts:
+                try:
+                    signature = await self._distribute_sealed_channel(rpc, address, data, splits)
+                except Exception as exc:  # noqa: BLE001 - one channel must not strand the others
+                    _log.warning("channel %s: deferred distribute failed: %s", address, exc)
+                    continue
+                if signature is not None:
+                    signatures.append(signature)
+        finally:
+            await rpc.aclose()
+        return signatures
+
     # -- internals ----------------------------------------------------------
+
+    async def _distribute_sealed_channel(
+        self, rpc: SolanaRpc, address: str, data: bytes, splits: dict[bytes, list[Distribution]]
+    ) -> str | None:
+        """Distribute one channel found on chain; ``None`` when it is not one
+        of ours or must still wait."""
+        channel = decode_channel_account(data)
+        payer, payee, mint, authorized_signer, rent_payer = (
+            Pubkey.from_bytes(key.to_bytes())
+            for key in (channel.payer, channel.payee, channel.mint, channel.authorized_signer, channel.rent_payer)
+        )
+        program_id = Pubkey.from_string(self._channel_program)
+        derived, _ = find_channel_pda(
+            payer, payee, mint, authorized_signer, channel.salt, channel.open_slot, program_id
+        )
+        # The receiver authorizer tells an upto channel from a client-signed one
+        # (batch-settlement, most sessions) under the same fee payer, whose open
+        # time says nothing about its seal. An operator-signed session passes
+        # here; its own split normally stops it below.
+        if (
+            str(derived) != address
+            or channel.status != _CHANNEL_STATUS_SEALED
+            or not payee == rent_payer == self._signer().pubkey
+            or str(authorized_signer) != self.receiver_authorizer()
+        ):
+            return None
+        distribution = splits.get(bytes(channel.distribution_hash))
+        if distribution is None:
+            _log.warning(
+                "channel %s: its payout split is not the operator's or one from pay_to (a gate's own recipient, "
+                "or a session channel); not distributing",
+                address,
+            )
+            return None
+        token_program = Pubkey.from_string(token_program_for(str(mint), self._config.network.mints_label()))
+        if channel.settlement.settled > 0:
+            # The program sends the seller's payout to the treasury too when its
+            # account cannot take it, so that one waits without a deadline. Only
+            # a missing account of the fee payer is fine: it is created below.
+            recipient = distribution[0].recipient
+            problem = await payout_problem(rpc, recipient, mint, token_program)
+            if problem is not None and not (recipient == payee and problem.endswith("does not exist")):
+                _log.warning(
+                    "channel %s: payout recipient: %s; not distributing until it can be paid", address, problem
+                )
+                return None
+        refund = 0 if channel.payer_withdrawn_at != 0 else channel.deposit - channel.settlement.settled
+        problem = await payout_problem(rpc, payer, mint, token_program) if refund > 0 else None
+        if problem is not None:
+            # The program records no seal time; an upto channel is sealed by
+            # the request that opened it, so the open's block time stands in.
+            block, opened_at = await rpc.get_first_block(channel.open_slot)
+            if not refund_cleared(address, problem, refund, opened_at + channel.grace_period, int(time.time())):
+                if block > channel.open_slot + _MAX_SKIPPED_SLOTS:
+                    _log.warning(
+                        "channel %s: the RPC node's first block from open slot %d is %d; if it pruned the earlier "
+                        "ones, this deadline keeps moving: use a node that keeps more blocks",
+                        address,
+                        channel.open_slot,
+                        block,
+                    )
+                return None
+        signature, landed = await self._submit(
+            rpc,
+            self._distribute_instructions(
+                channel=derived,
+                payer=payer,
+                payee=payee,
+                rent_payer=rent_payer,
+                mint=mint,
+                token_program=token_program,
+                distribution=distribution,
+                program_id=program_id,
+            ),
+        )
+        if not landed:
+            # Distributing twice is harmless: once it lands the channel is no
+            # longer sealed, so a later pass does not find it and a repeat fails.
+            _log.warning("channel %s: distribute %s is not confirmed; left for the next pass", address, signature)
+            return None
+        return signature
+
+    async def _refund_payable(self, rpc: SolanaRpc, verified: VerifiedUptoOpen, refund: int) -> bool:
+        try:
+            # A node that never answers must not keep the settlement from being sent.
+            async with asyncio.timeout(_SETTLE_REQUEST_SECONDS):
+                problem = await payout_problem(rpc, verified.payer, verified.mint, verified.token_program)
+        except Exception as exc:  # noqa: BLE001
+            # The resource is already served and nothing retries this
+            # settlement: sealing secures the charge and leaves the refund
+            # decision to a later pass.
+            problem = f"token account of {verified.payer} could not be read ({exc!r})"
+        if problem is not None:
+            _log.warning(
+                "channel %s: payer refund: %s; sealing only, distribute_sealed pays out the rest (refund %d) later",
+                verified.channel_id,
+                problem,
+                refund,
+            )
+        return problem is None
+
+    def _distribute_instructions(
+        self,
+        *,
+        channel: Pubkey,
+        payer: Pubkey,
+        payee: Pubkey,
+        rent_payer: Pubkey,
+        mint: Pubkey,
+        token_program: Pubkey,
+        distribution: list[Distribution],
+        program_id: Pubkey,
+    ) -> list[Instruction]:
+        # Distribute against the payee seat the channel was opened and
+        # validated with in verify_open (the fee payer, zero share); the
+        # settled funds flow entirely through the bound distribution split
+        # (gate.pay_to, not the global recipient - a usage gate may set its
+        # own pay_to, and distribute must target that ATA).
+        fee_payer = self._signer().pubkey
+        treasury = treasury_owner()
+        # Recipient accounts are never created here: the open was refused
+        # unless each already existed and was usable (_ensure_payouts_ready),
+        # and funding them would let an owner close and recreate the
+        # account to collect the fee payer's rent on every settlement.
+        return [
+            create_idempotent_associated_token_account(fee_payer, payee, mint, token_program),
+            create_idempotent_associated_token_account(fee_payer, treasury, mint, token_program),
+            build_distribute_instruction(
+                channel=channel,
+                payer=payer,
+                payee=payee,
+                mint=mint,
+                recipients=distribution,
+                token_program=token_program,
+                program_id=program_id,
+                treasury=treasury,
+                rent_payer=rent_payer,
+            ),
+        ]
+
+    async def _submit(self, rpc: SolanaRpc, instructions: list[Instruction]) -> tuple[str, bool]:
+        """Sign as the fee payer and send; returns the signature and whether it
+        landed (see :func:`_submit_settlement`)."""
+        signer = self._signer()
+        blockhash = Hash.from_string((await rpc.get_latest_blockhash()).value.blockhash)
+        wire = await build_partially_signed_v0_transaction(instructions, signer.pubkey, blockhash, signer)
+        signature = str(txv1.decode_transaction(wire).signatures[0])
+        settle_rpc = SolanaRpc(self._config.effective_rpc_url(), timeout=_SETTLE_REQUEST_SECONDS)
+        try:
+            return signature, await _submit_settlement(settle_rpc, wire, signature)
+        finally:
+            await settle_rpc.aclose()
 
     def _signer(self) -> TransactionSigner:
         signer = self._config.effective_x402_signer()
@@ -584,7 +776,9 @@ class X402Upto:
             problem = (
                 "does not exist"
                 if account is None
-                else _unusable_token_account(account[1], account[0], entry.recipient, mint, token_program)
+                else unusable_settlement_account(
+                    Pubkey.from_string(account[1]), account[0], entry.recipient, mint, token_program
+                )
             )
             if problem is not None:
                 raise InvalidProofError(
@@ -719,64 +913,6 @@ async def _submit_settlement(rpc: SolanaRpc, wire: bytes, signature: str) -> boo
             _log.error("x402 upto: cancelled while settling; reconcile transaction %s", signature)
         raise
     return True
-
-
-_TOKEN_ACCOUNT_LEN = 165
-_TOKEN_ACCOUNT_INITIALIZED = 1
-_TOKEN_ACCOUNT_FROZEN = 2
-_TOKEN_ACCOUNT_TYPE = 2
-_EXTENSION_IMMUTABLE_OWNER = 7
-
-
-def _unsupported_account_extension(data: bytes) -> int | None:
-    """The first Token-2022 account extension other than ImmutableOwner."""
-    if len(data) == _TOKEN_ACCOUNT_LEN:
-        return None
-    if data[_TOKEN_ACCOUNT_LEN] != _TOKEN_ACCOUNT_TYPE:
-        return data[_TOKEN_ACCOUNT_LEN]
-    cursor = _TOKEN_ACCOUNT_LEN + 1
-    while cursor < len(data):
-        if not any(data[cursor:]):
-            return None
-        header = data[cursor : cursor + 4]
-        if len(header) < 4:
-            return 0xFFFF
-        extension = int.from_bytes(header[0:2], "little")
-        length = int.from_bytes(header[2:4], "little")
-        if extension != _EXTENSION_IMMUTABLE_OWNER:
-            return extension
-        cursor += 4 + length
-        if cursor > len(data):
-            return 0xFFFF
-    return None
-
-
-def _unusable_token_account(
-    program: str, data: bytes, owner: Pubkey, mint: Pubkey, token_program: Pubkey
-) -> str | None:
-    """Why a token account cannot receive a payout, or ``None`` when it can.
-
-    Mirrors the Rust ``unusable_settlement_account``.
-    """
-    if program != str(token_program):
-        return "is not owned by the declared token program"
-    if len(data) < _TOKEN_ACCOUNT_LEN:
-        return "is not an initialized token account"
-    account_mint = Pubkey.from_bytes(data[0:32])
-    account_owner = Pubkey.from_bytes(data[32:64])
-    state = data[108]
-    if account_mint != mint:
-        return f"holds mint {account_mint} rather than {mint}"
-    if account_owner != owner:
-        return f"is owned by {account_owner} rather than {owner}"
-    if state == _TOKEN_ACCOUNT_FROZEN:
-        return "is frozen"
-    extension = _unsupported_account_extension(data)
-    if extension is not None:
-        return f"carries token account extension {extension}, which this server will not settle through"
-    if state != _TOKEN_ACCOUNT_INITIALIZED:
-        return f"is in account state {state}"
-    return None
 
 
 def _request_path(request: Any) -> str:

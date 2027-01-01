@@ -342,6 +342,41 @@ reports it via the `Charge` dependency, then the gate settles the actual amount
 and refunds the remainder. It is gated with `require_usage` / `RequireUsage`
 (rather than `require_payment`) and needs an operator signer.
 
+When the payer's token account can no longer take the refund (closed or frozen
+since the open), settlement only seals the channel: `distribute` would send the
+refund to the protocol treasury. The seller's payout waits with it, so run
+`distribute_sealed` periodically. It finds those channels on chain and pays each
+out once the account is usable again, or once the withdraw delay (15 minutes by
+default) has passed since the open, when the refund goes to the treasury:
+
+```python
+import asyncio
+import logging
+
+import solana_pay_kit
+from solana_pay_kit.protocols.x402.upto import X402Upto
+
+async def distribute_sealed_channels() -> None:
+    engine = X402Upto(solana_pay_kit.config())
+    while True:
+        try:
+            # Recipients of gates with their own pay_to go in pay_to=[...].
+            await engine.distribute_sealed()
+        except Exception:
+            logging.exception("distribute_sealed failed; trying again later")
+        await asyncio.sleep(300)
+```
+
+Start it as a background task, or call
+`asyncio.run(engine.distribute_sealed())` from a scheduled job. A channel whose
+recipient account is itself closed or frozen waits until that account is usable.
+
+The RPC endpoint must serve `getProgramAccounts`, `getBlocksWithLimit` and
+`getBlockTime`, and keep blocks for longer than the withdraw delay: without the
+block times a deferred payout never reaches its deadline. The delay counts from
+the open, not from the settlement. Waiting is not a guarantee for the payer:
+`distribute` is permissionless, so anyone can run it on a sealed channel earlier.
+
 `batch-settlement` ships as
 `solana_pay_kit.protocols.x402.batch_settlement` (the self-facilitating
 `X402BatchSettlement` server: deposit and voucher verification, claim, settle

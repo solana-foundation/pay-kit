@@ -282,6 +282,35 @@ class SolanaRpc:
         value = result.get("value") if isinstance(result, dict) else None
         return value if isinstance(value, dict) else {}
 
+    async def get_program_accounts(
+        self, program_id: str, filters: list[dict[str, Any]], commitment: str = "confirmed"
+    ) -> list[tuple[str, bytes]]:
+        """``getProgramAccounts``: the ``(address, data)`` of each account of
+        ``program_id`` that matches every filter."""
+        result = await self._call(
+            "getProgramAccounts",
+            [program_id, {"encoding": "base64", "commitment": commitment, "filters": filters}],
+        )
+        if not isinstance(result, list):
+            raise _RpcError("getProgramAccounts returned no account list", code="payment_invalid")
+        found: list[tuple[str, bytes]] = []
+        for entry in result:
+            account = self._decode_account(entry.get("account")) if isinstance(entry, dict) else None
+            if account is not None:
+                found.append((str(entry.get("pubkey")), account[0]))
+        return found
+
+    async def get_first_block(self, slot: int) -> tuple[int, int]:
+        """``(slot, unix time)`` of the first block at or after ``slot`` the node
+        has: ``getBlockTime`` alone fails for a skipped slot or a pruned block."""
+        blocks = await self._call("getBlocksWithLimit", [slot, 1, {"commitment": "confirmed"}])
+        if not isinstance(blocks, list) or not blocks:
+            raise _RpcError(f"no block at or after slot {slot}", code="payment_invalid")
+        result = await self._call("getBlockTime", [blocks[0]])
+        if isinstance(result, bool) or not isinstance(result, int):
+            raise _RpcError("getBlockTime returned no time", code="payment_invalid")
+        return blocks[0], result
+
     async def get_signature_statuses(
         self, signatures: list[str], *, search_transaction_history: bool = False
     ) -> list[Any]:
