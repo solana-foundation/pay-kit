@@ -276,6 +276,24 @@ func TestUptoDistributeSealedEndsTheWaitOnAPrunedNode(t *testing.T) {
 	}
 }
 
+func TestUptoDistributeSealedForgetsChannelsPaidOutElsewhere(t *testing.T) {
+	engine, fake := sealedFixture(t)
+	fake.list(t, engine, nil)
+	fake.openedAt = time.Now().Unix()
+	pass := func(want int) {
+		t.Helper()
+		_, err := engine.DistributeSealed(context.Background())
+		if (err != nil) != (fake.listErr != nil) || len(engine.waiting) != want {
+			t.Fatalf("waiting = %d, err %v, want %d", len(engine.waiting), err, want)
+		}
+	}
+	pass(1)
+	fake.listErr = errors.New("node unavailable")
+	pass(1)
+	fake.listed, fake.listErr = nil, nil
+	pass(0)
+}
+
 // The program would send the recipient's share to the treasury too, so an
 // unusable recipient account holds the payout back, whatever the deadline.
 func TestUptoDistributeSealedWaitsForTheRecipientAccount(t *testing.T) {

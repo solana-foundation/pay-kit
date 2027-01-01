@@ -99,6 +99,7 @@ func (u *X402Upto) DistributeSealed(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sealed channel lookup failed: %w", err)
 	}
+	u.forgetWaiting(accounts)
 	var signatures []string
 	for _, entry := range accounts {
 		if err := ctx.Err(); err != nil {
@@ -212,6 +213,24 @@ func (u *X402Upto) distributeChannel(ctx context.Context, chain sealedChannelRPC
 	delete(u.waiting, open.ChannelID)
 	u.mu.Unlock()
 	return tx.Signatures[0], nil
+}
+
+// forgetWaiting drops channels that are no longer sealed: another worker, or a
+// payout whose outcome stayed unknown, distributed them.
+func (u *X402Upto) forgetWaiting(sealed rpc.GetProgramAccountsResult) {
+	listed := make(map[solana.PublicKey]struct{}, len(sealed))
+	for _, entry := range sealed {
+		if entry != nil {
+			listed[entry.Pubkey] = struct{}{}
+		}
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for channel := range u.waiting {
+		if _, ok := listed[channel]; !ok {
+			delete(u.waiting, channel)
+		}
+	}
 }
 
 // waitingSince is when this engine first saw the channel waiting for its
