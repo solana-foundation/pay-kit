@@ -7,7 +7,8 @@
  */
 import { readFileSync } from 'node:fs';
 import { test, expect, beforeEach, afterEach, vi } from 'vitest';
-import { Store } from 'mppx/server';
+import { Challenge, Credential } from 'mppx';
+import { Mppx, Store } from 'mppx/server';
 import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction } from '@solana-program/compute-budget';
 import { getTransferSolInstruction } from '@solana-program/system';
 import { findAssociatedTokenPda, getTransferCheckedInstruction } from '@solana-program/token';
@@ -2073,35 +2074,382 @@ test('pull: a forged client signature is refused before it is claimed', async ()
     ).resolves.toMatchObject({ status: 'success' });
 });
 
-test('pull: recovers an accepted send with a lost response exactly once without rebroadcast', async () => {
+test.each([false, true])(
+    'pull: recovers an accepted send with a lost response exactly once (lapsed=%s)',
+    async lapsed => {
+        const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
+        const transaction = await buildSolPaymentTxBase64(RECIPIENT, 1000000);
+        const credential = transactionCredential(transaction, { amount: '1000000' });
+        const key = consumedSignatureKey(transactionSignatureFromBase64(transaction));
+        const rpcMethods: string[] = [];
+        mockServerBroadcastFetch(solTransferTx(RECIPIENT, 1000000), rpcMethods);
+        const successfulFetch = globalThis.fetch;
+        globalThis.fetch = async (url, init) => {
+            const response = await successfulFetch(url, init);
+            if (JSON.parse(init?.body as string).method === 'sendTransaction') {
+                // The node accepted the wire transaction, but the HTTP response was lost.
+                throw new Error('send response lost');
+            }
+            return response;
+        };
+        await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already in progress');
+        const pending = await store.get(key);
+        expect(pending).toMatchObject({ state: 'pending' });
+        if (lapsed) {
+            // The lease lapses on the ledger key and its legacy mirror alike.
+            await store.put(key, { ...(pending as object), leaseUntil: 0 });
+            const legacy = legacyConsumedSignatureKey(transactionSignatureFromBase64(transaction));
+            await store.put(legacy, { ...((await store.get(legacy)) as object), leaseUntil: 0 });
+        }
+        globalThis.fetch = successfulFetch;
+
+        await expect(method.verify({ credential, request: {} as any })).resolves.toMatchObject({ status: 'success' });
+        await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already consumed');
+        expect(rpcMethods.filter(method => method === 'sendTransaction')).toHaveLength(1);
+        expect(rpcMethods.filter(method => method === 'simulateTransaction')).toHaveLength(1);
+    },
+);
+
+// While the payment may still land the client is told to repeat its
+// credential: a fresh challenge could make it pay twice.
+const IN_PROGRESS = { name: 'SettlementInProgressError', status: 409 };
+
+/** A charge whose node takes the transaction; `answer` may replace the node's answer to a method. */
+async function unresolvedCharge(answer: (rpcMethod: string) => Promise<Response | undefined> | Response | undefined) {
     const method = charge({ recipient: RECIPIENT, network: 'devnet', rpcUrl: 'https://mock-rpc', store });
     const transaction = await buildSolPaymentTxBase64(RECIPIENT, 1000000);
     const credential = transactionCredential(transaction, { amount: '1000000' });
-    const key = consumedSignatureKey(transactionSignatureFromBase64(transaction));
     const rpcMethods: string[] = [];
     mockServerBroadcastFetch(solTransferTx(RECIPIENT, 1000000), rpcMethods);
-    const successfulFetch = globalThis.fetch;
+    const node = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
-        const response = await successfulFetch(url, init);
-        if (JSON.parse(init?.body as string).method === 'sendTransaction') {
-            // The node accepted the wire transaction, but the HTTP response was lost.
-            throw new Error('send response lost');
-        }
-        return response;
+        const response = await node(url, init);
+        return (await answer(JSON.parse(init?.body as string).method)) ?? response;
     };
-    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('send response lost');
-    const pending = await store.get(key);
-    expect(pending).toMatchObject({ state: 'pending' });
-    // The lease lapses on the ledger key and its legacy mirror alike.
-    await store.put(key, { ...(pending as object), leaseUntil: 0 });
-    const legacy = legacyConsumedSignatureKey(transactionSignatureFromBase64(transaction));
-    await store.put(legacy, { ...((await store.get(legacy)) as object), leaseUntil: 0 });
-    globalThis.fetch = successfulFetch;
+    const pay = () => method.verify({ credential, request: {} as any });
+    return {
+        credential,
+        pay,
+        rpcMethods,
+        transaction,
+        sends: () => rpcMethods.filter(name => name === 'sendTransaction').length,
+    };
+}
 
-    await expect(method.verify({ credential, request: {} as any })).resolves.toMatchObject({ status: 'success' });
-    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already consumed');
-    expect(rpcMethods.filter(method => method === 'sendTransaction')).toHaveLength(1);
-    expect(rpcMethods.filter(method => method === 'simulateTransaction')).toHaveLength(1);
+test('pull: of two retries that find the lost payment on chain, one is granted', async () => {
+    let lost = true;
+    const { pay, sends } = await unresolvedCharge(name => {
+        if (lost && name === 'sendTransaction') throw new Error('send response lost');
+        return undefined;
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    lost = false;
+
+    const results = await Promise.allSettled([pay(), pay(), pay()]);
+
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    await expect(pay()).rejects.toThrow('already consumed');
+    expect(sends()).toBe(1);
+});
+
+test.each([
+    { name: 'unknown', status: null },
+    { name: 'processed', status: { confirmationStatus: 'processed', err: null } },
+    { name: 'without a level', status: { err: null } },
+])('pull: a retry while the payment is $name is still in progress', async ({ status }) => {
+    let settled = false;
+    const { pay, rpcMethods, sends } = await unresolvedCharge(name => {
+        if (!settled && name === 'sendTransaction') throw new Error('send response lost');
+        if (!settled && name === 'getSignatureStatuses') return rpcSuccess({ value: [status] });
+        return undefined;
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    expect(rpcMethods).not.toContain('getTransaction');
+    settled = true;
+    await expect(pay()).resolves.toMatchObject({ status: 'success' });
+    expect(sends()).toBe(1);
+});
+
+test('pull: a payment that failed on chain is refused, not in progress', async () => {
+    const { pay } = await unresolvedCharge(name => {
+        if (name === 'sendTransaction') throw new Error('send response lost');
+        if (name !== 'getSignatureStatuses') return undefined;
+        return rpcSuccess({ value: [{ confirmationStatus: 'confirmed', err: { InstructionError: [0, 'Custom'] } }] });
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    await expect(pay()).rejects.toThrow('Transaction failed');
+});
+
+test('pull: a payment the node refused in preflight is refused and may be sent again', async () => {
+    let refusing = true;
+    const { pay, sends } = await unresolvedCharge(name =>
+        refusing && name === 'sendTransaction'
+            ? Response.json({ error: { code: -32002, data: { err: 'BlockhashNotFound' }, message: 'refused' } })
+            : undefined,
+    );
+    const refused = await pay().catch((error: unknown) => error);
+    expect(refused).toMatchObject({ message: 'RPC error: refused' });
+    expect(refused).not.toMatchObject(IN_PROGRESS);
+
+    refusing = false;
+    await expect(pay()).resolves.toMatchObject({ status: 'success' });
+    await expect(pay()).rejects.toThrow('already consumed');
+    expect(sends()).toBe(2);
+});
+
+test('pull: a simulation that fails because the same payment was just sent is in progress', async () => {
+    let markSent = () => {};
+    let markRefused = () => {};
+    let markBothSimulate = () => {};
+    const sent = new Promise<void>(resolve => (markSent = resolve));
+    const refused = new Promise<void>(resolve => (markRefused = resolve));
+    const bothSimulate = new Promise<void>(resolve => (markBothSimulate = resolve));
+    let simulations = 0;
+    const { pay, sends } = await unresolvedCharge(async name => {
+        if (name === 'sendTransaction') markSent();
+        if (name === 'getSignatureStatuses') await refused;
+        if (name !== 'simulateTransaction') return undefined;
+        if (++simulations === 1) {
+            await bothSimulate;
+            return undefined;
+        }
+        markBothSimulate();
+        await sent;
+        return rpcSuccess({ value: { err: 'AlreadyProcessed', logs: [] } });
+    });
+    const both = [pay(), pay()];
+    await expect(Promise.race(both)).rejects.toMatchObject(IN_PROGRESS);
+    markRefused();
+    expect((await Promise.allSettled(both)).filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(sends()).toBe(1);
+});
+
+test('pull: a payment still held by a replica on the previous release is in progress', async () => {
+    const { credential, pay, sends, transaction } = await unresolvedCharge(() => undefined);
+    const { id, request } = credential.challenge;
+    await store.put(legacyConsumedSignatureKey(transactionSignatureFromBase64(transaction)), {
+        binding: JSON.stringify({ challengeId: id ?? null, request }),
+        leaseUntil: Date.now() + 60_000,
+        state: 'pending',
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    expect(sends()).toBe(0);
+
+    // Its lease lapsed: the payment is looked up, never sent from here.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+    await expect(pay()).resolves.toMatchObject({ status: 'success' });
+    await expect(pay()).rejects.toThrow('already consumed');
+    expect(sends()).toBe(0);
+});
+
+test('pull: a payment the node never took is refused once its lease lapsed', async () => {
+    const { pay, sends } = await unresolvedCharge(name => {
+        if (name === 'sendTransaction') return Response.json({ error: { code: 429, message: 'Too many requests' } });
+        return name === 'getSignatureStatuses' ? rpcSuccess({ value: [null] }) : undefined;
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 22 * 60_000);
+    await expect(pay()).rejects.toThrow('never confirmed');
+    expect(sends()).toBe(1);
+});
+
+test('pull: a payment whose grant began stays in progress when the node lost sight of it', async () => {
+    let missing = false;
+    const { pay, sends } = await unresolvedCharge(name =>
+        missing && name === 'getSignatureStatuses' ? rpcSuccess({ value: [null] }) : undefined,
+    );
+    const atomic = store as unknown as { update: (...args: unknown[]) => Promise<unknown> };
+    const update = atomic.update.bind(store);
+    let writes = 0;
+    // Two claims, the grant's start and the legacy key; then the ledger key fails.
+    vi.spyOn(atomic, 'update').mockImplementation(async (...args) => {
+        if (++writes === 5) throw new Error('store unavailable');
+        return await update(...args);
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 22 * 60_000);
+    missing = true;
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    missing = false;
+    await expect(pay()).resolves.toMatchObject({ status: 'success' });
+    expect(sends()).toBe(1);
+});
+
+test('pull: a claim the store refuses is in progress, and the retry sends the payment', async () => {
+    const { pay, sends } = await unresolvedCharge(() => undefined);
+    const atomic = store as unknown as { update: (...args: unknown[]) => Promise<unknown> };
+    vi.spyOn(atomic, 'update').mockRejectedValueOnce(new Error('store unavailable'));
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    expect(sends()).toBe(0);
+    await expect(pay()).resolves.toMatchObject({ status: 'success' });
+});
+
+test.each([1, 2])('pull: recovery stays in progress while the store refuses write %i', async failing => {
+    let lost = true;
+    const { pay, sends } = await unresolvedCharge(name => {
+        if (lost && name === 'sendTransaction') throw new Error('send response lost');
+        return undefined;
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    lost = false;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 22 * 60_000);
+
+    const atomic = store as unknown as { update: (...args: unknown[]) => Promise<unknown> };
+    const update = atomic.update.bind(store);
+    let writes = 0;
+    vi.spyOn(atomic, 'update').mockImplementation(async (...args) => {
+        if (++writes === failing) throw new Error('store unavailable');
+        return await update(...args);
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    now.mockReturnValue(Date.now() + 22 * 60_000);
+    await expect(pay()).resolves.toMatchObject({ status: 'success' });
+    expect(sends()).toBe(1);
+});
+
+test('pull: giving the claim back leaves a grant that began meanwhile', async () => {
+    const { credential, pay, transaction } = await unresolvedCharge(() => undefined);
+    const { id, request } = credential.challenge;
+    const signature = transactionSignatureFromBase64(transaction);
+    const held = {
+        binding: JSON.stringify({ challengeId: id ?? null, request }),
+        leaseUntil: Date.now() + 60_000,
+        state: 'pending',
+    };
+    const granting = { ...held, grant: 'other', state: 'granting' };
+    const atomic = store as unknown as { update: (...args: unknown[]) => Promise<unknown> };
+    const update = atomic.update.bind(store);
+    vi.spyOn(atomic, 'update').mockImplementation(async (...args) => {
+        // A previous-release replica holds the payment, and another request began its grant.
+        if (args[0] === legacyConsumedSignatureKey(signature)) {
+            await store.put(consumedSignatureKey(signature), granting);
+            await store.put(legacyConsumedSignatureKey(signature), held);
+        }
+        return await update(...args);
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    expect(await store.get(consumedSignatureKey(signature))).toEqual(granting);
+});
+
+test('pull: a claim that cannot be given back leaves the payment in progress', async () => {
+    const { credential, pay, sends, transaction } = await unresolvedCharge(() => undefined);
+    const { id, request } = credential.challenge;
+    const legacyKey = legacyConsumedSignatureKey(transactionSignatureFromBase64(transaction));
+    const held = {
+        binding: JSON.stringify({ challengeId: id ?? null, request }),
+        leaseUntil: Date.now() + 60_000,
+        state: 'pending',
+    };
+    const atomic = store as unknown as { update: (...args: unknown[]) => Promise<unknown> };
+    const update = atomic.update.bind(store);
+    let storeDown = false;
+    vi.spyOn(atomic, 'update').mockImplementation(async (...args) => {
+        // A previous-release replica holds the payment; the store fails right after.
+        if (storeDown) throw new Error('store unavailable');
+        if (args[0] !== legacyKey) return await update(...args);
+        await store.put(legacyKey, held);
+        storeDown = true;
+        return await update(...args);
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    expect(sends()).toBe(0);
+});
+
+test.each([
+    { at: 'sendTransaction', body: { error: { code: -32002, data: { err: 'AlreadyProcessed' }, message: 'sent' } } },
+    { at: 'sendTransaction', body: { error: { code: -32005, message: 'node is behind' } } },
+    { at: 'getTransaction', body: { result: null } },
+    { at: 'getTransaction', body: { error: { code: -32603, message: 'unavailable' } } },
+])('pull: $at answering $body leaves the payment in progress until the retry', async ({ at, body }) => {
+    let answered = false;
+    const { pay, sends } = await unresolvedCharge(name => {
+        if (answered || name !== at) return undefined;
+        answered = true;
+        return Response.json(body);
+    });
+    await expect(pay()).rejects.toMatchObject(IN_PROGRESS);
+    await expect(pay()).resolves.toMatchObject({ status: 'success' });
+    expect(sends()).toBe(1);
+});
+
+/** Settles `paid` on a fake clock that runs as fast as the polling asks for it. */
+async function onFastClock<T>(pay: () => Promise<T>): Promise<PromiseSettledResult<T>> {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout'] });
+    try {
+        let outcome: PromiseSettledResult<T> | undefined;
+        void Promise.allSettled([pay()]).then(([result]) => (outcome = result));
+        while (!outcome) {
+            await vi.advanceTimersByTimeAsync(1_000);
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        return outcome;
+    } finally {
+        vi.useRealTimers();
+    }
+}
+
+test('pull: a status read that fails does not end the wait', async () => {
+    let failures = 1;
+    const { pay } = await unresolvedCharge(name => {
+        if (name === 'getSignatureStatuses' && failures-- > 0) throw new Error('node unavailable');
+        return undefined;
+    });
+    expect(await onFastClock(pay)).toMatchObject({ status: 'fulfilled', value: { status: 'success' } });
+});
+
+test('pull: a payment that does not confirm in time stays in progress', async () => {
+    const { pay } = await unresolvedCharge(name =>
+        name === 'getSignatureStatuses' ? rpcSuccess({ value: [null] }) : undefined,
+    );
+    expect(await onFastClock(pay)).toMatchObject({ reason: IN_PROGRESS, status: 'rejected' });
+});
+
+// `html` renders a payment page to browsers; a second page would ask for a second payment.
+test('pull: a browser whose payment is in progress gets no payment page', async () => {
+    const method = charge({
+        html: true,
+        network: 'devnet',
+        recipient: RECIPIENT,
+        recoverExpired: true,
+        rpcUrl: 'https://mock-rpc',
+        store,
+    });
+    const mppx = Mppx.create({ methods: [method], realm: 'test', secretKey: 'settlement-in-progress-test-secret-32b' });
+    mockServerBroadcastFetch(solTransferTx(RECIPIENT, 1000000));
+    const node = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+        const { method: name } = JSON.parse(init?.body as string);
+        if (name === 'getLatestBlockhash') {
+            return rpcSuccess({ context: { slot: 1 }, value: { blockhash: RECIPIENT, lastValidBlockHeight: 100 } });
+        }
+        if (name === 'sendTransaction') throw new Error('send response lost');
+        return await node(url, init);
+    };
+    const visit = async (headers: Record<string, string>) => {
+        const result = await mppx.charge({ amount: '1000000', currency: 'sol' })(
+            new Request('http://merchant.test/', { headers: { accept: 'text/html', ...headers } }),
+        );
+        if (result.status !== 402) throw new Error('expected a refusal');
+        return result.challenge as Response;
+    };
+    const page = await visit({});
+    expect(page.status).toBe(402);
+    expect(page.headers.get('content-type')).toContain('text/html');
+
+    const transaction = await buildSolPaymentTxBase64(RECIPIENT, 1000000);
+    const authorization = Credential.serialize({
+        challenge: Challenge.fromResponse(page),
+        payload: { transaction, type: 'transaction' },
+    });
+    const settling = await visit({ authorization });
+    expect(settling.status).toBe(409);
+    expect(settling.headers.get('www-authenticate')).toBeNull();
+    expect(settling.headers.get('retry-after')).toBe('1');
+    expect(await settling.json()).toMatchObject({ status: 409, title: 'Settlement Already In Progress' });
 });
 
 test('push cannot overwrite a pull reservation after passing its initial replay check', async () => {
@@ -2191,12 +2539,14 @@ test.each([false, true])('pull: atomic consumption failure grants no receipt (co
     const credential = transactionCredential(transaction, { amount: '1000000' });
     const key = consumedSignatureKey(transactionSignatureFromBase64(transaction));
     mockServerBroadcastFetch(solTransferTx(RECIPIENT, 1000000));
-    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('atomic storage unavailable');
+    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already in progress');
     expect(await store.get(key)).toMatchObject({ state: committed ? 'confirmed' : 'granting' });
     fail = false;
-    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow(
-        committed ? 'already consumed' : 'already in progress',
-    );
+    // The payment landed, so the retry finishes a grant that was not written.
+    const retry = method.verify({ credential, request: {} as any });
+    if (committed) await expect(retry).rejects.toThrow('already consumed');
+    else await expect(retry).resolves.toMatchObject({ status: 'success' });
+    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already consumed');
 });
 
 // The two keys of a grant cannot change atomically. A store failure after
@@ -2231,7 +2581,7 @@ test('pull: a grant interrupted between its two keys is finished by the retry', 
     const legacy = legacyConsumedSignatureKey(signature);
     const rpcMethods: string[] = [];
     mockServerBroadcastFetch(solTransferTx(RECIPIENT, 1000000), rpcMethods);
-    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('atomic storage unavailable');
+    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already in progress');
     expect(await store.get(legacy)).toMatchObject({ state: 'confirmed' });
     expect(await store.get(key)).toMatchObject({ state: 'granting' });
 
@@ -2276,7 +2626,7 @@ test('pull: a legacy key confirmed by an old replica during a grant stays consum
     const key = consumedSignatureKey(signature);
     const legacy = legacyConsumedSignatureKey(signature);
     mockServerBroadcastFetch(solTransferTx(RECIPIENT, 1000000));
-    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('atomic storage unavailable');
+    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already in progress');
     expect(await store.get(key)).toMatchObject({ state: 'granting' });
     expect(await store.get(legacy)).toMatchObject({ state: 'pending' });
 
@@ -2305,7 +2655,7 @@ test('pull: a legacy key confirmed by another grant stays consumed', async () =>
         if (JSON.parse(init?.body as string).method === 'sendTransaction') throw new Error('send response lost');
         return response;
     };
-    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('send response lost');
+    await expect(method.verify({ credential, request: {} as any })).rejects.toThrow('already in progress');
     globalThis.fetch = successfulFetch;
     // A previous-release replica recovered the legacy record and served it.
     const pending = (await store.get(legacy)) as object;

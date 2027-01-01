@@ -48,6 +48,7 @@ export {
     PaymentRequiredError,
     ProtocolIncompatibleError,
     ProtocolNotSupportedError,
+    SettlementInProgressError,
     UnknownGateError,
 } from './errors.js';
 export { type ExpressRoutesApp, introspectExpressRoutes, type IntrospectedRoute } from './express-routes.js';
