@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"sync"
 	"time"
@@ -179,6 +180,22 @@ type UptoSettlementResponse struct {
 	Amount      string `json:"amount"`
 }
 
+// UptoErrorSettlementPending is the errorReason of a receipt whose settlement
+// was sent but is not confirmed yet. Same string as the Rust server.
+const UptoErrorSettlementPending = "settlement_pending"
+
+// UptoSettlementPendingError is returned by [X402Upto.SettleActual] when the
+// settlement may have been sent and its outcome is unknown. It may have charged
+// the payer, so the caller owes the response it was for. Settlement is the
+// receipt to release it with; it names the transaction to reconcile.
+type UptoSettlementPendingError struct {
+	Settlement UptoSettlementResponse
+}
+
+func (e *UptoSettlementPendingError) Error() string {
+	return "settlement of transaction " + e.Settlement.Transaction + " is not confirmed yet"
+}
+
 // AssertSettlementWithinCeiling enforces actual <= max at settlement.
 func AssertSettlementWithinCeiling(actual, max uint64) error {
 	if actual > max {
@@ -256,6 +273,7 @@ type X402Upto struct {
 	feePayer           solana.PublicKey
 	receiverAuthorizer solana.PublicKey
 	inFlight           map[string]struct{}
+	waiting            map[solana.PublicKey]time.Time // see waitingSince
 	mu                 sync.Mutex
 }
 
@@ -321,6 +339,7 @@ func NewX402Upto(cfg UptoConfig) (*X402Upto, error) {
 		feePayer:           feePayer,
 		receiverAuthorizer: receiverAuthorizer,
 		inFlight:           map[string]struct{}{},
+		waiting:            map[solana.PublicKey]time.Time{},
 	}, nil
 }
 
@@ -560,7 +579,12 @@ func (u *X402Upto) validateChannelState(channel *pcgen.Channel, prepared *Prepar
 	return nil
 }
 
-// SettleActual settles a metered actual amount against a verified open.
+// SettleActual settles a metered actual amount against a verified open. When
+// the payer's token account cannot take the refund, or cannot be read, it only
+// seals the channel and DistributeSealed pays it out later. A settlement that
+// may have been sent but could not be confirmed is a
+// [*UptoSettlementPendingError]; any other error means no node took it, or it
+// failed on-chain.
 func (u *X402Upto) SettleActual(ctx context.Context, open *UptoVerifiedOpen, actual uint64) (UptoSettlementResponse, error) {
 	if open == nil {
 		return UptoSettlementResponse{}, errors.New("verified open is required")
@@ -601,6 +625,44 @@ func (u *X402Upto) SettleActual(ctx context.Context, open *UptoVerifiedOpen, act
 			return UptoSettlementResponse{}, err
 		}
 	}
+	// The usage is already served and the channel must be sealed either way, so
+	// a failed read defers the payout instead of failing the settlement.
+	blocked, err := u.refundBlocked(ctx, open, actual)
+	if err != nil {
+		blocked = err.Error()
+	}
+	if blocked == "" {
+		payout, err := u.distributeInstructions(open)
+		if err != nil {
+			return UptoSettlementResponse{}, err
+		}
+		instructions = append(instructions, payout...)
+	} else {
+		slog.Warn("x402 upto: payer refund account cannot be paid; sealing without distributing, run DistributeSealed to pay out",
+			"channel", open.ChannelID, "payer", open.Payer, "refund", open.Deposit-actual, "reason", blocked)
+	}
+	tx, err := u.signSettlement(ctx, instructions)
+	if err != nil {
+		return UptoSettlementResponse{}, err
+	}
+	settlement := UptoSettlementResponse{Success: true, Payer: open.Payer.String(), Transaction: tx.Signatures[0].String(), Network: open.Network, Amount: strconv.FormatUint(actual, 10)}
+	landed, err := u.submitSettlement(ctx, tx)
+	if err != nil {
+		return UptoSettlementResponse{}, err
+	}
+	if !landed {
+		slog.Error("x402 upto: settlement outcome unknown; reconcile this transaction",
+			"transaction", settlement.Transaction, "channel", open.ChannelID, "amount", actual)
+		settlement.Success = false
+		settlement.ErrorReason = UptoErrorSettlementPending
+		return UptoSettlementResponse{}, &UptoSettlementPendingError{Settlement: settlement}
+	}
+	return settlement, nil
+}
+
+// distributeInstructions is the payout of a sealed channel: the payee's and
+// the treasury's token accounts, then distribute.
+func (u *X402Upto) distributeInstructions(open *UptoVerifiedOpen) ([]solana.Instruction, error) {
 	payee := open.Payee
 	if payee.IsZero() {
 		payee = u.feePayer
@@ -610,45 +672,103 @@ func (u *X402Upto) SettleActual(ctx context.Context, open *UptoVerifiedOpen, act
 		Mint: open.Mint, Recipients: open.Distribution, TokenProgram: open.TokenProgram, ProgramID: open.ProgramID,
 	})
 	if err != nil {
-		return UptoSettlementResponse{}, err
+		return nil, err
 	}
 	createPayeeATA, err := solanatx.BuildCreateAssociatedTokenAccount(u.feePayer, payee, open.Mint, open.TokenProgram)
 	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("build payee ATA create: %w", err)
+		return nil, fmt.Errorf("build payee ATA create: %w", err)
 	}
 	createTreasuryATA, err := solanatx.BuildCreateAssociatedTokenAccount(u.feePayer, paymentchannels.TreasuryOwner(), open.Mint, open.TokenProgram)
 	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("build treasury ATA create: %w", err)
+		return nil, fmt.Errorf("build treasury ATA create: %w", err)
 	}
 	// Recipient accounts are never created here: VerifyOpen refused the open
 	// unless each already existed and was usable (ensurePayoutsReady), and
 	// funding them would let an owner close and recreate the account to
 	// collect the fee payer's rent on every settlement.
-	instructions = append(instructions, createPayeeATA, createTreasuryATA, distribute)
+	return []solana.Instruction{createPayeeATA, createTreasuryATA, distribute}, nil
+}
+
+func (u *X402Upto) signSettlement(ctx context.Context, instructions []solana.Instruction) (*solana.Transaction, error) {
 	blockhash, err := u.rpc.GetLatestBlockhash(ctx, rpc.CommitmentConfirmed)
 	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("blockhash fetch failed: %w", err)
+		return nil, fmt.Errorf("blockhash fetch failed: %w", err)
 	}
 	if blockhash == nil || blockhash.Value == nil {
-		return UptoSettlementResponse{}, errors.New("blockhash fetch failed: empty response")
+		return nil, errors.New("blockhash fetch failed: empty response")
 	}
 	tx, err := solana.NewTransaction(instructions, blockhash.Value.Blockhash, solana.TransactionPayer(u.feePayer))
 	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("build settlement transaction: %w", err)
+		return nil, fmt.Errorf("build settlement transaction: %w", err)
 	}
 	// settle_and_seal is signed by the fee payer (the channel payee); the
 	// receiver authorizer signs only the Ed25519 voucher above.
 	if err := signPaykitTransaction(ctx, tx, u.cfg.FeePayerSigner); err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("fee payer signing failed: %w", err)
+		return nil, fmt.Errorf("fee payer signing failed: %w", err)
 	}
-	signature, err := solanatx.SendTransaction(ctx, u.rpc, tx)
-	if err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("settle broadcast failed: %w", err)
+	return tx, nil
+}
+
+// Settlement submission budget; tests shorten it. The window is about the
+// lifetime of a blockhash: a transaction still missing after it is unlikely to
+// land.
+var (
+	uptoSettleWindow      = 60 * time.Second
+	uptoSettleResendEvery = 5 * time.Second
+)
+
+// submitSettlement sends the signed settlement and reports whether it landed.
+// False means its outcome is unknown and it may still land. An error means it
+// moved nothing: no node took it, or it landed and failed.
+//
+// A lost response, a timeout or a 5xx from a proxy that already forwarded it
+// is not a failure, so the signature decides. Until it does, the same signed
+// transaction is sent again, which cannot settle twice. A refusal is final
+// after a short look at the signature: a retrying proxy may relay the refusal
+// of its own repeat.
+func (u *X402Upto) submitSettlement(ctx context.Context, tx *solana.Transaction) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, uptoSettleWindow)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	sendTimeout := 3 * uptoSettleResendEvery
+	maybeSent := false
+	var err error
+	for first := true; ; first = false {
+		// The end of the window would cut a late send off, and that reads
+		// like a send whose answer was lost.
+		if first || time.Until(deadline) >= sendTimeout {
+			if err = ctx.Err(); err == nil {
+				err = u.sendSettlement(ctx, tx, sendTimeout)
+				maybeSent = maybeSent || !solanatx.IsNotSent(err)
+			}
+		}
+		refused := !maybeSent && solanatx.IsRefused(err)
+		wait := uptoSettleResendEvery
+		if refused {
+			wait /= 5
+		}
+
+		waitCtx, stop := context.WithTimeout(ctx, wait)
+		waitErr := solanatx.WaitForConfirmation(waitCtx, u.rpc, tx.Signatures[0])
+		stop()
+		switch {
+		case waitErr == nil:
+			return true, nil
+		case !errors.Is(waitErr, context.DeadlineExceeded) && !errors.Is(waitErr, context.Canceled):
+			return false, fmt.Errorf("settle confirmation failed: %w", waitErr)
+		case ctx.Err() != nil && maybeSent:
+			return false, nil
+		case refused || ctx.Err() != nil:
+			return false, fmt.Errorf("settle broadcast failed: %w", err)
+		}
 	}
-	if err := solanatx.WaitForConfirmation(ctx, u.rpc, signature); err != nil {
-		return UptoSettlementResponse{}, fmt.Errorf("settle confirmation failed: %w", err)
-	}
-	return UptoSettlementResponse{Success: true, Payer: open.Payer.String(), Transaction: signature.String(), Network: open.Network, Amount: strconv.FormatUint(actual, 10)}, nil
+}
+
+func (u *X402Upto) sendSettlement(ctx context.Context, tx *solana.Transaction, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, err := solanatx.SendTransaction(ctx, u.rpc, tx)
+	return err
 }
 
 // distribution returns the sealed recipient split: always the explicit

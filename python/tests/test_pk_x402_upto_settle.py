@@ -9,10 +9,15 @@ zero (no-voucher refund), and ceiling-exceeded cases.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import json
 import time
+from types import SimpleNamespace
+from typing import Any, cast
 
+import httpx
 import pytest
 from solana_keychain import MemorySigner
 from solders.keypair import Keypair  # type: ignore[import-untyped]
@@ -28,13 +33,15 @@ from solana_pay_kit import (
     Stablecoin,
     configure,
 )
+from solana_pay_kit._paycore.errors import PaymentError
 from solana_pay_kit._paycore.mints import resolve, token_program_for
 from solana_pay_kit._paycore.paymentchannels import Distribution, distribution_hash
-from solana_pay_kit._paycore.rpc import SolanaRpc
+from solana_pay_kit._paycore.rpc import PreflightRejectedError, SolanaRpc, is_not_sent, is_refused
+from solana_pay_kit._paycore.txv1 import decode_transaction
 from solana_pay_kit.config import reset
 from solana_pay_kit.errors import InvalidProofError
 from solana_pay_kit.protocols.x402.client.upto import build_upto_payload, encode_upto_header
-from solana_pay_kit.protocols.x402.upto import VerifiedUptoOpen, X402Upto
+from solana_pay_kit.protocols.x402.upto import UptoSettlementPendingError, VerifiedUptoOpen, X402Upto
 from solana_pay_kit.protocols.x402.upto.types import UPTO_ERROR_SETTLEMENT_EXCEEDS_AMOUNT, UptoRequirements
 
 from ._channel_fixture import channel_account_bytes
@@ -341,11 +348,11 @@ def _verified(cfg, *, max_amount: int = 100000) -> VerifiedUptoOpen:
 
 @pytest.mark.asyncio
 async def test_settle_actual_nonzero(monkeypatch) -> None:
-    eng, cfg, _ = _engine(monkeypatch)
+    eng, cfg, holder = _engine(monkeypatch)
     result = await eng.settle_actual(_verified(cfg), 50000)
     assert result["success"] is True
     assert result["amount"] == "50000"
-    assert result["transaction"] == "SIG-upto"
+    assert result["transaction"] == _signature(cast("bytes", holder["sent"]))
 
 
 @pytest.mark.asyncio
@@ -387,6 +394,247 @@ def test_verified_release_idempotent() -> None:
     v.release()
     v.release()
     assert calls["n"] == 1
+
+
+class _SettleRpc(_FakeRpc):
+    """Scripts the answers to the settlement's sends and its status reads."""
+
+    def __init__(self, sends: list[Exception | None], outcome: Exception | None, outcome_on: int = 1) -> None:
+        super().__init__({})
+        self._sends = sends
+        self._outcome = outcome
+        self._outcome_on = outcome_on
+        self.waited_for: list[str] = []
+
+    async def send_raw_transaction(self, raw: bytes) -> Any:
+        error = self._sends[min(len(self.sent), len(self._sends) - 1)]
+        self.sent.append(raw)
+        if error is not None:
+            raise error
+        return SimpleNamespace(value=_signature(raw))
+
+    async def await_confirmation(self, sig, *_a, **_k) -> None:
+        self.waited_for.append(sig)
+        await asyncio.sleep(0)
+        if len(self.sent) < self._outcome_on:
+            raise _NO_STATUS
+        if self._outcome is not None:
+            raise self._outcome
+
+
+def _signature(wire: bytes) -> str:
+    return str(decode_transaction(wire).signatures[0])
+
+
+_LOST = httpx.ReadTimeout("answer lost")
+_REFUSED = PreflightRejectedError("Transaction simulation failed", code="payment_invalid")
+_REPEATED = PaymentError("This transaction has already been processed", code="signature_consumed")
+_LIMITED = httpx.HTTPStatusError(
+    "slow down", request=httpx.Request("POST", "http://node"), response=httpx.Response(429)
+)
+_NO_STATUS = PaymentError("timed out awaiting confirmation", code="transaction-not-found")
+_NO_CONNECTION = httpx.ConnectTimeout("no connection")
+_READ_FAILED = httpx.ConnectError("node down")
+_FAILED = PaymentError("failed on-chain", code="transaction-failed")
+
+
+def _settle_engine(monkeypatch, rpc: _SettleRpc, *, window: float = 0.05) -> tuple[X402Upto, Config]:
+    eng, cfg, _ = _engine(monkeypatch)
+    monkeypatch.setattr(upto_mod, "SolanaRpc", lambda *_a, **_k: rpc)
+    monkeypatch.setattr(upto_mod, "_SETTLE_WINDOW_SECONDS", window)
+    monkeypatch.setattr(upto_mod, "_SETTLE_RESEND_SECONDS", 0.0)
+    monkeypatch.setattr(upto_mod, "_SETTLE_POLL_SECONDS", 0.0)
+    monkeypatch.setattr(upto_mod, "_SETTLE_REQUEST_SECONDS", 0.0)
+    return eng, cfg
+
+
+# The payer is charged by the settlement transaction, not by the node's answer
+# to it, so only the transaction's outcome may withhold the response.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sends", "outcome_on", "sent"),
+    [
+        pytest.param([None], 1, 1, id="answered"),
+        pytest.param([_LOST], 1, 1, id="answer-lost"),
+        pytest.param([_LOST, None], 2, 2, id="request-lost-later-send-lands"),
+        pytest.param([_LIMITED, None], 2, 2, id="rate-limited-later-send-lands"),
+        pytest.param([_REPEATED], 2, 2, id="retrying-proxy-status-is-late"),
+        pytest.param([_LOST, _REFUSED], 2, 2, id="repeat-refused"),
+        pytest.param([_REFUSED], 1, 1, id="refusal-of-a-proxys-repeat"),
+    ],
+)
+async def test_settle_actual_landed(monkeypatch, sends, outcome_on, sent) -> None:
+    rpc = _SettleRpc(sends, None, outcome_on)
+    eng, cfg = _settle_engine(monkeypatch, rpc, window=5.0)
+    result = await eng.settle_actual(_verified(cfg), 50000)
+    assert result["success"] is True
+    assert len(rpc.sent) == sent
+    # A repeat is the same signed transaction, so it cannot settle twice.
+    assert set(rpc.sent) == {rpc.sent[0]}
+    assert result["transaction"] == _signature(rpc.sent[0])
+    assert set(rpc.waited_for) == {result["transaction"]}
+    assert eng.settlement_headers(result)["x-payment-settlement-signature"] == result["transaction"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [_NO_STATUS, _READ_FAILED], ids=["no-status", "read-failed"])
+@pytest.mark.parametrize("send", [None, _LOST], ids=["answered", "answer-lost"])
+async def test_settle_actual_unknown_outcome_is_pending(monkeypatch, caplog, send, outcome) -> None:
+    rpc = _SettleRpc([send, _LIMITED], outcome)
+    eng, cfg = _settle_engine(monkeypatch, rpc)
+    with pytest.raises(UptoSettlementPendingError) as exc:
+        await eng.settle_actual(_verified(cfg), 50000)
+    settlement = exc.value.settlement
+    assert settlement["success"] is False
+    assert settlement.get("errorReason") == "settlement_pending"
+    assert settlement["transaction"] == _signature(rpc.sent[0])
+    assert settlement["network"] == cfg.network.caip2()
+    assert settlement["amount"] == "50000"
+    # Nothing announces it as settled, and the operator can reconcile it.
+    assert "x-payment-settlement-signature" not in eng.settlement_headers(settlement)
+    assert settlement["transaction"] in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_settle_actual_window_bounds_a_hanging_node(monkeypatch) -> None:
+    rpc = _SettleRpc([None], None)
+    eng, cfg = _settle_engine(monkeypatch, rpc)
+
+    async def hangs(*_a, **_k) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(rpc, "await_confirmation", hangs)
+    with pytest.raises(UptoSettlementPendingError):
+        await asyncio.wait_for(eng.settle_actual(_verified(cfg), 50000), 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_chain_error", [None, {"InstructionError": [0, "Custom"]}], ids=["landed", "failed"])
+async def test_settle_actual_follows_a_send_that_never_answers(monkeypatch, on_chain_error) -> None:
+    eng, cfg, _ = _engine(monkeypatch)
+    sends = 0
+
+    async def node(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal sends
+        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+                length = int(head.split("content-length:")[1].split("\r\n")[0])
+                method = json.loads(await reader.readexactly(length))["method"]
+                if method == "sendTransaction":
+                    sends += 1
+                    await reader.read()  # until the client gives up
+                    break
+                value: Any = {"blockhash": str(Keypair().pubkey())}
+                if method == "getSignatureStatuses":
+                    value = [{"confirmationStatus": "confirmed", "confirmations": 1, "err": on_chain_error, "slot": 1}]
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": 1}, "value": value}})
+                writer.write(f"HTTP/1.1 200 OK\r\ncontent-length: {len(body)}\r\n\r\n{body}".encode())
+        writer.close()
+
+    server = await asyncio.start_server(node, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    monkeypatch.setattr(upto_mod, "SolanaRpc", lambda _url, **options: SolanaRpc(url, **options))
+    monkeypatch.setattr(upto_mod, "_SETTLE_WINDOW_SECONDS", 2.0)
+    monkeypatch.setattr(upto_mod, "_SETTLE_REQUEST_SECONDS", 0.2)
+    try:
+        if on_chain_error is None:
+            assert (await eng.settle_actual(_verified(cfg), 50000))["success"] is True
+        else:
+            with pytest.raises(PaymentError, match="failed on-chain") as exc:
+                await eng.settle_actual(_verified(cfg), 50000)
+            assert exc.value.code == "transaction-failed"
+    finally:
+        server.close()
+    assert sends == 1
+
+
+@pytest.mark.asyncio
+async def test_settle_actual_cancelled_names_the_transaction(monkeypatch, caplog) -> None:
+    rpc = _SettleRpc([None], _NO_STATUS)
+    eng, cfg = _settle_engine(monkeypatch, rpc, window=60.0)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(eng.settle_actual(_verified(cfg), 50000), 0.05)
+    assert _signature(rpc.sent[0]) in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sends", "outcome", "error"),
+    [
+        pytest.param([_REFUSED], _NO_STATUS, PreflightRejectedError, id="refused-by-preflight"),
+        pytest.param([None], _FAILED, PaymentError, id="failed-on-chain"),
+        pytest.param([_LOST], _FAILED, PaymentError, id="answer-lost-failed-on-chain"),
+    ],
+)
+async def test_settle_actual_moved_nothing_is_an_error(monkeypatch, sends, outcome, error) -> None:
+    rpc = _SettleRpc(sends, outcome)
+    eng, cfg = _settle_engine(monkeypatch, rpc)
+    with pytest.raises(error) as exc:
+        await eng.settle_actual(_verified(cfg), 50000)
+    assert not isinstance(exc.value, UptoSettlementPendingError)
+    assert len(rpc.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_settle_actual_never_past_the_rate_limit_is_an_error(monkeypatch) -> None:
+    rpc = _SettleRpc([_LIMITED], _NO_STATUS)
+    eng, cfg = _settle_engine(monkeypatch, rpc)
+    with pytest.raises(httpx.HTTPStatusError):
+        await eng.settle_actual(_verified(cfg), 50000)
+    assert len(rpc.sent) > 1
+
+
+@pytest.mark.asyncio
+async def test_settle_actual_starts_no_send_the_window_would_cut_off(monkeypatch) -> None:
+    rpc = _SettleRpc([_NO_CONNECTION], _NO_STATUS)
+    eng, cfg = _settle_engine(monkeypatch, rpc, window=0.25)
+    monkeypatch.setattr(upto_mod, "_SETTLE_REQUEST_SECONDS", 0.1)
+    send = rpc.send_raw_transaction
+
+    async def slow(raw: bytes) -> Any:
+        await asyncio.sleep(0.1)
+        return await send(raw)
+
+    monkeypatch.setattr(rpc, "send_raw_transaction", slow)
+    with pytest.raises(httpx.ConnectTimeout):
+        await eng.settle_actual(_verified(cfg), 50000)
+
+
+# The errors are the ones the real RPC client makes of a node's answer.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "refused", "not_sent"),
+    [
+        pytest.param({"code": -32002, "message": "Transaction simulation failed"}, True, True, id="preflight"),
+        pytest.param({"code": -32003, "message": "signature verification failure"}, True, True, id="signature"),
+        pytest.param({"code": -32602, "message": "invalid transaction"}, True, True, id="invalid-params"),
+        pytest.param({"code": -32002, "message": "has already been processed"}, False, False, id="processed"),
+        pytest.param({"code": -32005, "message": "Node is unhealthy"}, False, True, id="unhealthy"),
+        pytest.param({"code": -32007, "message": "50/second request limit reached"}, False, True, id="provider-limit"),
+        pytest.param({"code": -32603, "message": "Internal error"}, False, False, id="internal"),
+        pytest.param(429, False, True, id="rate-limit"),
+        pytest.param(403, False, True, id="access-denied"),
+        pytest.param(502, False, False, id="bad-gateway"),
+        pytest.param(httpx.ConnectError("refused"), False, True, id="connection-refused"),
+        pytest.param(httpx.ReadTimeout("late"), False, False, id="answer-lost"),
+    ],
+)
+async def test_send_errors_say_whether_the_transaction_was_sent(answer, refused, not_sent) -> None:
+    def node(_request: httpx.Request) -> httpx.Response:
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            return httpx.Response(answer)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "error": answer})
+
+    rpc = SolanaRpc("http://node")
+    rpc._client = httpx.AsyncClient(transport=httpx.MockTransport(node))
+    with pytest.raises(Exception) as exc:  # noqa: PT011 - the class is what is under test
+        await rpc.send_raw_transaction(b"tx")
+    await rpc.aclose()
+    assert is_refused(exc.value) is refused
+    assert is_not_sent(exc.value) is not_sent
 
 
 # -- verify_open negative branches ------------------------------------------

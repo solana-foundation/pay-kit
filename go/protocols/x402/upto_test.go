@@ -465,6 +465,22 @@ func (r *uptoTestRPC) addChannel(channelID solana.PublicKey, channel *pcgen.Chan
 	r.channels[channelID.String()] = buf.Bytes()
 }
 
+// addTokenAccount serves owner's associated token account for mint in the
+// given account state (1 initialized, 2 frozen).
+func (r *uptoTestRPC) addTokenAccount(owner, mint solana.PublicKey, state byte) *rpc.Account {
+	data := make([]byte, tokenAccountBytes)
+	copy(data, mint[:])
+	copy(data[32:], owner[:])
+	data[tokenAccountStateOffset] = state
+	ata, _, err := solana.FindAssociatedTokenAddress(owner, mint)
+	if err != nil {
+		panic(err)
+	}
+	account := &rpc.Account{Owner: solana.TokenProgramID, Data: rpc.DataBytesOrJSONFromBytes(data)}
+	r.Accounts[ata.String()] = account
+	return account
+}
+
 type bytesBuffer struct{ data []byte }
 
 func (b *bytesBuffer) Write(p []byte) (int, error) {
@@ -531,6 +547,7 @@ func TestUptoVerifyOpenAndSettle(t *testing.T) {
 		Mint:             mint,
 	}
 	fakeRPC.addChannel(channel, channelAccount)
+	fakeRPC.addTokenAccount(payerKey.PublicKey(), mint, 1)
 
 	// Build the upto engine.
 	uptoCfg := UptoConfig{
@@ -1403,6 +1420,7 @@ func TestUptoSettleActualAllowsZeroAmount(t *testing.T) {
 		Salt: salt, Deposit: 1_000_000, GracePeriod: 900, DistributionHash: distHashArr,
 		Payer: payerKey.PublicKey(), Payee: payee, AuthorizedSigner: operatorKey.PublicKey(), RentPayer: operatorKey.PublicKey(), Mint: mint,
 	})
+	fakeRPC.addTokenAccount(payerKey.PublicKey(), mint, 1)
 	engine, _ := NewX402Upto(UptoConfig{
 		Recipient: payee.String(), Currency: "USDC", Decimals: 6, Network: paykit.SolanaLocalnet,
 		FeePayerSigner:          signerSigner{operatorKey},

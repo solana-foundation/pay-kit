@@ -121,6 +121,40 @@ Inside the handler, `paykit.ChargeFrom(r.Context())` returns a `*Charge`
 meter; call `charge.Charge(baseUnits)` to report the actual amount
 consumed. The gate settles after the handler returns.
 
+When the payer's token account can no longer take its refund (closed or
+frozen since the open) or cannot be read, settlement only seals the
+channel: `distribute` would send that refund to the protocol treasury.
+The recipient is not paid for that request until
+`client.DistributeSealed(ctx)` runs, so run it periodically. It finds
+those channels on chain and distributes each once the account is usable
+again or the payer withdrew, or once the withdraw delay (15 minutes) has
+passed, when the refund goes to the treasury. The wait counts from the
+open, not from the settlement. `distribute` is permissionless, so anyone
+can end the deferral early: it is not a guarantee for the payer. A
+channel whose recipient account is unusable is logged and skipped.
+
+The RPC endpoint must serve `getProgramAccounts`, `getBlocksWithLimit`
+and `getBlockTime`. It should keep blocks for at least the withdraw
+delay; otherwise the delay counts from the first pass that saw the
+channel, and starts over when the process restarts.
+
+```go
+go func() {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		if _, err := client.DistributeSealed(ctx); err != nil {
+			log.Printf("distribute sealed channels: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}()
+```
+
 ## MPP
 
 The Solana charge intent, in both pull (client-signed) and push
