@@ -985,9 +985,11 @@ async def confirm_transaction_signature(
     commitment: Literal["confirmed", "finalized"] = "confirmed",
     timeout_seconds: float = 30.0,
     poll_interval_seconds: float = 1.0,
+    require_level: bool = False,
 ) -> int | None:
     """Poll ``getSignatureStatuses`` until ``signature`` reaches at least
     ``commitment``, or raise. Returns the status slot when the RPC reports one.
+    With ``require_level`` a status that names no level is not enough.
 
     ``label`` names the transaction in error messages ("open", "top-up",
     "settle"). A freshly broadcast signature commonly returns ``None`` from
@@ -1029,7 +1031,7 @@ async def confirm_transaction_signature(
             if commitment == "finalized":
                 if level == "finalized":
                     return slot
-            elif level is None or level in ("confirmed", "finalized"):
+            elif level in ("confirmed", "finalized") or (level is None and not require_level):
                 # RPC endpoints that omit ``confirmationStatus`` only report a
                 # status once the transaction has landed; treat that as
                 # confirmed, mirroring the TS helper.
@@ -1150,7 +1152,9 @@ async def settle_and_seal_channel(
         raise
     except Exception as send_error:
         try:
-            await confirm_transaction_signature(rpc, signature, "settle", timeout_seconds=_FAILED_SEND_WAIT_SECONDS)
+            await confirm_transaction_signature(
+                rpc, signature, "settle", timeout_seconds=_FAILED_SEND_WAIT_SECONDS, require_level=True
+            )
         except PaymentError as exc:
             if exc.code == "transaction-failed":
                 raise
@@ -1160,7 +1164,7 @@ async def settle_and_seal_channel(
     # settle tx (blockhash expiry, congestion, duplicate-settle race) must raise
     # here so the caller does NOT mark the channel sealed with an unconfirmed
     # signature, which would defeat the re-drivable-close guard.
-    await confirm_transaction_signature(rpc, signature, "settle")
+    await confirm_transaction_signature(rpc, signature, "settle", require_level=True)
     return signature
 
 
@@ -1191,8 +1195,7 @@ async def pending_settlement_outcome(rpc: Any, pending: PendingSettlement) -> Li
         statuses = await rpc.get_signature_statuses([pending.signature])
     status = statuses[0] if statuses else None
     if status is not None:
-        # As in confirm_transaction_signature, no level means that it landed.
-        if status.get("confirmationStatus") == "processed":
+        if status.get("confirmationStatus") not in ("confirmed", "finalized"):
             return "unknown"
         return "landed" if status.get("err") is None else "failed"
     if pending.last_valid_block_height == 0:

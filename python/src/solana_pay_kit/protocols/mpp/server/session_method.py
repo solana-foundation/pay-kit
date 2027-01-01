@@ -270,7 +270,9 @@ def _success_receipt(state: ChannelState, challenge_id: str, external_id: str) -
     receipt.spent = str(state.spent_amount)
     receipt.idle_timeout_seconds = state.idle_timeout_seconds
     receipt.tx_hash = state.settled_signature or ""
-    if state.sealed:
+    # Without its settlement the channel was closed by somebody else, and what
+    # the payer got back is not known.
+    if state.sealed and state.settled_signature is not None:
         receipt.refunded = str(state.deposit - state.cumulative)
     return receipt
 
@@ -691,17 +693,9 @@ class Session:
             # Another process that shares the store sealed it meanwhile.
             return exc.signature
         except BaseException:
-            # Broadcast/confirm failed or the loop is closing: release the
-            # settle-in-progress guard so a retry can claim again, re-raise for
-            # the caller. A settlement that may still land stays stored.
-            def release(current: ChannelState | None) -> ChannelState:
-                if current is not None and current.settling and not current.sealed:
-                    nxt = current.clone()
-                    nxt.settling = False
-                    return nxt
-                return current  # type: ignore[return-value]
-
-            await self._core.store().update_channel(channel_id, release)
+            # Broadcast/confirm failed or the loop is closing. A settlement
+            # that may still land stays stored.
+            await self._release_settling(channel_id)
             raise
 
         def seal(current: ChannelState | None) -> ChannelState:
@@ -721,8 +715,33 @@ class Session:
             nxt.settling = False
             return nxt
 
-        await self._core.store().update_channel(channel_id, seal)
+        try:
+            await self._core.store().update_channel(channel_id, seal)
+        except BaseException as exc:
+            # The channel is paid out: the next close finds that and seals.
+            await self._release_settling(channel_id)
+            if not isinstance(exc, Exception):
+                raise
+            logger.warning("channel %s is paid out, but could not be sealed", channel_id, exc_info=True)
+            raise PaymentError(
+                f"settlement of channel {channel_id} is in progress", code="settlement-in-progress"
+            ) from exc
         return signature
+
+    async def _release_settling(self, channel_id: str) -> None:
+        """Drop the settle-in-progress guard so that a retry can claim again."""
+
+        def release(current: ChannelState | None) -> ChannelState:
+            if current is not None and current.settling and not current.sealed:
+                nxt = current.clone()
+                nxt.settling = False
+                return nxt
+            return current  # type: ignore[return-value]
+
+        try:
+            await self._core.store().update_channel(channel_id, release)
+        except Exception:  # noqa: BLE001 (the caller raises the first error)
+            logger.warning("channel %s could not be released for a retry", channel_id, exc_info=True)
 
     async def _drive_settlement(self, state: ChannelState, signer: TransactionSigner, rpc: RpcClient) -> str | None:
         """Return the signature of the settlement that closed the channel,

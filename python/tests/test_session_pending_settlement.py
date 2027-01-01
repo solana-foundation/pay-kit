@@ -22,7 +22,7 @@ from solana_pay_kit._paycore.paymentchannels import OPEN_SLOT_WINDOW, PAYMENT_CH
 from solana_pay_kit._paycore.rpc import PreflightRejectedError
 from solana_pay_kit._paycore.solana import SYSTEM_PROGRAM
 from solana_pay_kit.protocols.mpp.intents.session import ClosePayload, SignedVoucher, VoucherData
-from solana_pay_kit.protocols.mpp.server.session_method import SessionChallengeOptions
+from solana_pay_kit.protocols.mpp.server.session_method import SessionChallengeOptions, _success_receipt
 from solana_pay_kit.protocols.mpp.server.session_store import ChannelState, MemoryChannelStore, PendingSettlement
 
 from ._channel_fixture import channel_account_bytes
@@ -222,15 +222,59 @@ async def test_a_settlement_that_failed_on_chain_is_sent_again(mode: str) -> Non
     assert await session._settle_channel(CHANNEL) == chain.sent[1]
 
 
-@pytest.mark.parametrize("err", [None, {"InstructionError": [0, "Custom"]}])
-async def test_a_processed_status_decides_nothing(err: object) -> None:
+@pytest.mark.parametrize(
+    "status",
+    [
+        {"err": None, "confirmationStatus": "processed"},
+        {"err": {"InstructionError": [0, "Custom"]}, "confirmationStatus": "processed"},
+        {"err": None, "confirmationStatus": "somewhere"},
+        {"err": None, "confirmationStatus": None},
+        {"err": None},
+        {},
+    ],
+)
+async def test_a_status_below_confirmed_decides_nothing(status: dict[str, Any]) -> None:
     chain = _Chain()
     session = await _start(chain)
     await _set_pending(session, PendingSettlement("earlier", 1))
-    chain.statuses["earlier"] = {"err": err, "confirmationStatus": "processed"}
+    chain.statuses["earlier"] = status
     with pytest.raises(PaymentError, match="in progress"):
         await session._settle_channel(CHANNEL)
-    assert chain.sent == []
+    assert chain.sent == [] and not (await _stored(session)).sealed
+
+
+@pytest.mark.parametrize("mode", ["ok", "answer lost"])
+async def test_a_sent_settlement_without_a_level_does_not_seal_yet(mode: str) -> None:
+    chain = _Chain(mode)
+    session = await _start(chain)
+    land = chain.land
+    chain.land = lambda signature: land(signature, level=None)  # type: ignore[method-assign, misc]
+    with pytest.raises(PaymentError, match="in progress"):
+        await session._settle_channel(CHANNEL)
+    land(chain.sent[0])
+    assert await session._settle_channel(CHANNEL) == chain.sent[0] and len(chain.sent) == 1
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+async def test_a_store_that_fails_after_the_payout(failures: int) -> None:
+    chain = _Chain()
+    session = await _start(chain)
+    store, errors = session.core().store(), [f"error {n + 1}" for n in range(failures)]
+    update = store.update_channel
+
+    async def down(channel_id: str, mutator: Any) -> ChannelState:
+        if chain.sent and errors:
+            raise ConnectionError(errors.pop(0))
+        return await update(channel_id, mutator)
+
+    store.update_channel = down
+    with pytest.raises(PaymentError, match="in progress") as raised:
+        await session._settle_channel(CHANNEL)
+    assert raised.value.code == "settlement-in-progress" and str(raised.value.__cause__) == "error 1"
+    stored = await _stored(session)
+    assert stored.pending_settlement is not None and stored.settling is (failures == 2)
+    if failures == 1:
+        assert await session._settle_channel(CHANNEL) == chain.sent[0] and len(chain.sent) == 1
 
 
 async def test_an_unreadable_node_keeps_the_settlement() -> None:
@@ -286,6 +330,11 @@ async def test_a_channel_paid_out_by_an_unknown_transaction_is_sealed(caplog: py
     assert await session._settle_channel(CHANNEL) is None
     stored = await _stored(session)
     assert stored.sealed and stored.settled_signature is None and stored.pending_settlement is None
+    # What the payer got back is not known, so the receipt does not say it.
+    stored.idle_timeout_seconds = 60
+    assert _success_receipt(stored, "challenge", "").refunded == ""
+    stored.settled_signature = "settlement"
+    assert _success_receipt(stored, "challenge", "").refunded == "500"
     assert "check that 500 base units were paid out" in caplog.text
 
 
@@ -465,8 +514,8 @@ async def test_a_late_retry_still_finds_a_settlement_that_landed() -> None:
     assert (await _stored(session)).sealed and chain.sent == []
 
 
-@pytest.mark.parametrize("level", ["confirmed", "finalized", None])
-async def test_a_landed_settlement_seals_at_every_level_from_confirmed(level: str | None) -> None:
+@pytest.mark.parametrize("level", ["confirmed", "finalized"])
+async def test_a_landed_settlement_seals_at_every_level_from_confirmed(level: str) -> None:
     chain = _Chain()
     session = await _start(chain)
     await _set_pending(session, PendingSettlement("earlier", 1))
