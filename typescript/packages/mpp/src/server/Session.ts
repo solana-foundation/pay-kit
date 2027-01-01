@@ -1783,7 +1783,12 @@ async function handleClose(args: HandleCloseArgs): Promise<Receipt.Receipt> {
     return sessionReceipt(finalState, {
         challengeId: args.challengeId,
         externalId: args.externalId,
-        refunded: finalState.deposit - finalState.cumulative,
+        // Without its settlement, the channel was closed by somebody else and
+        // what the payer got back is not known.
+        refunded:
+            args.merchantSigner && onChainSignature === undefined
+                ? undefined
+                : finalState.deposit - finalState.cumulative,
         txHash: onChainSignature,
     });
 }
@@ -2116,7 +2121,12 @@ async function closeAndSettleChannel(args: CloseAndSettleArgs): Promise<string |
         signature = pending.signature as Signature;
     }
 
-    await waitForSignatureConfirmation({ context: 'session settlement', rpc, signature });
+    await waitForSignatureConfirmation({
+        context: 'session settlement',
+        options: { requireLevel: true },
+        rpc,
+        signature,
+    });
     return await sealChannel(store, channelId, signature);
 }
 
@@ -2142,7 +2152,8 @@ async function settlementOutcome(
         .send();
     const status = value[0];
     if (status) {
-        if (status.confirmationStatus === 'processed') return 'unknown';
+        const level = status.confirmationStatus;
+        if (level !== 'confirmed' && level !== 'finalized') return 'unknown';
         return status.err ? 'failed' : 'landed';
     }
     const blockHeight = latest.lastValidBlockHeight - BLOCKHASH_VALIDITY_BLOCKS;

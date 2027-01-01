@@ -1213,7 +1213,7 @@ describe('session() verify() close retry', () => {
 function settlementNode(send: (signature: string, attempt: number) => Promise<string>) {
     const mock = mockRpc();
     const sent: string[] = [];
-    const statuses = new Map<string, { confirmationStatus: string; err: unknown; slot: bigint }>();
+    const statuses = new Map<string, { confirmationStatus: string | null; err: unknown; slot: bigint }>();
     const chain: {
         account: string | null;
         blockHeight: bigint;
@@ -1255,7 +1255,7 @@ function settlementNode(send: (signature: string, attempt: number) => Promise<st
             },
         }),
     };
-    const land = (signature: string, err: unknown = null, confirmationStatus = 'confirmed') =>
+    const land = (signature: string, err: unknown = null, confirmationStatus: string | null = 'confirmed') =>
         void statuses.set(signature, { confirmationStatus, err, slot: 315n });
     return { chain, land, rpc, sent };
 }
@@ -1323,8 +1323,10 @@ describe('session() seals a channel only by a settlement that landed', () => {
         // It can still land, up to its last valid block: a retry sends nothing.
         node.chain.blockHeight += 150n;
         await expect(close()).rejects.toThrow(/in progress/);
-        node.land(node.sent[0]!, null, 'processed');
-        await expect(close()).rejects.toThrow(/in progress/);
+        for (const level of ['processed', null]) {
+            node.land(node.sent[0]!, null, level);
+            await expect(close()).rejects.toThrow(/in progress/);
+        }
 
         node.land(node.sent[0]!);
         const receipt = await close();
@@ -1396,6 +1398,20 @@ describe('session() seals a channel only by a settlement that landed', () => {
         expect((await channel()).sealed).toBe(true);
     });
 
+    test('a sent settlement whose status names no level does not seal the channel yet', async () => {
+        vi.useFakeTimers();
+        const node = settlementNode(signature => {
+            node.land(signature, null, null);
+            return Promise.resolve(signature);
+        });
+        const { channel, close } = await closableChannel(node);
+
+        expect(await outcomeOf(close())).toMatchObject({ status: 'rejected' });
+        expect(await channel()).toMatchObject({ pendingSettlement: { signature: node.sent[0] }, sealed: false });
+        node.land(node.sent[0]!);
+        expect(await close()).toMatchObject({ txHash: node.sent[0] });
+    });
+
     test.each([
         { account: ChannelStatus.Distributed, finalizedSlot: 315n, name: 'distributed', sealed: true },
         { account: null, finalizedSlot: 314n + 1_501n, name: 'gone after the open window', sealed: true },
@@ -1419,6 +1435,8 @@ describe('session() seals a channel only by a settlement that landed', () => {
         warn.mockRestore();
 
         expect(result.status).toBe(sealed ? 'fulfilled' : 'rejected');
+        // Somebody else closed it, so the server does not know what the payer got back.
+        if (result.status === 'fulfilled') expect(result.value).not.toHaveProperty('refunded');
         const state = await channel();
         expect(state.sealed).toBe(sealed);
         expect(state.settledSignature).toBeUndefined();

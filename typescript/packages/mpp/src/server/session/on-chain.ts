@@ -1354,6 +1354,8 @@ export interface ConfirmSignatureOptions {
     readonly commitment?: 'confirmed' | 'finalized' | undefined;
     /** Delay between status polls in ms. Defaults to 1_000. */
     readonly pollIntervalMs?: number | undefined;
+    /** Do not accept a status that names no confirmation level. */
+    readonly requireLevel?: boolean | undefined;
     /** Optional abort signal to cancel the wait early. */
     readonly signal?: AbortSignal | undefined;
     /** Total time budget in ms. Defaults to 30_000, or 60_000 when finalized. */
@@ -1434,7 +1436,11 @@ export async function waitForSignatureConfirmation(args: {
             const slot = status.slot;
             if (finalized) {
                 if (level === 'finalized') return { slot };
-            } else if (level === undefined || level === null || level === 'confirmed' || level === 'finalized') {
+            } else if (
+                level === 'confirmed' ||
+                level === 'finalized' ||
+                ((level === undefined || level === null) && !args.options?.requireLevel)
+            ) {
                 // RPC endpoints that omit confirmationStatus only report a
                 // status once the tx landed — treat that as confirmed.
                 return { slot };
